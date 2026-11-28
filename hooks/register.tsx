@@ -4953,7 +4953,9 @@ export const register: Register = on => {
     const keepWarmControls = Client
       ? [
           <Box key="kw-wrap" flexDirection="row" alignItems="center" columnGap={1} flexGrow={1}>
-            <Text>{kwLabel}</Text>
+            <Text bold color={kwHours > 0 ? 'success' : undefined}>
+              {kwLabel}
+            </Text>
             <Client
               key="kw-slider"
               module="./keepwarm-slider.tsx"
@@ -4966,11 +4968,15 @@ export const register: Register = on => {
         ]
       : [
           <Box key="kw-fallback" flexDirection="row" alignItems="center" columnGap={1} flexGrow={1}>
-            <Text>{kwLabel}</Text>
-            <Button key="kw-dec" label="−" onPress={() => void setKeepWarmHours($, kwHours - 1)} />
-            <Text key="kw-value" bold={kwHours > 0} color={kwHours > 0 ? 'success' : undefined} dimColor={kwHours === 0}>
-              {kwHours === 0 ? 'Off' : `${kwHours}h`}
+            <Text bold color={kwHours > 0 ? 'success' : undefined}>
+              {kwLabel}
             </Text>
+            <Button key="kw-dec" label="−" onPress={() => void setKeepWarmHours($, kwHours - 1)} />
+            <Box minWidth={3} justifyContent="center">
+              <Text key="kw-value" bold color={kwHours > 0 ? 'success' : undefined}>
+                {kwHours === 0 ? 'Off' : `${kwHours}h`}
+              </Text>
+            </Box>
             <Button key="kw-inc" label="+" onPress={() => void setKeepWarmHours($, kwHours + 1)} />
             {kwHours > 0 && <Button key="kw-off" label="Off" onPress={() => void setKeepWarmHours($, 0)} />}
           </Box>,

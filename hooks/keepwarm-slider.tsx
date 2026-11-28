@@ -34,8 +34,8 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
   const label = shownHours === 0 ? 'Off' : showLeft ? `${shownHours}h · ${leftText}` : `${shownHours}h`
 
   const thumb = sliderThumbAt(shownHours, trackCols)
-  const before = '━'.repeat(thumb)
-  const after = '─'.repeat(Math.max(0, trackCols - 1 - thumb))
+  const before = ' '.repeat(thumb)
+  const after = ' '.repeat(Math.max(0, trackCols - 1 - thumb))
 
   const hoursAt = (e: ClientPointerEvent, track: number) => sliderHoursAt(sliderPointerX(e.x, e.fine?.x), track)
 
@@ -68,20 +68,25 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
     surface.post({ hours: next })
   })
 
+  // A solid bar, one full cell tall, painted with cell backgrounds so it needs no
+  // glyph a font may lack: green up to the thumb, a muted grey after it, and the
+  // thumb a cell in the text colour that stands out against both.
   const isOn = shownHours > 0
   return (
     <Box flexDirection="row">
-      <Text mono color={isOn ? 'success' : undefined}>
-        {before}
-      </Text>
-      <Text mono bold color={isOn ? 'success' : undefined}>
-        ●
-      </Text>
-      <Text mono dimColor>
-        {after}
-      </Text>
+      {thumb > 0 && (
+        <Text mono backgroundColor="success">
+          {before}
+        </Text>
+      )}
+      <Text mono backgroundColor="text"> </Text>
+      {after.length > 0 && (
+        <Text mono backgroundColor="subtle">
+          {after}
+        </Text>
+      )}
       <Text mono> </Text>
-      <Text mono bold={isOn} color={isOn ? 'success' : undefined} dimColor={!isOn}>
+      <Text mono bold color={isOn ? 'success' : 'text'}>
         {label}
       </Text>
     </Box>
