@@ -1,6 +1,6 @@
 import type { ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, MeterProvider, Routing, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, Limits, MeterProvider, RouteFallback, RouteTarget, Routing, TaskRoute, Tokens } from '../types'
 
 // ---------- presets ----------
 
@@ -989,7 +989,7 @@ export type AgyFamily = 'gemini' | 'argon' | 'other'
  * A bucket's model family, keyed on agy's bucket id (gemini-5h, gemini-weekly, gemini-argon-…, 3p-5h),
  * which stays put where the group's display name may not; the display name only when there is no id.
  */
-const agyFamilyOf = (key: string): AgyFamily => {
+export const agyFamilyOf = (key: string): AgyFamily => {
   const s = key.toLowerCase()
   return s.includes('argon') ? 'argon' : s.startsWith('gemini') ? 'gemini' : 'other'
 }
@@ -1843,8 +1843,25 @@ const modelsHint = (h: Harness) => {
   return `, models ${ids.slice(0, MAX_HINTED_MODELS).join(', ')}${more}`
 }
 
-export const agentRunSpec = (enabled: readonly Harness[], routes: readonly RoutedTask[] = []): ToolSpec => {
+/** Every configured task that can resolve to an enabled harness (primary or any fallback), so the tool schema stays stable across quota shifts. */
+export const harnessTaskNames = (routing: Routing, harnesses: readonly Harness[]): string[] => {
+  if (!routing.isOn) return []
+  const enabledIds = new Set(harnesses.filter(h => h.isEnabled).map(h => h.id))
+  const out: string[] = []
+  for (const r of routing.routes) {
+    const targets = [r.target, ...(r.fallbacks ?? []).map(f => f.target)]
+    if (targets.some(t => enabledIds.has(t))) out.push(r.task)
+  }
+  return out
+}
+
+export const agentRunSpec = (
+  enabled: readonly Harness[],
+  routes: readonly RoutedTask[] = [],
+  configuredHarnessTasks: readonly string[] = [],
+): ToolSpec => {
   const tasks = routes.filter((r): r is Extract<RoutedTask, { kind: 'harness' }> => r.kind === 'harness')
+  const taskEnum = [...new Set([...tasks.map(r => r.task), ...configuredHarnessTasks])]
   return {
     name: 'agent_run',
     description:
@@ -1862,10 +1879,10 @@ export const agentRunSpec = (enabled: readonly Harness[], routes: readonly Route
       type: 'object',
       properties: {
         harness: enabled.length
-          ? { type: 'string', enum: enabled.map(h => h.id), description: tasks.length ? 'Which harness runs the task; `task` picks it when left out.' : 'Which harness runs the task.' }
+          ? { type: 'string', enum: enabled.map(h => h.id), description: taskEnum.length ? 'Which harness runs the task; `task` picks it when left out.' : 'Which harness runs the task.' }
           : { type: 'string', description: 'Which harness runs the task.' },
-        ...(tasks.length
-          ? { task: { type: 'string', enum: tasks.map(r => r.task), description: 'The kind of task: it runs on the harness and model the person routed it to. An explicit harness or model wins.' } }
+        ...(taskEnum.length
+          ? { task: { type: 'string', enum: taskEnum, description: 'The kind of task: it runs on the harness and model the person routed it to. An explicit harness or model wins.' } }
           : {}),
         prompt: { type: 'string', description: 'The task.' },
         title: { type: 'string', description: 'A few words shown on the card.' },
@@ -1876,7 +1893,7 @@ export const agentRunSpec = (enabled: readonly Harness[], routes: readonly Route
         cwd: { type: 'string', description: 'Working directory; defaults to the session cwd.' },
         resume: { type: 'string', description: "The harness's session id to continue." },
       },
-      required: tasks.length ? ['prompt'] : ['harness', 'prompt'],
+      required: taskEnum.length ? ['prompt'] : ['harness', 'prompt'],
       additionalProperties: false,
     },
   }
@@ -1895,10 +1912,46 @@ export const DEFAULT_TASKS: { task: string; hint: string }[] = [
 
 export const DEFAULT_ROUTING: Routing = { isOn: false, routes: DEFAULT_TASKS.map(t => ({ task: t.task, target: '' })) }
 
+export const DEFAULT_FALLBACK_AT = 90
+export const FALLBACK_AT_OPTIONS: readonly number[] = [80, 90, 95]
+
 export const taskHint = (task: string) => DEFAULT_TASKS.find(t => t.task === task)?.hint
 
 /** A task name as Claude passes it: lowercase words joined by dashes. */
 export const taskSlug = (name: string): string => slugId(name)
+
+/** Picks the next stable fallback id not already used in `existing`. */
+export const newFallbackId = (existing: readonly RouteFallback[]): string => {
+  const used = new Set(existing.map(f => f.id).filter(Boolean))
+  for (let n = 1; ; n++) {
+    const id = `fb${n}`
+    if (!used.has(id)) return id
+  }
+}
+
+const cleanRouteFallback = (raw: unknown, usedIds: Set<string>): RouteFallback | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const o = obj(raw)
+  const target = typeof o.target === 'string' ? o.target : ''
+  const rawId = str(o.id)?.trim()
+  let id = rawId && !usedIds.has(rawId) ? rawId : undefined
+  if (!id) {
+    for (let n = 1; ; n++) {
+      const candidate = `fb${n}`
+      if (!usedIds.has(candidate)) {
+        id = candidate
+        break
+      }
+    }
+  }
+  usedIds.add(id)
+  return {
+    id,
+    target,
+    ...(str(o.model) ? { model: o.model as string } : {}),
+    ...(str(o.effort) ? { effort: o.effort as string } : {}),
+  }
+}
 
 /** The stored routing, with anything unreadable left out; the defaults when nothing is stored. */
 export const loadRouting = (stored: unknown): Routing => {
@@ -1911,19 +1964,56 @@ export const loadRouting = (stored: unknown): Routing => {
     const task = typeof r.task === 'string' ? taskSlug(r.task) : ''
     if (!task || seen.has(task)) continue
     seen.add(task)
-    routes.push({ task, target: typeof r.target === 'string' ? r.target : '', ...(str(r.model) ? { model: r.model as string } : {}), ...(str(r.effort) ? { effort: r.effort as string } : {}) })
+    const usedFbIds = new Set<string>()
+    const fallbacks = Array.isArray(r.fallbacks)
+      ? r.fallbacks.map(item => cleanRouteFallback(item, usedFbIds)).filter((f): f is RouteFallback => !!f)
+      : []
+    routes.push({
+      task,
+      target: typeof r.target === 'string' ? r.target : '',
+      ...(str(r.model) ? { model: r.model as string } : {}),
+      ...(str(r.effort) ? { effort: r.effort as string } : {}),
+      ...(fallbacks.length ? { fallbacks } : {}),
+    })
   }
-  return { isOn: o.isOn === true, routes }
+  const fallbackAt =
+    typeof o.fallbackAt === 'number' && Number.isFinite(o.fallbackAt) && o.fallbackAt >= 1 && o.fallbackAt <= 100
+      ? Math.round(o.fallbackAt)
+      : undefined
+  return {
+    isOn: o.isOn === true,
+    routes,
+    ...(fallbackAt !== undefined ? { fallbackAt } : {}),
+  }
+}
+
+/** Why a route switched away from its primary agent. */
+export type RouteFallbackFrom = {
+  name: string
+  percent?: number
+  label?: string
+  problem?: string
+}
+
+/** The primary agent is at or above the fallback threshold and no fallback is free. */
+export type RouteNearLimit = {
+  name: string
+  percent: number
+  label: string
 }
 
 /** A route that can run now, as Claude is told about it. */
-export type RoutedTask =
+export type RoutedTask = (
   | { kind: 'harness'; task: string; harness: string; name: string; model?: string; effort?: string }
   | { kind: 'codex'; task: string; model?: string; effort?: string }
   | { kind: 'claude'; task: string; model?: string; effort?: string }
+) & {
+  fallbackFrom?: RouteFallbackFrom
+  nearLimit?: RouteNearLimit
+}
 
 /** A route's effort, when its agent takes that effort; a stale pick (another harness, another CLI) is left out. */
-export const routeEffort = (r: TaskRoute, harnesses: readonly Harness[]): string | undefined => {
+export const routeEffort = (r: RouteTarget, harnesses: readonly Harness[]): string | undefined => {
   const effort = r.effort?.trim()
   if (!effort) return undefined
   const choices = routeEffortChoices(r.target, harnesses.find(h => h.id === r.target))
@@ -1931,12 +2021,172 @@ export const routeEffort = (r: TaskRoute, harnesses: readonly Harness[]): string
 }
 
 /** Why a route can't run now; undefined when it can, or has no target. */
-export const routeProblem = (r: TaskRoute, harnesses: readonly Harness[], isCodexOn: boolean): string | undefined => {
+export const routeProblem = (r: RouteTarget, harnesses: readonly Harness[], isCodexOn: boolean): string | undefined => {
   if (!r.target || r.target === 'claude') return undefined
   if (r.target === 'codex') return isCodexOn ? undefined : 'the built-in Codex is off'
   const h = harnesses.find(x => x.id === r.target)
   if (!h) return `there is no harness "${r.target}"`
   return h.isEnabled ? undefined : `${h.name} is switched off`
+}
+
+/** Human name for a route target, used in fallback notes and toasts. */
+export const routeTargetName = (target: string, harnesses: readonly Harness[]): string =>
+  target === 'codex' ? 'Codex' : target === 'claude' ? 'Claude' : (harnesses.find(h => h.id === target)?.name ?? target)
+
+/** Readings older than 30 minutes are ignored unless resetsAt is still in the future and the reading is under 6 hours old. */
+export const FRESH_USAGE_READING_MS = 30 * 60_000
+export const MAX_FUTURE_RESET_READING_MS = 6 * 60 * 60_000
+
+/** Whether a harness is pointed at a user-supplied BYOK endpoint/key instead of its CLI's own subscription quota. */
+export const isByokHarness = (h: Pick<Harness, 'provider'>): boolean =>
+  !!(h.provider && (h.provider.baseUrl?.trim() || h.provider.apiKey?.trim()))
+
+/** Which usage-meter provider a route target draws from, and Antigravity's model group when relevant. */
+export const routeMeterProvider = (
+  target: string,
+  model: string | undefined,
+  harnesses: readonly Harness[],
+): { provider: MeterProvider; agyGroup?: AgyFamily } | undefined => {
+  if (!target) return undefined
+  if (target === 'codex') return { provider: 'codex' }
+  if (target === 'claude') return { provider: 'claude' }
+  const h = harnesses.find(x => x.id === target)
+  if (!h) return undefined
+  const hasByok = isByokHarness(h)
+  if (h.preset === 'codex-cli' || h.parser === 'codex') return { provider: 'codex' }
+  if (h.preset === 'claude-cli' || h.parser === 'claude') return hasByok ? undefined : { provider: 'claude' }
+  if (h.preset === 'copilot' || h.parser === 'copilot') return hasByok ? undefined : { provider: 'copilot' }
+  if (h.preset === 'antigravity' || h.parser === 'antigravity') {
+    const effModel = model?.trim() || h.model?.trim() || ''
+    return { provider: 'antigravity', agyGroup: effModel ? agyFamilyOf(effModel) : 'gemini' }
+  }
+  if (h.preset === 'opencode' || h.parser === 'opencode') {
+    const effModel = (model?.trim() || h.model?.trim() || '').toLowerCase()
+    return effModel.startsWith('github-copilot/') ? { provider: 'copilot' } : undefined
+  }
+  return undefined
+}
+
+const CLAUDE_MODEL_WINDOW_RE = /\b(opus|sonnet|haiku|fable|mythos)\b/i
+
+/** Whether a Claude limit window applies to `model`: general windows (5h, 7d, spend) always apply; model-specific ones only when matching. */
+const claudeWindowApplies = (w: LimitWindow, model: string | undefined): boolean => {
+  const family = CLAUDE_MODEL_WINDOW_RE.exec(`${w.label} ${w.name ?? ''}`)?.[1]?.toLowerCase()
+  if (!family) return true
+  return !!model && model.toLowerCase().includes(family)
+}
+
+const limitWindowLabel = (w: LimitWindow): string => {
+  if (w.label === '5h') return '5-hour limit'
+  if (w.label === '7d') return 'weekly limit'
+  if (w.label === 'mo') return 'monthly limit'
+  if (w.name) return w.name.replace(/^(Weekly|Monthly|Spend)\b/, m => m.toLowerCase())
+  return `${w.label} limit`
+}
+
+/** Highest live usage percent among the windows for `target`/`model`; undefined when no live reading applies. */
+export const targetUsage = (
+  target: string,
+  model: string | undefined,
+  harnesses: readonly Harness[],
+  limits: Limits | undefined,
+  now: number,
+): { provider: MeterProvider; percent: number; label: string } | undefined => {
+  if (!limits) return undefined
+  const info = routeMeterProvider(target, model, harnesses)
+  if (!info) return undefined
+  const readAt = limits.readAt?.[info.provider]
+  const age = readAt !== undefined && now > 0 ? now - readAt : 0
+  if (age > MAX_FUTURE_RESET_READING_MS) return undefined
+  const requireFutureReset = age > FRESH_USAGE_READING_MS
+  const h = target !== 'codex' && target !== 'claude' ? harnesses.find(x => x.id === target) : undefined
+  const effModel = model?.trim() || h?.model?.trim() || undefined
+  const raw: readonly LimitWindow[] =
+    info.provider === 'codex'
+      ? limits.codex
+      : info.provider === 'claude'
+        ? limits.claude.filter(w => claudeWindowApplies(w, effModel))
+        : info.provider === 'copilot'
+          ? (limits.copilot ?? [])
+          : (limits.antigravity ?? []).filter(w => agyFamily(w) === (info.agyGroup ?? 'gemini'))
+  const live = raw.filter(w => {
+    if (isResetPast(w, now)) return false
+    if (requireFutureReset && (w.resetsAt === undefined || w.resetsAt <= now)) return false
+    return true
+  })
+  if (!live.length) return undefined
+  const worst = live.reduce((best, w) => (w.percent > best.percent ? w : best))
+  return { provider: info.provider, percent: worst.percent, label: limitWindowLabel(worst) }
+}
+
+const toRoutedTask = (
+  task: string,
+  pick: RouteTarget,
+  harnesses: readonly Harness[],
+  extra: { fallbackFrom?: RouteFallbackFrom; nearLimit?: RouteNearLimit } = {},
+): RoutedTask => {
+  const model = pick.model?.trim() || undefined
+  const effort = routeEffort(pick, harnesses)
+  const base: RoutedTask =
+    pick.target === 'codex'
+      ? { kind: 'codex', task, model, effort }
+      : pick.target === 'claude'
+        ? { kind: 'claude', task, model, effort }
+        : { kind: 'harness', task, harness: pick.target, name: harnesses.find(h => h.id === pick.target)?.name ?? pick.target, model, effort }
+  return {
+    ...base,
+    ...(extra.fallbackFrom ? { fallbackFrom: extra.fallbackFrom } : {}),
+    ...(extra.nearLimit ? { nearLimit: extra.nearLimit } : {}),
+  }
+}
+
+/** Resolves one configured TaskRoute against current availability and usage limits. */
+export const effectiveRouteFor = (
+  r: TaskRoute,
+  harnesses: readonly Harness[],
+  isCodexOn: boolean,
+  limits: Limits | undefined,
+  now: number,
+  fallbackAt = DEFAULT_FALLBACK_AT,
+): RoutedTask | undefined => {
+  if (!r.target) return undefined
+  const primaryProblem = routeProblem(r, harnesses, isCodexOn)
+  const primaryUsage = primaryProblem ? undefined : targetUsage(r.target, r.model, harnesses, limits, now)
+  const needsFallback = !!primaryProblem || (primaryUsage !== undefined && primaryUsage.percent >= fallbackAt)
+  if (!needsFallback) return toRoutedTask(r.task, r, harnesses)
+  const primaryName = routeTargetName(r.target, harnesses)
+  for (const fb of r.fallbacks ?? []) {
+    if (!fb.target) continue
+    if (routeProblem(fb, harnesses, isCodexOn)) continue
+    const fbUsage = targetUsage(fb.target, fb.model, harnesses, limits, now)
+    if (fbUsage !== undefined && fbUsage.percent >= fallbackAt) continue
+    const fallbackFrom: RouteFallbackFrom = primaryUsage
+      ? { name: primaryName, percent: Math.round(primaryUsage.percent), label: primaryUsage.label }
+      : { name: primaryName, problem: primaryProblem }
+    return toRoutedTask(r.task, fb, harnesses, { fallbackFrom })
+  }
+  if (primaryProblem) return undefined
+  return toRoutedTask(r.task, r, harnesses, {
+    nearLimit: primaryUsage ? { name: primaryName, percent: Math.round(primaryUsage.percent), label: primaryUsage.label } : undefined,
+  })
+}
+
+/** Effective routes taking usage limits and fallbacks into account. */
+export const effectiveRoutes = (
+  routing: Routing,
+  harnesses: readonly Harness[],
+  isCodexOn: boolean,
+  limits: Limits | undefined,
+  now: number,
+): RoutedTask[] => {
+  if (!routing.isOn) return []
+  const threshold = routing.fallbackAt ?? DEFAULT_FALLBACK_AT
+  const out: RoutedTask[] = []
+  for (const r of routing.routes) {
+    const resolved = effectiveRouteFor(r, harnesses, isCodexOn, limits, now, threshold)
+    if (resolved) out.push(resolved)
+  }
+  return out
 }
 
 /** The routes Claude can follow: routing on, a target set, there and switched on. */
@@ -1945,21 +2195,42 @@ export const routedTasks = (routing: Routing, harnesses: readonly Harness[], isC
   const out: RoutedTask[] = []
   for (const r of routing.routes) {
     if (!r.target || routeProblem(r, harnesses, isCodexOn)) continue
-    const model = r.model?.trim() || undefined
-    const effort = routeEffort(r, harnesses)
-    if (r.target === 'codex' || r.target === 'claude') out.push({ kind: r.target, task: r.task, model, effort })
-    else out.push({ kind: 'harness', task: r.task, harness: r.target, name: harnesses.find(h => h.id === r.target)?.name ?? r.target, model, effort })
+    out.push(toRoutedTask(r.task, r, harnesses))
   }
   return out
 }
+
+/** Plain reason a fallback was used (with exact percent), for the pane, toasts and agent_run replies. */
+export const fallbackReason = (from: RouteFallbackFrom): string =>
+  from.percent !== undefined
+    ? `${from.name} is at ${Math.round(from.percent)}% of its ${from.label ?? 'limit'}`
+    : from.problem
+      ? `${from.name} is unavailable (${from.problem})`
+      : `${from.name} is unavailable`
+
+/** Stable fallback reason without exact percentages, so small quota changes don't resend the routing note. */
+const fallbackNoteReason = (from: RouteFallbackFrom): string =>
+  from.percent !== undefined
+    ? `${from.name} is near its ${from.label ?? 'limit'}`
+    : from.problem
+      ? `${from.name} is unavailable (${from.problem})`
+      : `${from.name} is unavailable`
 
 const routeLine = (r: RoutedTask): string => {
   const hint = taskHint(r.task)
   const what = `${r.task}${hint ? ` (${hint})` : ''}`
   const picks = `${r.model ? `, model ${r.model}` : ''}${r.effort ? `, effort ${r.effort}` : ''}`
-  if (r.kind === 'codex') return `- ${what}: the codex tool${picks}.`
-  if (r.kind === 'claude') return `- ${what}: a Claude subagent (the Agent tool${picks}).`
-  return `- ${what}: agent_run with task "${r.task}" (${r.name}${picks}).`
+  const base =
+    r.kind === 'codex'
+      ? `- ${what}: the codex tool (not \`codex exec\` through a shell, so the run shows in Agent Deck)${picks}`
+      : r.kind === 'claude'
+        ? `- ${what}: a Claude subagent (the Agent tool${picks})`
+        : `- ${what}: agent_run with task "${r.task}" (${r.name}${picks})`
+  if (r.fallbackFrom) return `${base} — fallback: ${fallbackNoteReason(r.fallbackFrom)}.`
+  if (r.nearLimit) {
+    return `${base} — ${r.nearLimit.name} is near its ${r.nearLimit.label} and no fallback is free; warn the person before starting large work.`
+  }
+  return `${base}.`
 }
 
 /** The note that tells the main thread who does what; undefined when routing is off or nothing is routed. */
@@ -1968,6 +2239,7 @@ export const routingNote = (routes: readonly RoutedTask[]): string | undefined =
     ? [
         'agent-deck task routing is on. The person picked who does each kind of task:',
         ...routes.map(routeLine),
+        ...(routes.some(r => r.fallbackFrom) ? ['Use the fallback until the note changes.'] : []),
         'Hand matching work to that agent in the background with a complete brief, then carry on or end your turn while it runs. ' +
           'Keep quick questions and small edits yourself. Check a report before you tell the person the work is done. ' +
           'If the routed agent fails or is unavailable, say so and ask before using another. Place tasks not listed as usual.',
@@ -1981,15 +2253,19 @@ export const routingContext = (want: string | undefined, last: string | undefine
   want === last ? undefined : (want ?? (last ? ROUTING_OFF_NOTE : undefined))
 
 /**
- * The harness and model an agent_run call runs on: an explicit harness and model win,
- * then the task's route. An error tells Claude what to do instead.
+ * The harness and model an agent_run call runs on:
+ * - an explicit harness resolves against its own matching route entry (primary or fallback) with that entry's model/effort;
+ * - an explicit model override applies to the primary destination, is checked for quota there, and is never carried onto a different fallback harness;
+ * - otherwise uses the task's effective route (primary or first free fallback).
  */
 export const resolveRun = (
   input: { harness?: string; task?: string; model?: string; effort?: string },
   routing: Routing,
   harnesses: readonly Harness[],
   isCodexOn: boolean,
-): { harness: string; model?: string; effort?: string } | { error: string } => {
+  limits?: Limits,
+  now = 0,
+): { harness: string; model?: string; effort?: string; fallbackFrom?: RouteFallbackFrom; nearLimit?: RouteNearLimit } | { error: string } => {
   const asked = { harness: input.harness!, model: input.model, effort: input.effort }
   if (!input.task) return input.harness ? asked : { error: 'Name a harness, or a routed task.' }
   const task = taskSlug(input.task)
@@ -1998,21 +2274,56 @@ export const resolveRun = (
     if (input.harness) return asked
     return { error: `No route for the task "${input.task}"${routing.isOn ? '' : ': task routing is off'}. Name a harness instead.` }
   }
-  const isSame = !input.harness || input.harness === r.target
-  const model = input.model ?? (isSame ? r.model?.trim() || undefined : undefined)
-  const targetHarness = harnesses.find(h => h.id === (input.harness ?? r.target))
-  const effectiveModel = model ?? targetHarness?.model
-  // Plans may restrict Copilot Fusion effort to the CLI's default, so don't inherit a route's effort onto Fusion unless set explicitly.
-  const inheritedEffort =
-    isSame && !(targetHarness?.parser === 'copilot' && isFusionModel(effectiveModel)) ? routeEffort(r, harnesses) : undefined
-  const effort = input.effort ?? inheritedEffort
-  if (input.harness) return { harness: input.harness, model, effort }
-  const problem = routeProblem(r, harnesses, isCodexOn)
-  if (problem) return { error: `The "${task}" route can't run: ${problem}. Tell the person, and ask before using another agent.` }
+  const effortFor = (entry: RouteTarget | undefined, harnessId: string, model: string | undefined): string | undefined => {
+    if (input.effort !== undefined) return input.effort
+    if (!entry) return undefined
+    const h = harnesses.find(x => x.id === harnessId)
+    const effectiveModel = model ?? h?.model
+    // Plans may restrict Copilot Fusion effort to the CLI's default, so don't inherit a route's effort onto Fusion unless set explicitly.
+    return !(h?.parser === 'copilot' && isFusionModel(effectiveModel)) ? routeEffort(entry, harnesses) : undefined
+  }
+  if (input.harness) {
+    const matchedEntry: RouteTarget | undefined =
+      r.target === input.harness ? r : (r.fallbacks ?? []).find(fb => fb.target === input.harness)
+    const model = input.model ?? (matchedEntry?.model?.trim() || undefined)
+    const effort = effortFor(matchedEntry, input.harness, model)
+    return { harness: input.harness, model, effort }
+  }
+  const threshold = routing.fallbackAt ?? DEFAULT_FALLBACK_AT
+  // Check primary quota with the caller's explicit model override when given (e.g. an Argon model on an Antigravity route).
+  const primaryCandidate: TaskRoute = input.model ? { ...r, model: input.model } : r
+  const eff = effectiveRouteFor(primaryCandidate, harnesses, isCodexOn, limits, now, threshold)
+  if (!eff) {
+    const problem = routeProblem(r, harnesses, isCodexOn) ?? 'unavailable'
+    return { error: `The "${task}" route can't run: ${problem}. Tell the person, and ask before using another agent.` }
+  }
+  const effTarget = eff.kind === 'harness' ? eff.harness : eff.kind
+  // Never carry a primary-targeted model override onto a different fallback harness.
+  const model = !eff.fallbackFrom && input.model ? input.model : eff.model
+  const effort =
+    input.effort ??
+    (eff.kind === 'harness'
+      ? (() => {
+          const h = harnesses.find(x => x.id === eff.harness)
+          const effectiveModel = model ?? h?.model
+          return !(h?.parser === 'copilot' && isFusionModel(effectiveModel)) ? eff.effort : undefined
+        })()
+      : eff.effort)
   const picks = [model ? `model ${model}` : '', effort ? `effort ${effort}` : ''].filter(Boolean).join(' and ')
-  if (r.target === 'codex') return { error: `The "${task}" task goes to the built-in Codex: use the codex tool${picks ? ` with ${picks}` : ''}.` }
-  if (r.target === 'claude') return { error: `The "${task}" task goes to a Claude subagent: use the Agent tool${picks ? ` with ${picks}` : ''}.` }
-  return { harness: r.target, model, effort }
+  const fbNote = eff.fallbackFrom ? ` (fallback: ${fallbackReason(eff.fallbackFrom)})` : ''
+  if (eff.kind === 'codex') {
+    return { error: `The "${task}" task goes to the built-in Codex${fbNote}: use the codex tool${picks ? ` with ${picks}` : ''}.` }
+  }
+  if (eff.kind === 'claude') {
+    return { error: `The "${task}" task goes to a Claude subagent${fbNote}: use the Agent tool${picks ? ` with ${picks}` : ''}.` }
+  }
+  return {
+    harness: effTarget,
+    model,
+    effort,
+    ...(eff.fallbackFrom ? { fallbackFrom: eff.fallbackFrom } : {}),
+    ...(eff.nearLimit ? { nearLimit: eff.nearLimit } : {}),
+  }
 }
 
 /** Why an effort can't go to a harness; undefined when it can, or none was asked. */
@@ -2485,4 +2796,354 @@ export const deadRunnerFailure = (opts: {
 }): string | undefined => {
   if (opts.hasExit || opts.pid === undefined || opts.isPidAlive !== false) return undefined
   return DEAD_RUNNER_REASON
+}
+
+// ---------- observing shell commands that invoke `codex exec` directly ----------
+
+/**
+ * Normalizes file paths across Windows (`\\?\C:\`, `\\?\UNC\server\share`, `//?/`, `\\server\share`),
+ * Git-Bash/MSYS (`/c/...`), `file:///` URIs, and POSIX paths identically to `bin/watch.mjs`.
+ */
+export const normWatchPath = (p: string): string => {
+  let s = String(p ?? '')
+    .trim()
+    .replace(/^file:\/\/\/?/i, '')
+    .replace(/\\/g, '/')
+  if (!s) return ''
+  const uncExt = /^\/\/[?.]\/unc\/([^/]+)\/([^/]+)(\/.*)?$/i.exec(s)
+  if (uncExt) {
+    s = `//${uncExt[1]}/${uncExt[2]}${uncExt[3] ?? ''}`
+  } else {
+    s = s.replace(/^\/\/[?.]\/([a-zA-Z]:(?:\/|$).*)$/, '$1')
+  }
+  s = s.replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:')
+  if (s.startsWith('//')) {
+    s = '//' + s.slice(2).replace(/\/+/g, '/')
+  } else {
+    s = s.replace(/\/+/g, '/')
+  }
+  if (s.length > 1) s = s.replace(/\/+$/, '')
+  return s.toLowerCase()
+}
+
+/** Resolves a (possibly relative) shell directory against `baseCwd`, collapsing `.` and `..` segments cleanly. */
+export const resolveShellDir = (baseCwd: string, target: string): string | undefined => {
+  const raw = target.trim()
+  if (!raw) return undefined
+  const isAbs = (p: string) =>
+    /^(?:[a-zA-Z]:(?:[\\/]|$)|\\\\|\/\/|\/)/.test(p)
+  const collapse = (full: string): string | undefined => {
+    const n = normWatchPath(full)
+    if (!n) return undefined
+    let prefix = ''
+    let rest = n
+    const unc = /^(\/\/[^/]+\/[^/]+)(\/.*)?$/.exec(n)
+    const drv = /^([a-z]:)(\/.*)?$/.exec(n)
+    if (unc) {
+      prefix = unc[1]!
+      rest = unc[2] ?? ''
+    } else if (drv) {
+      prefix = drv[1]!
+      rest = drv[2] ?? ''
+    } else if (n.startsWith('/')) {
+      prefix = '/'
+      rest = n.slice(1)
+    }
+    const parts: string[] = []
+    for (const seg of rest.split('/')) {
+      if (!seg || seg === '.') continue
+      if (seg === '..') {
+        if (parts.length > 0) parts.pop()
+      } else {
+        parts.push(seg)
+      }
+    }
+    if (prefix === '/') return '/' + parts.join('/')
+    return parts.length ? `${prefix}/${parts.join('/')}` : prefix || undefined
+  }
+  if (isAbs(raw)) return collapse(raw)
+  const normBase = normWatchPath(baseCwd)
+  if (!normBase) return undefined
+  return collapse(`${normBase}/${raw}`)
+}
+
+const CODEX_BIN_RE = /^codex(?:\.(?:cmd|exe))?$/i
+const CODEX_VALUE_FLAGS = new Set([
+  '-C', '--cd', '-m', '--model', '-c', '--config', '-p', '--profile', '-s', '--sandbox',
+  '-a', '--ask-for-approval', '-o', '--output-last-message', '-i', '--image', '--output-schema', '--add-dir',
+])
+
+type ShellItem = { kind: 'stmt'; tokens: string[] } | { kind: 'push' } | { kind: 'pop' }
+
+/** Splits a shell command into statements and subshell scope markers (`(` / `)`) on `;`, `&&`, `||`, `|`, and newlines. */
+const splitShellItems = (command: string): ShellItem[] => {
+  const items: ShellItem[] = []
+  let tokens: string[] = []
+  let cur = ''
+  let has = false
+  let quote: '"' | "'" | undefined
+  let subDepth = 0
+  const flushWord = () => {
+    if (has || cur) tokens.push(cur)
+    cur = ''
+    has = false
+  }
+  const flushStmt = () => {
+    flushWord()
+    if (tokens.length) {
+      items.push({ kind: 'stmt', tokens })
+      tokens = []
+    }
+  }
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote === "'") {
+      if (ch === "'") quote = undefined
+      else cur += ch
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && command[i + 1] === '"') {
+        cur += '"'
+        i++
+      } else if (ch === '"') {
+        quote = undefined
+      } else {
+        cur += ch
+      }
+      continue
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      subDepth++
+      cur += '$('
+      has = true
+      i++
+      continue
+    }
+    if (subDepth > 0) {
+      if (ch === '(') subDepth++
+      else if (ch === ')') subDepth--
+      cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      has = true
+      continue
+    }
+    if (ch === '(') {
+      flushStmt()
+      items.push({ kind: 'push' })
+      continue
+    }
+    if (ch === ')') {
+      flushStmt()
+      items.push({ kind: 'pop' })
+      continue
+    }
+    if (ch === '\n' || ch === '\r' || ch === ';') {
+      flushStmt()
+      continue
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      flushStmt()
+      i++
+      continue
+    }
+    if (ch === '|' && command[i + 1] === '|') {
+      flushStmt()
+      i++
+      continue
+    }
+    if (ch === '|') {
+      flushStmt()
+      continue
+    }
+    if (/\s/.test(ch)) {
+      flushWord()
+      continue
+    }
+    cur += ch
+  }
+  flushStmt()
+  return items
+}
+
+const resolveShellVarValue = (raw: string, vars: ReadonlyMap<string, string>): string | undefined => {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('$(') || trimmed.includes('`') || /%[^%\s]+%/.test(trimmed)) return undefined
+  let failed = false
+  const resolved = trimmed.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (_m, a: string | undefined, b: string | undefined) => {
+    const name = a ?? b ?? ''
+    const v = vars.get(name)
+    if (v === undefined) {
+      failed = true
+      return ''
+    }
+    return v
+  })
+  if (failed || resolved.includes('$')) return undefined
+  return resolved.trim() || undefined
+}
+
+const isCodexCommandToken = (token: string): boolean => {
+  const base = token.split(/[\\/]/).pop() ?? token
+  return CODEX_BIN_RE.test(base)
+}
+
+const LOOKS_LIKE_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{5,}$/
+
+/**
+ * Inspects a Bash or PowerShell command for a direct `codex exec` (or `codex e`) invocation.
+ * Tracks `cd`/`Set-Location` step by step from `baseCwd` across command boundaries and subshell
+ * parentheses, recording only the resolved launch directory of each codex invocation (plus any
+ * explicit `codex exec resume <thread-id>` thread ids). Returns `undefined` when not a codex exec call.
+ */
+export const parseCodexShellCommand = (
+  command: string,
+  baseCwd = '',
+): { dirs: string[]; threads: string[] } | undefined => {
+  if (!command || !/codex/i.test(command)) return undefined
+  const items = splitShellItems(command)
+  const vars = new Map<string, string>()
+  const cwdStack: { cwd: string; unknown: boolean }[] = []
+  let currentCwd = baseCwd ? normWatchPath(baseCwd) : ''
+  let cwdUnknown = false
+  const launchDirs: string[] = []
+  const resumeThreads: string[] = []
+  let foundCodexExec = false
+
+  for (const item of items) {
+    if (item.kind === 'push') {
+      cwdStack.push({ cwd: currentCwd, unknown: cwdUnknown })
+      continue
+    }
+    if (item.kind === 'pop') {
+      const prev = cwdStack.pop()
+      if (prev) {
+        currentCwd = prev.cwd
+        cwdUnknown = prev.unknown
+      }
+      continue
+    }
+    const stmt = item.tokens
+    if (!stmt.length) continue
+    let idx = 0
+    if (stmt[idx] === 'export') idx++
+    // PowerShell assignment: `$S = "value"` or `$S="value"`
+    const psAssign = stmt[idx]?.match(/^\$([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/)
+    if (psAssign) {
+      if (psAssign[2] !== undefined) {
+        const val = resolveShellVarValue(psAssign[2], vars)
+        if (val !== undefined) vars.set(psAssign[1]!, val)
+        continue
+      }
+      if (stmt[idx + 1] === '=' && stmt[idx + 2] !== undefined) {
+        const val = resolveShellVarValue(stmt[idx + 2]!, vars)
+        if (val !== undefined) vars.set(psAssign[1]!, val)
+        continue
+      }
+    }
+    // Bash assignments: `S="value"` (either standalone or leading env prefix before a command).
+    while (idx < stmt.length) {
+      const m = stmt[idx]!.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
+      if (!m) break
+      const val = resolveShellVarValue(m[2]!, vars)
+      if (val !== undefined) vars.set(m[1]!, val)
+      idx++
+    }
+    if (idx >= stmt.length) continue
+    if (stmt[idx] === '&') idx++
+    if (idx >= stmt.length) continue
+
+    const cmd = stmt[idx]!
+    const lowerCmd = cmd.toLowerCase()
+    if (lowerCmd === 'cd' || lowerCmd === 'set-location' || lowerCmd === 'sl' || lowerCmd === 'pushd') {
+      let argIdx = idx + 1
+      while (argIdx < stmt.length && (stmt[argIdx] === '-P' || stmt[argIdx] === '-L' || stmt[argIdx] === '--' || stmt[argIdx]!.toLowerCase() === '-path')) {
+        argIdx++
+      }
+      const rawArg = stmt[argIdx]
+      if (!rawArg || rawArg === '-') {
+        cwdUnknown = true
+        continue
+      }
+      const expanded = resolveShellVarValue(rawArg, vars)
+      if (!expanded) {
+        cwdUnknown = true
+        continue
+      }
+      const nextDir = resolveShellDir(cwdUnknown ? '' : currentCwd, expanded)
+      if (nextDir) {
+        currentCwd = nextDir
+        cwdUnknown = false
+      } else {
+        cwdUnknown = true
+      }
+      continue
+    }
+
+    if (isCodexCommandToken(cmd)) {
+      let isExec = false
+      let isResume = false
+      let sawSubcommand = false
+      let explicitCdSpecified = false
+      let explicitCdResolved: string | undefined
+      let resumeThreadCandidate: string | undefined
+      for (let j = idx + 1; j < stmt.length; j++) {
+        const t = stmt[j]!
+        if (t === '--') break
+        if (t === '-C' || t === '--cd') {
+          explicitCdSpecified = true
+          const rawArg = stmt[j + 1]
+          const expanded = rawArg ? resolveShellVarValue(rawArg, vars) : undefined
+          explicitCdResolved = expanded ? resolveShellDir(cwdUnknown ? '' : currentCwd, expanded) : undefined
+          j++
+          continue
+        }
+        if (t.startsWith('--cd=')) {
+          explicitCdSpecified = true
+          const expanded = resolveShellVarValue(t.slice('--cd='.length), vars)
+          explicitCdResolved = expanded ? resolveShellDir(cwdUnknown ? '' : currentCwd, expanded) : undefined
+          continue
+        }
+        if (t.startsWith('-C=')) {
+          explicitCdSpecified = true
+          const expanded = resolveShellVarValue(t.slice('-C='.length), vars)
+          explicitCdResolved = expanded ? resolveShellDir(cwdUnknown ? '' : currentCwd, expanded) : undefined
+          continue
+        }
+        if (CODEX_VALUE_FLAGS.has(t)) {
+          j++
+          continue
+        }
+        if (t.startsWith('-')) continue
+        if (!sawSubcommand) {
+          sawSubcommand = true
+          if (t === 'exec' || t === 'e') isExec = true
+          continue
+        }
+        if (isExec && !isResume && t === 'resume') {
+          isResume = true
+          continue
+        }
+        if (isExec && isResume && !resumeThreadCandidate) {
+          const expanded = resolveShellVarValue(t, vars)
+          if (expanded && LOOKS_LIKE_THREAD_ID_RE.test(expanded)) resumeThreadCandidate = expanded
+        }
+      }
+      if (isExec) {
+        foundCodexExec = true
+        if (explicitCdSpecified) {
+          if (explicitCdResolved) launchDirs.push(explicitCdResolved)
+        } else if (!cwdUnknown && currentCwd) {
+          launchDirs.push(currentCwd)
+        }
+        if (resumeThreadCandidate) resumeThreads.push(resumeThreadCandidate)
+      }
+    }
+  }
+
+  if (!foundCodexExec) return undefined
+  return { dirs: [...new Set(launchDirs)], threads: [...new Set(resumeThreads)] }
 }

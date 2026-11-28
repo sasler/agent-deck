@@ -1,17 +1,20 @@
 // agent-deck watcher: tails Codex rollout files and agent-deck run folders,
 // printing one compact JSON event per line for the hooks module to read.
 //
-//   node watch.mjs <codexSessionsDir> <runsDir> <projectCwd> <sinceMs> [offsetsJson]
+//   node watch.mjs <codexSessionsDir> <runsDir> <projectCwdOrScopeJson> <sinceMs> [offsetsJson] [controlFile]
 //
-// Rollouts whose cwd is inside the project (or inside a Claude scratchpad for
-// this project) are tailed from the start (or a saved byte offset); others only
-// from their last 256 KB, and only their rate limits are reported.
+// Rollouts whose cwd is inside any known root, contains a known Claude session id
+// segment, matches the legacy scratchpad slug, belongs to a managed run or explicit
+// imported thread id, or whose exec activity time falls inside a directory-scoped
+// claim window in the control file are tailed from the start (or a saved byte
+// offset); others only from their last 256 KB, and only their rate limits (plus one
+// 'foreign' notice if active after `since`) are reported.
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { limitsOf, newestLimits } from './codex-limits.mjs'
 
-const [, , sessionsDir, runsDir, projectCwd, sinceArg, offsetsArg] = process.argv
+const [, , sessionsDir, runsDir, projectArg, sinceArg, offsetsArg, controlArg] = process.argv
 const since = Number(sinceArg) || Date.now() - 30 * 60_000
 const initialOffsets = (() => {
   if (!offsetsArg) return {}
@@ -29,28 +32,124 @@ const initialOffsets = (() => {
 })()
 const TICK_MS = 1000
 const MAX_CHUNK = 8 * 1024 * 1024
+const THREAD_MISS_RETRY_MS = 5_000
 
-const norm = p =>
-  String(p ?? '')
+const norm = p => {
+  let s = String(p ?? '')
+    .trim()
     .replace(/^file:\/\/\/?/i, '')
     .replace(/\\/g, '/')
-    .replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:')
-    .replace(/\/+$/, '')
-    .toLowerCase()
-const project = norm(projectCwd)
-const slug = project.replace(/[^a-z0-9]/g, '-')
-const isOurs = cwd => {
+  if (!s) return ''
+  const uncExt = /^\/\/[?.]\/unc\/([^/]+)\/([^/]+)(\/.*)?$/i.exec(s)
+  if (uncExt) s = `//${uncExt[1]}/${uncExt[2]}${uncExt[3] ?? ''}`
+  else s = s.replace(/^\/\/[?.]\/([a-zA-Z]:(?:\/|$).*)$/, '$1')
+  s = s.replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:')
+  if (s.startsWith('//')) s = '//' + s.slice(2).replace(/\/+/g, '/')
+  else s = s.replace(/\/+/g, '/')
+  if (s.length > 1) s = s.replace(/\/+$/, '')
+  return s.toLowerCase()
+}
+
+const isInside = (cwdNorm, rootNorm) => !!rootNorm && (cwdNorm === rootNorm || cwdNorm.startsWith(rootNorm + '/'))
+
+const scope = (() => {
+  const raw = String(projectArg ?? '').trim()
+  if (raw.startsWith('{')) {
+    try {
+      const s = JSON.parse(raw)
+      const roots = Array.isArray(s.roots) ? [...new Set(s.roots.map(norm).filter(Boolean))] : []
+      const ids = Array.isArray(s.ids) ? [...new Set(s.ids.map(x => String(x ?? '').trim().toLowerCase()).filter(Boolean))] : []
+      const control = typeof controlArg === 'string' && controlArg ? controlArg : typeof s.control === 'string' ? s.control : ''
+      return { roots, ids, control }
+    } catch {}
+  }
+  const single = norm(raw)
+  return { roots: single ? [single] : [], ids: [], control: typeof controlArg === 'string' ? controlArg : '' }
+})()
+
+const slugs = scope.roots.map(r => r.replace(/[^a-z0-9]/g, '-')).filter(Boolean)
+
+let controlStamp = ''
+let extraRoots = []
+const extraThreads = new Set()
+const managedThreads = new Set()
+/** @type {{ from: number, to: number, dirs: string[] }[]} */
+let claims = []
+
+const reloadControl = () => {
+  if (!scope.control) return
+  let stat
+  try {
+    stat = fs.statSync(scope.control)
+  } catch {
+    return
+  }
+  const stamp = `${stat.mtimeMs}:${stat.size}`
+  if (stamp === controlStamp) return
+  let data
+  try {
+    data = JSON.parse(fs.readFileSync(scope.control, 'utf8'))
+  } catch {
+    // Do not advance controlStamp on a transient/partial read so the next tick retries.
+    return
+  }
+  if (!data || typeof data !== 'object') return
+  controlStamp = stamp
+  extraRoots = Array.isArray(data.roots) ? [...new Set(data.roots.map(norm).filter(Boolean))] : []
+  extraThreads.clear()
+  if (Array.isArray(data.threads)) {
+    for (const id of data.threads) {
+      if (typeof id === 'string' && id.trim()) extraThreads.add(id.trim())
+    }
+  }
+  claims = Array.isArray(data.claims)
+    ? data.claims
+        .filter(w => w && typeof w.from === 'number' && typeof w.to === 'number' && Number.isFinite(w.from) && Number.isFinite(w.to))
+        .map(w => ({
+          from: w.from,
+          to: w.to,
+          dirs: Array.isArray(w.dirs) ? [...new Set(w.dirs.map(norm).filter(Boolean))] : [],
+        }))
+        .filter(w => w.dirs.length > 0)
+    : []
+}
+
+const isOurs = (cwd, activityTs = 0, isExec = false, thread = '') => {
+  if (thread && (managedThreads.has(thread) || extraThreads.has(thread))) return true
   const c = norm(cwd)
-  return (project && (c === project || c.startsWith(project + '/'))) || (slug && c.includes(`/claude/${slug}/`))
+  if (!c) return false
+  for (const r of scope.roots) {
+    if (isInside(c, r)) return true
+  }
+  for (const r of extraRoots) {
+    if (isInside(c, r)) return true
+  }
+  if (scope.ids.length) {
+    const segs = c.split('/')
+    for (const id of scope.ids) {
+      if (segs.includes(id)) return true
+    }
+  }
+  for (const slug of slugs) {
+    if (c.includes(`/claude/${slug}/`)) return true
+  }
+  if (isExec && activityTs > 0) {
+    for (const w of claims) {
+      if (activityTs >= w.from && activityTs <= w.to && w.dirs.some(d => isInside(c, d))) return true
+    }
+  }
+  return false
 }
 
 const emit = obj => process.stdout.write(JSON.stringify(obj) + '\n')
 const base = p => String(p ?? '').replace(/^file:\/\/\/?/i, '').split(/[\\/]/).pop()
 const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n) + '…' : s)
 
-/** @type {Map<string, {offset: number, matched: boolean, thread: string, partial: Buffer, skipFirst: boolean}>} */
+/** @type {Map<string, {offset: number, matched: boolean, thread: string, partial: Buffer, skipFirst: boolean, cwd: string, metaTs: number, activityTs: number, isExec: boolean, foreignEmitted: boolean}>} */
 const files = new Map()
 const runs = new Map() // run id -> thread id once known
+/** Cache for resolving older/arbitrary-date rollouts by thread id: threadId -> { file: string | null, at: number } */
+const threadFileCache = new Map()
 
 const dayDirs = () => {
   const out = []
@@ -87,6 +186,84 @@ const readRangeBuf = (file, start, length) => {
   } finally {
     fs.closeSync(fd)
   }
+}
+
+/** Reads the newest valid JSON line timestamp from the tail of `file`, or 0 when unavailable. */
+const readLastTimestamp = (file, size) => {
+  if (!size || size <= 0) return 0
+  const start = Math.max(0, size - 16_384)
+  try {
+    const text = readRangeBuf(file, start, size - start).toString('utf8')
+    const lines = text.split('\n')
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim()
+      if (!line.startsWith('{') || !line.includes('"timestamp"')) continue
+      try {
+        const o = JSON.parse(line)
+        const ts = Date.parse(o.timestamp ?? o.payload?.timestamp)
+        if (Number.isFinite(ts) && ts > 0) return ts
+      } catch {}
+    }
+  } catch {}
+  return 0
+}
+
+/** Finds a rollout file anywhere under `sessionsDir` by thread id (newest date dirs first), cached per id. */
+const findThreadFile = threadId => {
+  for (const [file, st] of files) {
+    if (st.thread === threadId) return file
+  }
+  const cached = threadFileCache.get(threadId)
+  if (cached) {
+    if (cached.file) return cached.file
+    if (Date.now() - cached.at < THREAD_MISS_RETRY_MS) return null
+  }
+  const listDesc = dir => {
+    try {
+      return fs.readdirSync(dir).sort((a, b) => b.localeCompare(a))
+    } catch {
+      return []
+    }
+  }
+  let found = null
+  outer: for (const year of listDesc(sessionsDir)) {
+    if (!/^\d{4}$/.test(year)) continue
+    const yDir = path.join(sessionsDir, year)
+    for (const month of listDesc(yDir)) {
+      if (!/^\d{2}$/.test(month)) continue
+      const mDir = path.join(yDir, month)
+      for (const day of listDesc(mDir)) {
+        if (!/^\d{2}$/.test(day)) continue
+        const dDir = path.join(mDir, day)
+        const names = listDesc(dDir).filter(n => n.endsWith('.jsonl'))
+        // Prefer filename match first before opening files.
+        for (const name of names) {
+          if (!name.includes(threadId)) continue
+          const file = path.join(dDir, name)
+          try {
+            const meta = JSON.parse(readHead(file, 8192).split('\n')[0])
+            if (meta?.type === 'session_meta' && (meta.payload?.id ?? path.basename(file)) === threadId) {
+              found = file
+              break outer
+            }
+          } catch {}
+        }
+        for (const name of names) {
+          if (name.includes(threadId)) continue
+          const file = path.join(dDir, name)
+          try {
+            const meta = JSON.parse(readHead(file, 8192).split('\n')[0])
+            if (meta?.type === 'session_meta' && meta.payload?.id === threadId) {
+              found = file
+              break outer
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+  threadFileCache.set(threadId, { file: found, at: Date.now() })
+  return found
 }
 
 const commandLabel = item => {
@@ -163,7 +340,6 @@ const callLabel = p => {
   return `${ns ? ns + '.' : ''}${p.name ?? 'tool'}${what ? ' ' + clip(String(what).replace(/\s+/g, ' '), 90) : ''}`
 }
 
-
 const handleLine = (state, line, off) => {
   if (!line.includes('"type"')) return
   let o
@@ -173,7 +349,9 @@ const handleLine = (state, line, off) => {
     return
   }
   const f = state.thread
-  const ts = Date.parse(o.timestamp) || Date.now()
+  const parsedTs = Date.parse(o.timestamp)
+  const ts = Number.isFinite(parsedTs) ? parsedTs : Date.now()
+  if (Number.isFinite(parsedTs) && parsedTs > state.activityTs) state.activityTs = parsedTs
   const p = o.payload ?? {}
 
   if (o.type === 'event_msg' && p.type === 'token_count') {
@@ -204,8 +382,6 @@ const handleLine = (state, line, off) => {
   if (!state.matched) return
 
   if (o.type === 'response_item') {
-    // Code mode and namespaced tools: one call can run for minutes (a JS cell driving many tools,
-    // a `wait` on a cell), so show it while it runs; its *_output line marks it done.
     if (p.type === 'custom_tool_call' || p.type === 'function_call') {
       const label = callLabel(p)
       if (label && p.call_id) emit({ f, ts, off, t: 'act', id: p.call_id, label, status: 'running' })
@@ -228,27 +404,19 @@ const handleLine = (state, line, off) => {
   }
 }
 
-const tailFile = (file, stat) => {
-  let state = files.get(file)
-  if (!state) {
-    let meta
-    try {
-      meta = JSON.parse(readHead(file).split('\n')[0])
-    } catch {
-      return // first line not complete yet; try next tick
-    }
-    if (meta?.type !== 'session_meta') return
-    const thread = meta.payload?.id ?? path.basename(file)
-    const matched = isOurs(meta.payload?.cwd)
-    const savedOffset = initialOffsets[thread]
-    const resumeAt = matched && typeof savedOffset === 'number' && savedOffset > 0 && savedOffset <= stat.size ? savedOffset : 0
-    const offset = matched ? resumeAt : Math.max(0, stat.size - 262_144)
-    state = { offset, matched, thread, partial: Buffer.alloc(0), skipFirst: !matched && offset > 0 }
-    files.set(file, state)
-    if (matched && resumeAt === 0) {
-      emit({ f: thread, ts: Date.parse(meta.payload?.timestamp ?? meta.timestamp) || stat.birthtimeMs, t: 'meta', cwd: meta.payload?.cwd, file })
-    }
+const promoteToMatched = (file, stat, state) => {
+  const savedOffset = initialOffsets[state.thread]
+  const resumeAt = typeof savedOffset === 'number' && savedOffset > 0 && savedOffset <= stat.size ? savedOffset : 0
+  state.matched = true
+  state.offset = resumeAt
+  state.partial = Buffer.alloc(0)
+  state.skipFirst = false
+  if (resumeAt === 0) {
+    emit({ f: state.thread, ts: state.metaTs, t: 'meta', cwd: state.cwd, file })
   }
+}
+
+const readChunks = (file, stat, state) => {
   // Catch up in chunks, at most 8 per tick so one huge file can't stall the rest.
   for (let i = 0; i < 8 && stat.size > state.offset; i++) {
     const length = Math.min(MAX_CHUNK, stat.size - state.offset)
@@ -273,28 +441,81 @@ const tailFile = (file, stat) => {
   }
 }
 
+const tailFile = (file, stat) => {
+  let state = files.get(file)
+  if (!state) {
+    let meta
+    try {
+      meta = JSON.parse(readHead(file).split('\n')[0])
+    } catch {
+      return // first line not complete yet; try next tick
+    }
+    if (meta?.type !== 'session_meta') return
+    const thread = meta.payload?.id ?? path.basename(file)
+    const cwd = typeof meta.payload?.cwd === 'string' ? meta.payload.cwd : ''
+    const metaTs = Date.parse(meta.payload?.timestamp ?? meta.timestamp) || stat.birthtimeMs
+    const lastLineTs = readLastTimestamp(file, stat.size)
+    const activityTs = Math.max(metaTs, lastLineTs || stat.mtimeMs)
+    const orig = String(meta.payload?.originator ?? '').toLowerCase()
+    const src = typeof meta.payload?.source === 'string' ? meta.payload.source.toLowerCase() : ''
+    const isExec = orig === 'codex_exec' || src === 'exec'
+    const matched = isOurs(cwd, activityTs, isExec, thread)
+    const savedOffset = initialOffsets[thread]
+    const resumeAt = matched && typeof savedOffset === 'number' && savedOffset > 0 && savedOffset <= stat.size ? savedOffset : 0
+    const offset = matched ? resumeAt : Math.max(0, stat.size - 262_144)
+    state = { offset, matched, thread, partial: Buffer.alloc(0), skipFirst: !matched && offset > 0, cwd, metaTs, activityTs, isExec, foreignEmitted: false }
+    files.set(file, state)
+    if (matched && resumeAt === 0) {
+      emit({ f: thread, ts: metaTs, t: 'meta', cwd, file })
+    } else if (!matched && activityTs >= since) {
+      state.foreignEmitted = true
+      emit({ t: 'foreign', f: thread, ts: activityTs, cwd })
+    }
+  } else if (!state.matched) {
+    if (stat.size > state.offset) {
+      readChunks(file, stat, state)
+      if (stat.mtimeMs > state.activityTs) state.activityTs = stat.mtimeMs
+    }
+    if (isOurs(state.cwd, state.activityTs, state.isExec, state.thread)) {
+      promoteToMatched(file, stat, state)
+    } else if (!state.foreignEmitted && state.activityTs >= since) {
+      state.foreignEmitted = true
+      emit({ t: 'foreign', f: state.thread, ts: state.activityTs, cwd: state.cwd })
+    }
+  }
+  readChunks(file, stat, state)
+}
+
 const scanRuns = () => {
+  const events = []
   let dirs = []
   try {
     dirs = fs.readdirSync(runsDir)
   } catch {
-    return
+    return events
   }
   for (const id of dirs) {
     if (runs.has(id)) continue
-    const events = path.join(runsDir, id, 'events.jsonl')
+    const eventsFile = path.join(runsDir, id, 'events.jsonl')
     try {
-      const first = readHead(events, 4096).split('\n')[0]
+      const first = readHead(eventsFile, 4096).split('\n')[0]
       const o = JSON.parse(first)
       if (o?.type === 'thread.started' && o.thread_id) {
         runs.set(id, o.thread_id)
-        emit({ t: 'run', run: id, thread: o.thread_id })
+        managedThreads.add(o.thread_id)
+        events.push({ t: 'run', run: id, thread: o.thread_id })
       }
     } catch {}
   }
+  return events
 }
 
 const tick = () => {
+  reloadControl()
+  // Scan managed run folders first so their thread ids are in `managedThreads` before rollout classification,
+  // then emit their `run` events after the rollout pass.
+  const runEvents = scanRuns()
+  const visited = new Set()
   for (const dir of dayDirs()) {
     let names = []
     try {
@@ -305,6 +526,7 @@ const tick = () => {
     for (const name of names) {
       if (!name.endsWith('.jsonl')) continue
       const file = path.join(dir, name)
+      visited.add(file)
       let stat
       try {
         stat = fs.statSync(file)
@@ -317,7 +539,18 @@ const tick = () => {
       } catch {}
     }
   }
-  scanRuns()
+  // Resolve explicitly tracked threads (managed runs, Show here, `codex exec resume <id>`) across all date dirs.
+  const wantedThreads = new Set([...managedThreads, ...extraThreads])
+  for (const threadId of wantedThreads) {
+    const file = findThreadFile(threadId)
+    if (!file || visited.has(file)) continue
+    visited.add(file)
+    try {
+      const stat = fs.statSync(file)
+      tailFile(file, stat)
+    } catch {}
+  }
+  for (const ev of runEvents) emit(ev)
 }
 
 // Seed the limit bars from the newest reading on the machine, whatever its age; ts is when Codex wrote it.
