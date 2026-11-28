@@ -13,7 +13,6 @@ import {
   codexArgs,
   codexBinaryLabel,
   costOf,
-  keepWarmValue,
   newCodexCard,
   newStrataCard,
   parseCodexConfig,
@@ -22,8 +21,8 @@ import {
   strataTitle,
   toLimitWindows,
 } from '../hooks/register'
-import { cacheView, fmtDuration, freshCache, isCold, parseDuration, ttlFor, isGatewayUrl } from '../hooks/cache'
-import { DELIVERY_CLAIM_TTL_MS, deliveryClaim, isDeliveryTaken, readDeliveryMark } from '../hooks/harness'
+import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderThumbAt, ttlFor } from '../hooks/cache'
+import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, isDeliveryTaken, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
 import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
@@ -279,53 +278,111 @@ test('a long title wraps on its own line on an open card', async ($, on) => {
   await ui.unmount()
 })
 
-test('the pane arms and stops keep-warm', async ($, on) => {
+test('the pane arms and stops keep-warm via the Client slider (pointer and keys)', async ($, on) => {
   mock.clock(on)
   mock.store(on)
   on('session.id', () => ({ value: 'sid-1' }))
-  const ui = await $.ui.mount({
-    plugin: 'agent-deck',
-    surface: 'desktop',
-    component: 'Pane',
-    requestId: 'agent-deck',
-    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
-  })
-  expect(await ui.find({ text: /Prompt cache/ })).toBeDefined()
-  expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
-  await ui.select({ key: 'kw-window', value: '4' })
-  await ui.redraw()
-  expect(await ui.find({ text: /keep-warm 4h00m/ })).toBeDefined()
-  await ui.select({ key: 'kw-window', value: 'off' })
-  await ui.redraw()
-  expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
-  await ui.unmount()
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({
+      plugin: 'agent-deck',
+      surface,
+      component: 'Pane',
+      requestId: 'agent-deck',
+      props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
+    })
+    await ui.resize({ columns: 25, rows: 1, in: 'kw-slider' })
+    expect(await ui.find({ text: /Prompt cache/ })).toBeDefined()
+    expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+    expect(await ui.find({ in: 'kw-slider', text: 'Off' })).toBeDefined()
+
+    // Dragging updates the local label immediately without arming until pointer up.
+    await ui.pointer({ type: 'down', x: 10, y: 0, button: 'left', in: 'kw-slider' })
+    expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+    await ui.pointer({ type: 'move', x: 24, y: 0, button: 'left', in: 'kw-slider' })
+    expect(await ui.find({ in: 'kw-slider', text: '24h' })).toBeDefined()
+    await ui.pointer({ type: 'up', x: 24, y: 0, button: 'left', in: 'kw-slider' })
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 24h00m/ })).toBeDefined()
+
+    // Left/right arrow keys step by 1h and post immediately.
+    await ui.key({ key: 'left', in: 'kw-slider' })
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 23h00m/ })).toBeDefined()
+    await ui.key({ key: 'right', in: 'kw-slider' })
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 24h00m/ })).toBeDefined()
+
+    // Pointer to x=0 turns keep-warm off.
+    await ui.pointer({ type: 'down', x: 0, y: 0, button: 'left', in: 'kw-slider' })
+    await ui.pointer({ type: 'up', x: 0, y: 0, button: 'left', in: 'kw-slider' })
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+    await ui.unmount()
+  }
 })
 
-test('keep-warm picker shows the window that holds what is left', () => {
-  expect(keepWarmValue(undefined)).toBe('off')
-  expect(keepWarmValue(110 * 60_000)).toBe('2')
-  expect(keepWarmValue(3 * 3_600_000)).toBe('4')
-  expect(keepWarmValue(5.5 * 3_600_000)).toBe('6')
+test('keep-warm slider pure helpers clamp hours, ceil remaining time and map cells', () => {
+  expect(clampKeepWarmHours(-3)).toBe(0)
+  expect(clampKeepWarmHours(0)).toBe(0)
+  expect(clampKeepWarmHours(5.6)).toBe(6)
+  expect(clampKeepWarmHours(99)).toBe(24)
+  expect(clampKeepWarmHours(Number.NaN)).toBe(0)
+
+  expect(keepWarmHoursOf(undefined)).toBe(0)
+  expect(keepWarmHoursOf(0)).toBe(0)
+  expect(keepWarmHoursOf(-5000)).toBe(0)
+  expect(keepWarmHoursOf(110 * 60_000)).toBe(2)
+  expect(keepWarmHoursOf(3 * 3_600_000)).toBe(3)
+  expect(keepWarmHoursOf(5.5 * 3_600_000)).toBe(6)
+  expect(keepWarmHoursOf(30 * 3_600_000)).toBe(24)
+
+  expect(sliderHoursAt(-2, 25)).toBe(0)
+  expect(sliderHoursAt(0, 25)).toBe(0)
+  expect(sliderHoursAt(12, 25)).toBe(12)
+  expect(sliderHoursAt(24, 25)).toBe(24)
+  expect(sliderHoursAt(50, 25)).toBe(24)
+  expect(sliderThumbAt(0, 25)).toBe(0)
+  expect(sliderThumbAt(12, 25)).toBe(12)
+  expect(sliderThumbAt(24, 25)).toBe(24)
 })
 
-test('mobile, without a Select, keeps the keep-warm buttons', async ($, on) => {
+test('mobile and vscode, without Client, render keep-warm − / + / Off fallback buttons', async ($, on) => {
   mock.clock(on)
   mock.store(on)
   on('session.id', () => ({ value: 'sid-1' }))
-  const ui = await $.ui.mount({
-    plugin: 'agent-deck',
-    surface: 'mobile',
-    component: 'Pane',
-    requestId: 'agent-deck',
-    props: { title: 'Agents', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
-  })
-  await ui.press({ key: 'kw-2h' } as never)
-  await ui.redraw()
-  expect(await ui.find({ text: /keep-warm 2h00m/ })).toBeDefined()
-  await ui.press({ key: 'kw-stop' } as never)
-  await ui.redraw()
-  expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
-  await ui.unmount()
+  for (const surface of ['mobile', 'vscode'] as const) {
+    const ui = await $.ui.mount({
+      plugin: 'agent-deck',
+      surface,
+      component: 'Pane',
+      requestId: 'agent-deck',
+      props: { title: 'Agents', isFocused: false, bodyColumns: 40, placement: 'dock' } as never,
+    })
+    expect(await ui.find({ key: 'kw-slider' })).toBeUndefined()
+    expect(await ui.find({ key: 'kw-dec' })).toBeDefined()
+    expect(await ui.find({ key: 'kw-inc' })).toBeDefined()
+    expect(await ui.find({ key: 'kw-off' })).toBeDefined()
+    // Decrementing at 0 stays off.
+    await ui.press({ key: 'kw-dec' } as never)
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+    // Increment twice -> 2h.
+    await ui.press({ key: 'kw-inc' } as never)
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 1h00m/ })).toBeDefined()
+    await ui.press({ key: 'kw-inc' } as never)
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 2h00m/ })).toBeDefined()
+    // Decrement once -> 1h.
+    await ui.press({ key: 'kw-dec' } as never)
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm 1h00m/ })).toBeDefined()
+    // Off button stops keep-warm.
+    await ui.press({ key: 'kw-off' } as never)
+    await ui.redraw()
+    expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+    await ui.unmount()
+  }
 })
 
 test('harness args: placeholders fill in, empty ones drop their flag', () => {
@@ -1279,7 +1336,7 @@ test('task routing: stored values, routes that can run, and the note', () => {
   expect(routedTasks({ ...routing, isOn: false }, hs, true)).toEqual([])
   const note = routingNote(routes)!
   expect(note).toMatch(/review \(reviewing a diff, branch or pull request\): agent_run with task "review" \(Copilot, model claude-opus-5-5\)/)
-  expect(note).toMatch(/implement \(writing or changing code\): the codex tool\./)
+  expect(note).toMatch(/implement \(writing or changing code\): the codex tool \(not `codex exec` through a shell, so the run shows in Agent Deck\)\./)
   expect(note).toMatch(/ui \(UI and visual design\): a Claude subagent \(the Agent tool, model opus\)/)
   expect(routingNote([])).toBeUndefined()
   expect(routingContext(note, undefined)).toBe(note)
@@ -2006,7 +2063,7 @@ test('a route keeps its effort, the note names it, and agent_run with the task a
   const routes = routedTasks(routing, hs, true)
   const note = routingNote(routes)!
   expect(note).toMatch(/agent_run with task "ui" \(Antigravity, model claude-opus-5-5-high, effort high\)\./)
-  expect(note).toMatch(/the codex tool, model gpt-6, effort xhigh\./)
+  expect(note).toMatch(/the codex tool \(not `codex exec` through a shell, so the run shows in Agent Deck\), model gpt-6, effort xhigh\./)
   expect(note).toMatch(/a Claude subagent \(the Agent tool, model opus, effort max\)\./)
   // Gemini takes no effort, so a stale pick isn't passed on.
   expect(note).toMatch(/agent_run with task "review" \(Gemini\)\./)
@@ -2105,10 +2162,10 @@ test('the top row holds keep-warm, Routing and Settings in that order, above the
   on('session.id', () => ({ value: 'sid-top' }))
   on('env.get', () => ({ value: undefined }))
   const ui = await mountPane($, 44)
-  const order = (await ui.findAll({})).map(e => (e as { key?: string }).key).filter(k => ['kw-window', 'r-toggle-main', 'h-open', 'cache'].includes(k ?? ''))
-  expect(order).toEqual(['kw-window', 'r-toggle-main', 'h-open', 'cache'])
-  expect(((await ui.find({ key: 'kw-window' })) as { props?: { label?: string } } | undefined)?.props?.label).toBe('♨\uFE0E Keep warm')
-  expect(await ui.find({ text: /keep-warm off · pick a window with Keep warm above/ })).toBeDefined()
+  const order = (await ui.findAll({})).map(e => (e as { key?: string }).key).filter(k => ['kw-slider', 'r-toggle-main', 'h-open', 'cache'].includes(k ?? ''))
+  expect(order).toEqual(['kw-slider', 'r-toggle-main', 'h-open', 'cache'])
+  expect(await ui.find({ text: '♨\uFE0E Keep warm' })).toBeDefined()
+  expect(await ui.find({ text: /keep-warm off · drag the Keep warm slider above/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2560,7 +2617,7 @@ test('an open card keeps a compact header, its model by name, and its last outpu
   await ui.unmount()
 })
 
-test('the Codex watcher starts with the session project root, not the shell cwd', async ($, on) => {
+test('the Codex watcher starts with the session project root, cwd, session id and control file', async ($, on) => {
   mock.clock(on, { now: 60 * 60_000 })
   mock.store(on, { harnesses: [], 'codex-enabled': true })
   on('session.id', () => ({ value: 'sid-watch-root' }))
@@ -2585,7 +2642,13 @@ test('the Codex watcher starts with the session project root, not the shell cwd'
 
   const watchArgv = spawned.find(argv => argv.some(a => a.endsWith('/bin/watch.mjs')))
   expect(watchArgv).toBeDefined()
-  expect(watchArgv?.[4]).toBe('C:\\src\\JumpInn')
+  const scope = JSON.parse(watchArgv![4]!) as { roots: string[]; ids: string[]; control?: string }
+  expect(scope.roots).toEqual([
+    'C:\\src\\JumpInn',
+    'C:\\src\\JumpInn\\test-results\\crown-walk',
+  ])
+  expect(scope.ids).toEqual(['sid-watch-root'])
+  expect(scope.control).toBe('C:\\Users\\me/.claude/agent-deck/watch/sid-watch-root.json')
 })
 
 // ---------- settings in their own pane ----------
@@ -4192,4 +4255,463 @@ test('9b: polling a running harness card whose pid is gone marks it failed with 
   await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
   for (let i = 0; i < 6; i++) await clock.advance(1000)
   expect(submits.length).toBe(1)
+})
+
+// ---------- 0.18.0: robust Codex watcher, fallbacks, slider & remote sessions ----------
+
+test('parseCodexShellCommand detects codex exec/e in Bash and PowerShell and resolves trivial vars', () => {
+  // Real command shape from scratchpad review run.
+  const realCmd =
+    'S="C:\\Users\\sasch\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\8fcc9dd0-7e34-4983-94c3-a2f261ee4170\\scratchpad"; ' +
+    '"$(npm prefix -g)/codex.cmd" exec --skip-git-repo-check -C "$S/review" -'
+  expect(parseCodexShellCommand(realCmd)).toEqual({
+    dirs: ['C:\\Users\\sasch\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\8fcc9dd0-7e34-4983-94c3-a2f261ee4170\\scratchpad/review'],
+  })
+
+  // PowerShell variable assignment, call operator and --cd.
+  expect(
+    parseCodexShellCommand('$S = "C:\\temp\\work"; & "C:\\npm\\codex.exe" exec --cd "$S\\sub" "review this"'),
+  ).toEqual({ dirs: ['C:\\temp\\work\\sub'] })
+
+  // cd + codex e shorthand + flags before subcommand.
+  expect(parseCodexShellCommand('cd "/tmp/my dir" && codex -m gpt-6 e --cd=/tmp/other "hi"')).toEqual({
+    dirs: ['/tmp/my dir', '/tmp/other'],
+  })
+
+  // Unresolved variables and subshells are skipped while still detecting codex exec.
+  expect(parseCodexShellCommand('codex exec -C "$UNKNOWN/review" --cd "$(mktemp -d)" -')).toEqual({ dirs: [] })
+
+  // Non-exec codex commands and echoed strings are ignored.
+  expect(parseCodexShellCommand('codex --version')).toBeUndefined()
+  expect(parseCodexShellCommand('echo "codex exec -C /tmp/a"')).toBeUndefined()
+  expect(parseCodexShellCommand('git status')).toBeUndefined()
+})
+
+test('Bash and PowerShell hooks write a claim window and dirs to the watch control file without modifying the call', async ($, on) => {
+  const start = Date.UTC(2026, 10, 28, 10)
+  mock.clock(on, { now: start })
+  mock.store(on, { harnesses: [], 'codex-enabled': true })
+  on('session.id', () => ({ value: 'sid-bash-obs' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  const normKey = (p: string) => p.replace(/\\/g, '/')
+  const written = new Map<string, string>()
+  on('fs.read', (_$, e) => {
+    const v = written.get(normKey(e.path))
+    return v === undefined ? { deny: 'not found' } : { value: v }
+  })
+  on('fs.write', (_$, e) => {
+    written.set(normKey(e.path), e.text)
+    return { value: undefined }
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } }
+  })
+  const calls: string[] = []
+  on('tool.call', (_$, e) => {
+    calls.push(`${e.tool}:${String((e as { command?: string }).command ?? '')}`)
+    return { result: 'ok' }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+
+  const bashRes = await $.tool.call({
+    tool: 'Bash',
+    tool_use_id: 'bash-1',
+    command: '"$(npm prefix -g)/codex.cmd" exec -C "C:\\Temp\\rev1" -',
+  } as never)
+  expect(bashRes).toEqual({ result: 'ok' })
+
+  const psRes = await $.tool.call({
+    tool: 'PowerShell',
+    tool_use_id: 'ps-1',
+    command: '$D = "C:\\Temp\\rev2"; codex.exe exec --cd "$D" -',
+  } as never)
+  expect(psRes).toEqual({ result: 'ok' })
+  expect(calls.length).toBe(2)
+
+  const controlPath = normKey('C:\\Users\\me/.claude/agent-deck/watch/sid-bash-obs.json')
+  const control = JSON.parse(written.get(controlPath) ?? '{}') as { roots: string[]; claims: { from: number; to: number }[] }
+  expect(control.roots).toEqual(['C:\\Temp\\rev1', 'C:\\Temp\\rev2'])
+  expect(control.claims.length).toBe(2)
+  expect(control.claims[0]).toEqual({ from: start - 5_000, to: start + 10 * 60_000 })
+})
+
+test('foreign Codex runs show a dim line with Show here that writes their cwds to the watch control file', async ($, on) => {
+  const start = Date.UTC(2026, 10, 28, 10)
+  mock.clock(on, { now: start })
+  mock.store(on, { harnesses: [], 'codex-enabled': true })
+  on('session.id', () => ({ value: 'sid-foreign' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  const normKey = (p: string) => p.replace(/\\/g, '/')
+  const written = new Map<string, string>()
+  on('fs.read', (_$, e) => {
+    const v = written.get(normKey(e.path))
+    return v === undefined ? { deny: 'not found' } : { value: v }
+  })
+  on('fs.write', (_$, e) => {
+    written.set(normKey(e.path), e.text)
+    return { value: undefined }
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    yield { stream: 'stdout' as const, text: JSON.stringify({ t: 'foreign', f: 'f-1', ts: start + 10, cwd: 'C:\\other\\a' }) + '\n' }
+    yield { stream: 'stdout' as const, text: JSON.stringify({ t: 'foreign', f: 'f-2', ts: start + 20, cwd: 'C:\\other\\b' }) + '\n' }
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+
+  const ui = await mountPane($, 60)
+  expect(await ui.find({ text: /Codex ran 2 times elsewhere/ })).toBeDefined()
+  expect(await ui.find({ key: 'codex-foreign-show' })).toBeDefined()
+  await ui.press({ key: 'codex-foreign-show' } as never)
+  await ui.redraw()
+  expect(await ui.find({ key: 'codex-foreign-show' })).toBeUndefined()
+  const control = JSON.parse(written.get(normKey('C:\\Users\\me/.claude/agent-deck/watch/sid-foreign.json')) ?? '{}') as { roots: string[] }
+  expect(control.roots).toEqual(['C:\\other\\a', 'C:\\other\\b'])
+  await ui.unmount()
+})
+
+test('watcher restarts with backoff on quick exits and gives up after 5 quick failures with one toast', async ($, on) => {
+  const clock = mock.clock(on, { now: 100_000 })
+  mock.store(on, { harnesses: [], 'codex-enabled': true })
+  on('session.id', () => ({ value: 'sid-watch-backoff' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  const toasts: string[] = []
+  on('ui.toast', (_$, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  let watchSpawns = 0
+  on('process.spawn', async function* (_$, e) {
+    if (e.argv.some(a => a.endsWith('/bin/watch.mjs'))) watchSpawns++
+    return { value: { code: 1, signal: null } }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+  expect(watchSpawns).toBe(1)
+  expect(toasts.filter(t => t.includes('watcher')).length).toBe(0)
+
+  // Backoff schedule: 2s, 10s, 60s, 60s -> 5th failure stops with one toast.
+  await clock.advance(2_000)
+  expect(watchSpawns).toBe(2)
+  await clock.advance(10_000)
+  expect(watchSpawns).toBe(3)
+  await clock.advance(60_000)
+  expect(watchSpawns).toBe(4)
+  await clock.advance(60_000)
+  expect(watchSpawns).toBe(5)
+  expect(toasts.filter(t => t.includes('watcher')).length).toBe(1)
+
+  // No further restarts after giving up.
+  await clock.advance(120_000)
+  expect(watchSpawns).toBe(5)
+})
+
+test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRoutes, note and resolveRun', () => {
+  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), model: 'gpt-6' }
+  const copilotByok = { ...fromPreset(PRESETS.find(p => p.id === 'copilot-api')!), provider: { type: 'openai' as const, baseUrl: 'https://example.com/v1' } }
+  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), model: 'gemini-4-neon-high' }
+  const oc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), model: 'github-copilot/gpt-6' }
+  const codexCli = fromPreset(PRESETS.find(p => p.id === 'codex-cli')!)
+  const claudeCli = fromPreset(PRESETS.find(p => p.id === 'claude-cli')!)
+  const custom = { ...fromPreset(PRESETS.find(p => p.id === 'custom')!), command: 'mycli' }
+  const hs = [copilot, copilotByok, agy, oc, codexCli, claudeCli, custom]
+
+  // Provider mapping
+  expect(routeMeterProvider('codex', undefined, hs)).toEqual({ provider: 'codex' })
+  expect(routeMeterProvider('claude', undefined, hs)).toEqual({ provider: 'claude' })
+  expect(routeMeterProvider('codex-cli', undefined, hs)).toEqual({ provider: 'codex' })
+  expect(routeMeterProvider('claude-cli', undefined, hs)).toEqual({ provider: 'claude' })
+  expect(routeMeterProvider('copilot', undefined, hs)).toEqual({ provider: 'copilot' })
+  expect(routeMeterProvider('copilot-api', undefined, hs)).toBeUndefined()
+  expect(routeMeterProvider('antigravity', undefined, hs)).toEqual({ provider: 'antigravity', agyGroup: 'gemini' })
+  expect(routeMeterProvider('antigravity', 'gemini-4-argon-high', hs)).toEqual({ provider: 'antigravity', agyGroup: 'argon' })
+  expect(routeMeterProvider('antigravity', 'claude-opus-5-5-high', hs)).toEqual({ provider: 'antigravity', agyGroup: 'other' })
+  expect(routeMeterProvider('opencode', undefined, hs)).toEqual({ provider: 'copilot' })
+  expect(routeMeterProvider('opencode', 'openai/gpt-6', hs)).toBeUndefined()
+  expect(routeMeterProvider('custom', undefined, hs)).toBeUndefined()
+
+  // Live usage ignores windows whose reset time is in the past.
+  const now = 1_000_000
+  const lim = {
+    codex: [
+      { label: '5h', percent: 99, resetsAt: now - 1000 },
+      { label: '7d', percent: 92, resetsAt: now + 60_000 },
+    ],
+    claude: [{ label: '5h', percent: 40, resetsAt: now + 60_000 }],
+    copilot: [{ label: 'mo', name: 'Monthly AI credits', percent: 55, resetsAt: now + 60_000 }],
+    antigravity: [
+      { label: 'Gemini 7d', name: 'Gemini · Weekly limit', percent: 94, resetsAt: now + 60_000, group: 'gemini' },
+      { label: 'Argon 7d', name: 'Argon · Weekly limit', percent: 20, resetsAt: now + 60_000, group: 'argon' },
+    ],
+  }
+  expect(targetUsage('codex', undefined, hs, lim, now)).toEqual({ provider: 'codex', percent: 92, label: 'weekly limit' })
+  expect(targetUsage('antigravity', 'gemini-4-neon-high', hs, lim, now)?.percent).toBe(94)
+  expect(targetUsage('antigravity', 'gemini-4-argon-high', hs, lim, now)?.percent).toBe(20)
+
+  // loadRouting validates fallbacks & fallbackAt.
+  expect(
+    loadRouting({
+      isOn: true,
+      fallbackAt: 85,
+      routes: [
+        {
+          task: 'review',
+          target: 'codex',
+          fallbacks: [{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, 'bad'],
+        },
+      ],
+    }),
+  ).toEqual({
+    isOn: true,
+    fallbackAt: 85,
+    routes: [{ task: 'review', target: 'codex', fallbacks: [{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }] }],
+  })
+  expect(loadRouting({ isOn: true, fallbackAt: 999, routes: [] })).toEqual({ isOn: true, routes: [] })
+  expect(DEFAULT_FALLBACK_AT).toBe(90)
+
+  // effectiveRoutes switches when usage >= fallbackAt, or keeps primary with nearLimit when no fallback is free.
+  const routing = {
+    isOn: true,
+    fallbackAt: 90,
+    routes: [
+      {
+        task: 'review',
+        target: 'codex',
+        fallbacks: [
+          { target: 'antigravity', model: 'gemini-4-neon-high' }, // 94% -> skipped
+          { target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, // 55% -> chosen!
+        ],
+      },
+      {
+        task: 'research',
+        target: 'antigravity',
+        model: 'gemini-4-neon-high',
+        fallbacks: [{ target: 'codex' }], // 92% -> skipped, so research stays primary with nearLimit
+      },
+    ],
+  }
+  const eff = effectiveRoutes(routing, hs, true, lim, now)
+  expect(eff).toEqual([
+    {
+      kind: 'harness',
+      task: 'review',
+      harness: 'copilot',
+      name: 'Copilot',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      fallbackFrom: { name: 'Codex', percent: 92, label: 'weekly limit' },
+    },
+    {
+      kind: 'harness',
+      task: 'research',
+      harness: 'antigravity',
+      name: 'Antigravity',
+      model: 'gemini-4-neon-high',
+      effort: undefined,
+      nearLimit: { name: 'Antigravity', percent: 94, label: 'Gemini · Weekly limit' },
+    },
+  ])
+
+  const note = routingNote(eff)!
+  expect(note).toContain('agent_run with task "review" (Copilot, model claude-opus-5-5, effort high) — fallback: Codex is at 92% of its weekly limit.')
+  expect(note).toContain('Antigravity is at 94% of its Gemini · Weekly limit and no fallback is free; warn the person before starting large work.')
+  expect(note).toContain('Use the fallback until the note changes.')
+
+  // resolveRun uses the effective fallback and returns fallbackFrom.
+  expect(resolveRun({ task: 'review' }, routing, hs, true, lim, now)).toEqual({
+    harness: 'copilot',
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    fallbackFrom: { name: 'Codex', percent: 92, label: 'weekly limit' },
+  })
+  expect(fallbackReason({ name: 'Codex', percent: 92, label: 'weekly limit' })).toBe('Codex is at 92% of its weekly limit')
+})
+
+test('routing fallbacks: Settings UI edits fallbacks and threshold, pane shows active fallback, and agent_run reports it', async ($, on) => {
+  const start = Date.UTC(2026, 10, 28, 12)
+  mock.clock(on, { now: start })
+  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), models: [{ id: 'claude-opus-5-5', name: 'Opus 5.5' }] }
+  const store = memStore(on, {
+    harnesses: [copilot],
+    'codex-enabled': true,
+    routing: {
+      isOn: true,
+      routes: [{ task: 'review', target: 'codex' }],
+    },
+  })
+  on('session.id', () => ({ value: 'sid-fb-ui' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  const toasts: string[] = []
+  on('ui.toast', (_$, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('fs.exists', () => ({ value: false }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    yield {
+      stream: 'stdout' as const,
+      text:
+        JSON.stringify({
+          t: 'limits',
+          ts: start,
+          source: 'live',
+          limits: { windows: [{ minutes: 10080, percent: 93, resetsAt: start + 86_400_000 }] },
+        }) + '\n',
+    }
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+
+  // Configure fallback and threshold in Settings → Task routing.
+  const settings = await mountSettings($, 80)
+  await settings.press({ key: 's-tab-routing' } as never)
+  await settings.select({ key: 'routing-fallback-at', value: '80' })
+  await settings.press({ key: 'r-review-fb-add' } as never)
+  await settings.select({ key: 'r-review-fb-0-target', value: 'copilot' })
+  await settings.select({ key: 'r-review-fb-0-model', value: 'claude-opus-5-5' })
+  await settings.select({ key: 'r-review-fb-0-effort', value: 'high' })
+  const saved = store.get('routing') as { fallbackAt?: number; routes: { task: string; fallbacks?: { target: string; model?: string; effort?: string }[] }[] }
+  expect(saved.fallbackAt).toBe(80)
+  expect(saved.routes[0]?.fallbacks).toEqual([{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }])
+
+  // Toast fired once for switching to fallback.
+  expect(toasts.some(t => t.includes('review switched to fallback Copilot'))).toBe(true)
+
+  // Pane shows active fallback dim line.
+  const pane = await mountPane($, 80)
+  expect(await pane.find({ text: /review → Copilot \(Codex 93%\)/ })).toBeDefined()
+
+  // agent_run with task "review" runs on the fallback and says why.
+  const ran = (await $.tool.call({
+    tool: 'mcp__agent-deck__agent_run',
+    tool_use_id: 'fb-run-1',
+    task: 'review',
+    prompt: 'check diff',
+  } as never)) as { result?: string }
+  expect(ran.result).toMatch(/Copilot run .* started/)
+  expect(ran.result).toMatch(/Fallback used \(Codex is at 93% of its weekly limit\)/)
+
+  // Remove fallback button removes the row.
+  await settings.press({ key: 'r-review-fb-0-remove' } as never)
+  const afterRemove = store.get('routing') as { routes: { task: string; fallbacks?: unknown[] }[] }
+  expect(afterRemove.routes[0]?.fallbacks).toBeUndefined()
+
+  await pane.unmount()
+  await settings.unmount()
+})
+
+test('session.attach opens the pane and mobile surface renders pane and settings without crashing', async ($, on) => {
+  const start = Date.UTC(2026, 10, 28, 12)
+  const clock = mock.clock(on, { now: start })
+  const copilot = fromPreset(PRESETS.find(p => p.id === 'copilot')!)
+  mock.store(on, {
+    harnesses: [copilot],
+    'codex-enabled': true,
+    routing: {
+      isOn: true,
+      fallbackAt: 90,
+      routes: [{ task: 'review', target: 'codex', fallbacks: [{ target: 'copilot', model: 'gpt-6' }] }],
+    },
+  })
+  on('session.id', () => ({ value: 'sid-remote' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.attach', (_$, e) => ({ clientId: e.clientId }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  const opened: string[] = []
+  on('ui.open', (_$, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } } as never
+  })
+  on('env.get', () => ({ value: undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+  const opensBefore = opened.length
+  await $.session.attach({ surface: 'mobile', clientId: 'phone-1' })
+  await clock.settle()
+  expect(opened.length).toBeGreaterThan(opensBefore)
+  expect(opened.at(-1)).toBe('agent-deck')
+
+  // Mount the main pane on mobile and exercise keep-warm fallback buttons.
+  const mobilePane = await $.ui.mount({
+    plugin: 'agent-deck',
+    surface: 'mobile',
+    component: 'Pane',
+    requestId: 'agent-deck',
+    props: { title: 'Agent Deck', isFocused: false, bodyColumns: 38, placement: 'dock' } as never,
+  })
+  expect(await mobilePane.find({ key: 'kw-dec' })).toBeDefined()
+  expect(await mobilePane.find({ key: 'kw-inc' })).toBeDefined()
+  expect(await mobilePane.find({ key: 'kw-off' })).toBeDefined()
+  await mobilePane.press({ key: 'kw-inc' } as never)
+  await mobilePane.redraw()
+  expect(await mobilePane.find({ text: /keep-warm 1h00m/ })).toBeDefined()
+  await mobilePane.press({ key: 'kw-off' } as never)
+  await mobilePane.redraw()
+  expect(await mobilePane.find({ text: /keep-warm off/ })).toBeDefined()
+  await mobilePane.unmount()
+
+  // Mount settings on mobile (Task routing tab shows read-only fallback threshold and fallbacks).
+  const mobileSettings = await $.ui.mount({
+    plugin: 'agent-deck',
+    surface: 'mobile',
+    component: 'Pane',
+    requestId: 'agent-deck-settings',
+    props: { title: 'Agent Deck settings', isFocused: true, bodyColumns: 38, placement: 'dock' } as never,
+  })
+  await mobileSettings.press({ key: 's-tab-routing' } as never)
+  expect(await mobileSettings.find({ text: /Switch to a fallback at 90%/ })).toBeDefined()
+  expect(await mobileSettings.find({ text: /Fallbacks: Copilot · gpt-6/ })).toBeDefined()
+  await mobileSettings.unmount()
 })

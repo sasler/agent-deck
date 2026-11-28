@@ -1,11 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput, ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
 import {
   AGENT_RESULT_SPEC,
   AGY_VIEWS,
+  DEFAULT_FALLBACK_AT,
+  FALLBACK_AT_OPTIONS,
   effortLabel,
+  effectiveRoutes,
+  fallbackReason,
+  parseCodexShellCommand,
+  routeTargetName,
   shownWindows,
   CARD_MAX_BYTES,
   CARD_STALE_MS,
@@ -28,6 +34,7 @@ import {
   routeModels,
   shouldTakeCodexLimits,
   type PickerLevel,
+  type RoutedTask,
   CODEX_UPDATE_COMMAND,
   DEFAULT_ROUTING,
   DEFAULT_TASKS,
@@ -87,6 +94,7 @@ import {
 import {
   DEFAULT_WINDOW_MS,
   cacheView,
+  clampKeepWarmHours,
   coldUsd,
   fmtDuration,
   fmtTok,
@@ -94,6 +102,7 @@ import {
   freshCache,
   isCold,
   isGatewayUrl,
+  keepWarmHoursOf,
   parseDuration,
   pingEvery,
   priceOf,
@@ -132,6 +141,7 @@ const AGY_ACCENT = '#3186FF'
 const metersAtom = atom({ plugin: 'agent-deck', key: 'meters' } as const, DEFAULT_METERS)
 const routingAtom = atom({ plugin: 'agent-deck', key: 'routing' } as const, DEFAULT_ROUTING)
 const deliveredRunsAtom = atom({ plugin: 'agent-deck', key: 'deliveredRuns' } as const, [] as string[])
+const foreignCodexAtom = atom({ plugin: 'agent-deck', key: 'foreignCodex' } as const, [] as ForeignCodexRun[])
 const COPILOT_ACCENT = '#8957E5'
 /** The streamed output an open card shows before Show all: its last lines, newest at the bottom. */
 const OUTPUT_LINES = 12
@@ -173,25 +183,10 @@ export const fmtElapsed = (ms: number): string => {
 export const filledCells = (percent: number, width: number): number =>
   Math.round((Math.min(100, Math.max(0, percent)) / 100) * width)
 
-/** The pane's keep-warm picker: off, or a window in hours. */
-export const KEEPWARM_OPTIONS = [
-  { value: 'off', label: 'Off' },
-  { value: '2', label: '2h' },
-  { value: '4', label: '4h' },
-  { value: '6', label: '6h' },
-]
-
-/** The option a running window shows: the smallest that holds what is left. */
-export const keepWarmValue = (leftMs?: number): string => {
-  if (leftMs === undefined) return 'off'
-  const hours = [2, 4, 6].find(h => leftMs <= h * 3_600_000) ?? 6
-  return String(hours)
-}
-
-async function pickKeepWarm($: $T, value: string) {
-  const hours = Number(value)
-  if (value === 'off' || !hours) await stopKeepWarm($)
-  else await startKeepWarm($, hours * 3_600_000)
+async function setKeepWarmHours($: $T, hours: number) {
+  const next = clampKeepWarmHours(hours)
+  if (next === 0) await stopKeepWarm($)
+  else await startKeepWarm($, next * HOUR)
 }
 
 /** Share of a card's prompt tokens served from cache, in percent; undefined before any. */
@@ -515,7 +510,9 @@ const reviveClaudeCard = ($: $T, card: AgentCard) => {
 
 const setLimits = async ($: $T, fn: (l: Limits) => Limits) => {
   const next = await update($, limits, fn)
-  $.ui.status(statusText(next ?? (await read($, limits))))
+  const resolved = next ?? (await read($, limits))
+  $.ui.status(statusText(resolved))
+  await syncFallbacks($, resolved).catch(() => undefined)
 }
 
 const refreshClaudeLimits = async ($: $T) => {
@@ -619,6 +616,7 @@ export type WatchEvent =
   | { t: 'hello' }
   | { t: 'limits'; ts: number; limits: WatchLimits; source?: CodexLimitSource }
   | { t: 'run'; run: string; thread: string }
+  | { t: 'foreign'; f: string; ts: number; cwd: string }
   | { t: 'meta'; f: string; ts: number; cwd: string; off?: number }
   | { t: 'ctx'; f: string; ts: number; model?: string; effort?: string; off?: number }
   | { t: 'prompt'; f: string; ts: number; text: string; off?: number }
@@ -683,7 +681,7 @@ export const staleFor = (c: AgentCard, now: number): number | undefined => {
   return quiet >= STALE_MS ? quiet : undefined
 }
 
-export const applyToCard = (card: AgentCard, ev: Extract<WatchEvent, { f: string }>, replayCutoff?: number) => {
+export const applyToCard = (card: AgentCard, ev: Exclude<Extract<WatchEvent, { f: string }>, { t: 'foreign' }>, replayCutoff?: number) => {
   if (ev.off !== undefined) {
     if (card.rolloutOffset !== undefined && ev.off <= card.rolloutOffset) return
     card.rolloutOffset = ev.off
@@ -750,7 +748,15 @@ export const applyWatchEvent = async ($: $T, ev: WatchEvent) => {
     adoptThread($, ev.run, ev.thread)
     return
   }
+  if (ev.t === 'foreign') {
+    if (threadToCard.has(ev.f)) return
+    await update($, foreignCodexAtom, list =>
+      list.some(x => x.thread === ev.f) ? list : [...list, { thread: ev.f, cwd: ev.cwd, ts: ev.ts }].slice(-20),
+    )
+    return
+  }
   const card = await cardForThread($, ev.f, ev.ts)
+  await update($, foreignCodexAtom, list => (list.some(x => x.thread === ev.f) ? list.filter(x => x.thread !== ev.f) : list))
   const cutoff = restoredWatermark.get(card.id)
   if (cutoff !== undefined && ev.ts > cutoff) restoredWatermark.delete(card.id)
   applyToCard(card, ev, cutoff)
@@ -759,17 +765,94 @@ export const applyWatchEvent = async ($: $T, ev: WatchEvent) => {
   schedule($)
 }
 
+const WATCHER_BACKOFF_MS = [2_000, 10_000, 60_000]
+const WATCHER_QUICK_MS = 30_000
+const WATCHER_MAX_QUICK_FAILS = 5
+const CLAIM_WINDOW_BEFORE_MS = 5_000
+const CLAIM_WINDOW_AFTER_MS = 10 * 60_000
+
 let watcher: { return?: (value?: unknown) => unknown } | undefined
+let watcherWanted = false
+let watcherRestartTimer: { cancel: () => void } | undefined
+let watcherQuickFails = 0
+
+const watchControlPath = async ($: $T): Promise<string | undefined> => {
+  const home = await homeDir($)
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  return home && sid ? `${home}/.claude/agent-deck/watch/${sid}.json` : undefined
+}
+
+const updateWatchControl = async ($: $T, patch: { roots?: readonly string[]; claim?: { from: number; to: number } }) => {
+  const file = await watchControlPath($)
+  if (!file) return
+  let roots: string[] = []
+  let claims: { from: number; to: number }[] = []
+  try {
+    const raw = await readText($, file)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { roots?: unknown; claims?: unknown }
+      if (Array.isArray(parsed.roots)) roots = parsed.roots.filter((x): x is string => typeof x === 'string' && !!x.trim())
+      if (Array.isArray(parsed.claims)) {
+        claims = parsed.claims.filter(
+          (w): w is { from: number; to: number } =>
+            !!w && typeof w === 'object' && typeof (w as { from?: unknown }).from === 'number' && typeof (w as { to?: unknown }).to === 'number',
+        )
+      }
+    }
+  } catch {}
+  if (patch.roots?.length) {
+    const seen = new Set(roots.map(r => r.toLowerCase()))
+    for (const r of patch.roots) {
+      const clean = r.trim()
+      if (clean && !seen.has(clean.toLowerCase())) {
+        seen.add(clean.toLowerCase())
+        roots.push(clean)
+      }
+    }
+  }
+  const now = await $.clock.now()
+  if (patch.claim) claims.push(patch.claim)
+  claims = claims.filter(w => w.to >= now - 60_000).slice(-50)
+  await $.fs.write(file, JSON.stringify({ roots, claims })).catch(() => undefined)
+}
+
+const observeCodexShell = async ($: $T, command: unknown) => {
+  if (typeof command !== 'string') return
+  const parsed = parseCodexShellCommand(command)
+  if (!parsed) return
+  const now = await $.clock.now()
+  await updateWatchControl($, {
+    roots: parsed.dirs,
+    claim: { from: now - CLAIM_WINDOW_BEFORE_MS, to: now + CLAIM_WINDOW_AFTER_MS },
+  })
+}
+
+const showForeignCodex = async ($: $T) => {
+  const list = await read($, foreignCodexAtom)
+  if (!list.length) return
+  const roots = [...new Set(list.map(x => x.cwd).filter(Boolean))]
+  if (roots.length) await updateWatchControl($, { roots })
+  await update($, foreignCodexAtom, () => [])
+}
 
 const stopWatcher = () => {
+  watcherWanted = false
+  watcherRestartTimer?.cancel()
+  watcherRestartTimer = undefined
+  watcherQuickFails = 0
   void watcher?.return?.(undefined)
   watcher = undefined
 }
 
 const startWatcher = ($: $T, args: string[]) => {
   if (watcher) return
+  watcherWanted = true
+  watcherRestartTimer?.cancel()
+  watcherRestartTimer = undefined
   void (async () => {
+    const startedAt = await $.clock.now()
     let buffer = ''
+    let lastError = ''
     try {
       const child = $.process.spawn({ argv: ['node', `${$.plugin.root}/bin/watch.mjs`, ...args] })
       watcher = child as unknown as { return?: (value?: unknown) => unknown }
@@ -786,9 +869,26 @@ const startWatcher = ($: $T, args: string[]) => {
         }
       }
     } catch (err) {
-      if (watcher) $.ui.toast(`agent-deck: live Codex view is off (needs Node.js on PATH): ${String((err as Error)?.message ?? err).slice(0, 120)}`)
+      lastError = String((err as Error)?.message ?? err).slice(0, 120)
     }
+    const wasWanted = watcherWanted
     watcher = undefined
+    if (!wasWanted || !codexOn) return
+    const elapsed = (await $.clock.now()) - startedAt
+    if (elapsed >= WATCHER_QUICK_MS) watcherQuickFails = 1
+    else watcherQuickFails++
+    if (watcherQuickFails >= WATCHER_MAX_QUICK_FAILS) {
+      watcherWanted = false
+      $.ui.toast(
+        `agent-deck: live Codex view is off after repeated watcher exits (needs Node.js on PATH)${lastError ? `: ${lastError}` : ''}`,
+      )
+      return
+    }
+    const delay = WATCHER_BACKOFF_MS[Math.min(watcherQuickFails - 1, WATCHER_BACKOFF_MS.length - 1)]!
+    watcherRestartTimer = $.clock.after(delay, () => {
+      watcherRestartTimer = undefined
+      if (watcherWanted && codexOn) void startCodexWatcher($)
+    })
   })()
 }
 
@@ -1376,8 +1476,9 @@ const detectHarnesses = async ($: $T, list: readonly Harness[]) => {
   return found
 }
 
-const registerAgentTools = async ($: $T) => {
-  for (const spec of [agentRunSpec(harnessList.filter(h => h.isEnabled), routedTasks(routing, harnessList, codexOn)), AGENT_RESULT_SPEC]) {
+const registerAgentTools = async ($: $T, routes?: readonly RoutedTask[]) => {
+  const effective = routes ?? (await currentEffectiveRoutes($).catch(() => routedTasks(routing, harnessList, codexOn)))
+  for (const spec of [agentRunSpec(harnessList.filter(h => h.isEnabled), effective), AGENT_RESULT_SPEC]) {
     await $.tool.register(spec).catch(err =>
       $.ui.toast(`agent-deck: ${spec.name} tool not registered: ${String((err as Error)?.message ?? err)}`),
     )
@@ -1388,7 +1489,7 @@ async function saveHarnesses($: $T, list: Harness[]) {
   harnessList = list
   await $.store.set(KEY_HARNESSES, list)
   await update($, harnessesAtom, () => list)
-  await registerAgentTools($)
+  await syncFallbacks($, undefined, { forceRegister: true })
   void detectHarnesses($, list)
   if (!!agyHarness() !== !!agyPoller) startAgyLimits($)
 }
@@ -1670,6 +1771,52 @@ const KEY_ROUTING = 'routing'
 let routing: Routing = DEFAULT_ROUTING
 /** The routing note the main thread has now; cleared by a compaction or /clear, so it is sent again. */
 let routingSent: string | undefined
+/** Last seen fallback destination key per task, so switching to/from a fallback toasts once. */
+const lastFallbackState = new Map<string, string>()
+let lastRegisteredTasksSig = ''
+
+const taskDestName = (r: RoutedTask): string =>
+  r.kind === 'codex' ? 'Codex' : r.kind === 'claude' ? 'Claude subagent' : r.name
+
+const currentEffectiveRoutes = async ($: $T, lim?: Limits): Promise<RoutedTask[]> => {
+  const curLim = lim ?? (await read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits))
+  const now = await $.clock.now().catch(() => 0)
+  return effectiveRoutes(routing, harnessList, codexOn, curLim, now)
+}
+
+/** Tracks fallback transitions (toasting once per change) and re-registers agent_run when effective tasks change. */
+async function syncFallbacks($: $T, lim?: Limits, opts: { forceRegister?: boolean; silent?: boolean } = {}) {
+  const eff = await currentEffectiveRoutes($, lim)
+  const active = new Set<string>()
+  for (const r of eff) {
+    active.add(r.task)
+    const key = r.fallbackFrom ? `${r.kind === 'harness' ? r.harness : r.kind}|${r.model ?? ''}` : ''
+    const prev = lastFallbackState.get(r.task) ?? ''
+    if (key !== prev) {
+      if (key) lastFallbackState.set(r.task, key)
+      else lastFallbackState.delete(r.task)
+      if (!opts.silent) {
+        if (key && r.fallbackFrom) {
+          $.ui.toast(`agent-deck: ${r.task} switched to fallback ${taskDestName(r)} (${fallbackReason(r.fallbackFrom)}).`)
+        } else if (prev && !key) {
+          $.ui.toast(`agent-deck: ${r.task} returned to ${taskDestName(r)}.`)
+        }
+      }
+    }
+  }
+  for (const task of [...lastFallbackState.keys()]) {
+    if (!active.has(task)) lastFallbackState.delete(task)
+  }
+  const sig = JSON.stringify(
+    eff
+      .filter((r): r is Extract<RoutedTask, { kind: 'harness' }> => r.kind === 'harness')
+      .map(r => [r.task, r.harness, r.model ?? '', r.effort ?? '']),
+  )
+  if (opts.forceRegister || sig !== lastRegisteredTasksSig) {
+    lastRegisteredTasksSig = sig
+    await registerAgentTools($, eff)
+  }
+}
 
 async function loadRoutingSetting($: $T) {
   routing = loadRouting(await $.store.get(KEY_ROUTING))
@@ -1714,7 +1861,7 @@ async function saveRouting($: $T, next: Routing) {
   routing = next
   await $.store.set(KEY_ROUTING, next)
   await update($, routingAtom, () => next)
-  await registerAgentTools($)
+  await syncFallbacks($, undefined, { forceRegister: true })
 }
 
 /** When each harness's models were last asked for from the routing table. */
@@ -1728,7 +1875,11 @@ const MODELS_TTL_MS = 10 * 60_000
  */
 async function refreshRoutedModels($: $T, opts: { only?: string; force?: boolean } = {}) {
   const now = await $.clock.now()
-  const targets = new Set(opts.only ? [opts.only] : routing.routes.map(r => r.target).filter(Boolean))
+  const targets = new Set(
+    opts.only
+      ? [opts.only]
+      : routing.routes.flatMap(r => [r.target, ...(r.fallbacks ?? []).map(f => f.target)]).filter(Boolean),
+  )
   if (targets.has('codex') && codexOn) void findCodex($, { force: opts.force }).catch(() => undefined)
   for (const id of targets) {
     const h = harnessList.find(x => x.id === id)
@@ -1742,8 +1893,8 @@ async function refreshRoutedModels($: $T, opts: { only?: string; force?: boolean
   }
 }
 
-/** The note the main thread should have now. */
-const currentRoutingNote = () => routingNote(routedTasks(routing, harnessList, codexOn))
+/** The note the main thread should have now, accounting for current usage limits and fallbacks. */
+const currentRoutingNote = async ($: $T) => routingNote(await currentEffectiveRoutes($))
 
 // ---------- Copilot's AI credits, and which meters show ----------
 
@@ -1955,7 +2106,17 @@ const startCodexWatcher = async ($: $T) => {
       offsets[c.threadId] = Math.max(offsets[c.threadId] ?? 0, c.rolloutOffset)
     }
   }
-  const args = [`${home}/sessions`, root, await $.session.root(), String(since)]
+  const [projRoot, cwd, info, sid, control] = await Promise.all([
+    $.session.root().catch(() => ''),
+    $.session.cwd().catch(() => ''),
+    Promise.resolve().then(() => $.session.info()).catch(() => undefined),
+    sessionId ? Promise.resolve(sessionId) : $.session.id().catch(() => ''),
+    watchControlPath($),
+  ])
+  const roots = [...new Set([projRoot, cwd, info?.scratchpadDir ?? ''].filter(Boolean))]
+  const ids = sid ? [sid] : []
+  const scope = JSON.stringify({ roots, ids, ...(control ? { control } : {}) })
+  const args = [`${home}/sessions`, root, scope, String(since)]
   if (Object.keys(offsets).length > 0) args.push(JSON.stringify(offsets))
   startWatcher($, args)
 }
@@ -1974,13 +2135,14 @@ async function setCodexEnabled($: $T, on: boolean) {
   codexOn = on
   await $.store.set(KEY_CODEX, on)
   await update($, codexAtom, () => on)
-  await registerAgentTools($)
+  await syncFallbacks($, undefined, { forceRegister: true })
   if (on) {
     await registerCodexTools($)
     await startCodexWatcher($)
     startCodexLimits($)
   } else {
     stopWatcher()
+    await update($, foreignCodexAtom, () => [])
     startCodexLimits($)
     await setLimits($, l => ({ ...l, codex: [], codexPlan: undefined, codexSource: undefined, codexError: undefined, readAt: { ...l.readAt, codex: undefined } }))
   }
@@ -2552,7 +2714,7 @@ const registerCache = (on: On) => {
       return { drop: 'agent-deck: report already delivered' }
     }
     await syncSettings($).catch(() => undefined)
-    const want = currentRoutingNote()
+    const want = await currentRoutingNote($)
     const extra = routingContext(want, routingSent)
     const pass = async () => {
       const r = extra ? await next({ ...e, context: [...(e.context ?? []), extra] }) : await next(e)
@@ -2611,15 +2773,26 @@ const registerCache = (on: On) => {
 async function routingCommand($: $T, word: string | undefined): Promise<string> {
   if (word === 'on' || word === 'off') await saveRouting($, { ...routing, isOn: word === 'on' })
   else if (word && word !== 'status') return '/agent-deck routing takes on, off or status.'
-  const routes = routedTasks({ ...routing, isOn: true }, harnessList, codexOn)
+  const lim = await read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits)
+  const now = await $.clock.now().catch(() => 0)
+  const routes = effectiveRoutes({ ...routing, isOn: true }, harnessList, codexOn, lim, now)
+  const byTask = new Map(routes.map(r => [r.task, r]))
   const lines = routing.routes.map(r => {
     const problem = routeProblem(r, harnessList, codexOn)
+    const eff = byTask.get(r.task)
     const to = !r.target ? 'not set' : r.target === 'codex' ? 'Codex (built in)' : r.target === 'claude' ? 'Claude subagent' : (harnessList.find(h => h.id === r.target)?.name ?? r.target)
-    return `  ${r.task}: ${to}${r.model ? ` · ${r.model}` : ''}${r.effort ? ` · effort ${r.effort}` : ''}${problem ? ` (can't run: ${problem})` : ''}`
+    const fbNote = eff?.fallbackFrom
+      ? ` → fallback: ${taskDestName(eff)}${eff.model ? ` · ${eff.model}` : ''} (${fallbackReason(eff.fallbackFrom)})`
+      : eff?.nearLimit
+        ? ` (${eff.nearLimit.name} at ${Math.round(eff.nearLimit.percent)}%, no fallback free)`
+        : problem
+          ? ` (can't run: ${problem})`
+          : ''
+    return `  ${r.task}: ${to}${r.model ? ` · ${r.model}` : ''}${r.effort ? ` · effort ${r.effort}` : ''}${fbNote}`
   })
   const head = routing.isOn
     ? routes.length
-      ? 'Task routing is on. Claude hears these picks with your next message:'
+      ? `Task routing is on (fallbacks at ${routing.fallbackAt ?? DEFAULT_FALLBACK_AT}%). Claude hears these picks with your next message:`
       : 'Task routing is on, but no task has an agent yet. Set them under ⚙ Settings → Task routing.'
     : 'Task routing is off. Claude places work as usual.'
   return [head, ...lines].join('\n')
@@ -3269,11 +3442,41 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const setRoute = (task: string, patch: Partial<TaskRoute>) =>
     saveRouting($, { ...routingState, routes: routingState.routes.map(r => (r.task === task ? { ...r, ...patch } : r)) })
 
-  const setRouteTyping = (task: string, on: boolean) =>
-    update($, routeTypingAtom, cur => (on ? (cur.includes(task) ? cur : [...cur, task]) : cur.filter(t => t !== task)))
+  const setRouteFallbacks = (task: string, fn: (cur: RouteTarget[]) => RouteTarget[]) =>
+    saveRouting($, {
+      ...routingState,
+      routes: routingState.routes.map(r => {
+        if (r.task !== task) return r
+        const next = fn([...(r.fallbacks ?? [])])
+        return next.length ? { ...r, fallbacks: next } : { task: r.task, target: r.target, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) }
+      }),
+    })
 
-  /** The route's model: a picker of what its agent reports (grouped + searchable above 64, with Other…), with ↻ to ask again, or a field to type the id. */
-  const routeModelField = (r: TaskRoute) => {
+  const setRouteTyping = (typingKey: string, on: boolean) =>
+    update($, routeTypingAtom, cur => (on ? (cur.includes(typingKey) ? cur : [...cur, typingKey]) : cur.filter(t => t !== typingKey)))
+
+  const targetOptionsFor = (selectedTarget: string) => [
+    { value: '', label: 'Not set' },
+    { value: 'claude', label: 'Claude subagent' },
+    { value: 'codex', label: `Codex (built in)${isCodexOn ? '' : ' · off'}` },
+    ...hs.map(h => ({ value: h.id, label: `${h.name}${h.isEnabled ? '' : ' · off'}` })),
+    ...(selectedTarget && selectedTarget !== 'claude' && selectedTarget !== 'codex' && !hs.some(h => h.id === selectedTarget)
+      ? [{ value: selectedTarget, label: `${selectedTarget} · missing` }]
+      : []),
+  ]
+
+  /** A route or fallback's model picker: grouped + searchable above 64, with Other… and ↻, or a text input. */
+  const targetModelField = (opts: {
+    fieldKey: string
+    pickerId: string
+    selectKey: string
+    inputKey: string
+    refreshKey: string
+    typingKey: string
+    pick: RouteTarget
+    onChangeModel: (model: string | undefined) => Promise<void>
+  }) => {
+    const r = opts.pick
     const target = hs.find(x => x.id === r.target)
     const models = routeModels(r.target, target, codexBin.chosen?.models)
     const known = routeModelChoices(r.target, target, codexBin.chosen?.models)
@@ -3281,17 +3484,17 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     const how = target && modelQuery(target)
     const canRefresh = r.target === 'codex' || (!!how && 'query' in how)
     const refreshButton = canRefresh && (
-      <Button key={`r-refresh-${r.task}`} label="↻" plain dimColor onPress={() => void refreshRoutedModels($, { only: r.target, force: true })} />
+      <Button key={opts.refreshKey} label="↻" plain dimColor onPress={() => void refreshRoutedModels($, { only: r.target, force: true })} />
     )
     const picked = known.find(k => k.value === r.model)
     const isCustom = !!r.model && !picked
     const note = r.model ? picked?.detail : defaultModel && r.target !== 'claude' ? `default: ${defaultModel}` : undefined
     let control: RenderElement | undefined
     if (Select && models.length) {
-      const isTyping = !!Input && (routeTyping.includes(r.task) || isCustom)
+      const isTyping = !!Input && (routeTyping.includes(opts.typingKey) || isCustom)
       control = modelPickerControl({
-        pickerId: `r-${r.task}`,
-        selectKey: `r-model-${r.task}`,
+        pickerId: opts.pickerId,
+        selectKey: opts.selectKey,
         models,
         selected: r.model,
         defaultLabel: r.target === 'claude' ? "Claude's choice" : 'Default',
@@ -3301,19 +3504,19 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         labelOf: routeModelOptionLabel,
         right: refreshButton,
         onSelectModel: v => {
-          if (v === OTHER_MODEL) void setRouteTyping(r.task, true)
-          else void setRouteTyping(r.task, false).then(() => setRoute(r.task, { model: v || undefined }))
+          if (v === OTHER_MODEL) void setRouteTyping(opts.typingKey, true)
+          else void setRouteTyping(opts.typingKey, false).then(() => opts.onChangeModel(v || undefined))
         },
         customInput: Input && (
           <Input
-            key={`r-model-input-${r.task}`}
+            key={opts.inputKey}
             value={r.model ?? ''}
             placeholder={defaultModel ?? 'model id'}
             submitLabel="keep"
             onSubmit={v => {
               const clean = v.trim() || undefined
               const isKnown = !clean || known.some(k => k.value === clean)
-              void setRouteTyping(r.task, !isKnown).then(() => setRoute(r.task, { model: clean }))
+              void setRouteTyping(opts.typingKey, !isKnown).then(() => opts.onChangeModel(clean))
             }}
           />
         ),
@@ -3323,27 +3526,33 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         <Box flexDirection="row" columnGap={1} alignItems="center">
           <Box flexGrow={1} flexShrink={1} minWidth={0}>
             <Input
-              key={`r-model-${r.task}`}
+              key={opts.selectKey}
               value={r.model ?? ''}
               placeholder={defaultModel ?? 'default'}
               submitLabel="keep"
-              onSubmit={v => void setRoute(r.task, { model: v.trim() || undefined })}
+              onSubmit={v => void opts.onChangeModel(v.trim() || undefined)}
             />
           </Box>
           {refreshButton}
         </Box>
       )
     }
-    return control && fieldBox(`r-f-model-${r.task}`, 'Model', 22, control, note)
+    return control && fieldBox(opts.fieldKey, 'Model', 22, control, note)
   }
 
-  /** The route's effort: the levels its agent takes, in sentence case, or a dim line where it takes none. */
-  const routeEffortField = (r: TaskRoute) => {
+  /** A route or fallback's effort picker: the levels its agent takes, or a dim line where it takes none. */
+  const targetEffortField = (opts: {
+    fieldKey: string
+    selectKey: string
+    pick: RouteTarget
+    onChangeEffort: (effort: string | undefined) => Promise<void>
+  }) => {
+    const r = opts.pick
     const choices = routeEffortChoices(r.target, hs.find(x => x.id === r.target))
     if (!choices) return undefined
     if ('reason' in choices) {
       return fieldBox(
-        `r-f-effort-${r.task}`,
+        opts.fieldKey,
         'Effort',
         12,
         <Text dimColor>No effort setting</Text>,
@@ -3357,23 +3566,40 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       ...(r.effort && !choices.levels.includes(r.effort) ? [{ value: r.effort, label: `${effortLabel(r.effort)} · not taken` }] : []),
     ]
     return fieldBox(
-      `r-f-effort-${r.task}`,
+      opts.fieldKey,
       'Effort',
       12,
-      <Select key={`r-effort-${r.task}`} options={options} value={r.effort ?? ''} onSelect={v => void setRoute(r.task, { effort: v || undefined })} />,
+      <Select key={opts.selectKey} options={options} value={r.effort ?? ''} onSelect={v => void opts.onChangeEffort(v || undefined)} />,
     )
   }
+
+  const routeModelField = (r: TaskRoute) =>
+    targetModelField({
+      fieldKey: `r-f-model-${r.task}`,
+      pickerId: `r-${r.task}`,
+      selectKey: `r-model-${r.task}`,
+      inputKey: `r-model-input-${r.task}`,
+      refreshKey: `r-refresh-${r.task}`,
+      typingKey: r.task,
+      pick: r,
+      onChangeModel: model => setRoute(r.task, { model }),
+    })
+
+  const routeEffortField = (r: TaskRoute) =>
+    targetEffortField({
+      fieldKey: `r-f-effort-${r.task}`,
+      selectKey: `r-effort-${r.task}`,
+      pick: r,
+      onChangeEffort: effort => setRoute(r.task, { effort }),
+    })
 
   const routeCard = (r: TaskRoute) => {
     const problem = routeProblem(r, hs, isCodexOn)
     const hint = taskHint(r.task)
-    const targets = [
-      { value: '', label: 'Not set' },
-      { value: 'claude', label: 'Claude subagent' },
-      { value: 'codex', label: `Codex (built in)${isCodexOn ? '' : ' · off'}` },
-      ...hs.map(h => ({ value: h.id, label: `${h.name}${h.isEnabled ? '' : ' · off'}` })),
-      ...(r.target && r.target !== 'claude' && r.target !== 'codex' && !hs.some(h => h.id === r.target) ? [{ value: r.target, label: `${r.target} · missing` }] : []),
-    ]
+    const targets = targetOptionsFor(r.target)
+    const fallbacks = r.fallbacks ?? []
+    const formatPick = (p: RouteTarget) =>
+      `${targetName(p.target)}${p.model ? ` · ${p.model}` : ''}${p.effort ? ` · effort ${effortLabel(p.effort)}` : ''}`
     return (
       <Box key={`r-${r.task}`} {...CARD}>
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
@@ -3425,9 +3651,106 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
             {r.target ? routeEffortField(r) : undefined}
           </Box>
         ) : (
-          <Text dimColor wrap="wrap">{`${targetName(r.target)}${r.model ? ` · ${r.model}` : ''}${r.effort ? ` · effort ${effortLabel(r.effort)}` : ''}`}</Text>
+          <Text dimColor wrap="wrap">{formatPick(r)}</Text>
         )}
         {problem && <Text color="warning" wrap="wrap">{`Can't run: ${problem}.`}</Text>}
+        {(r.target || fallbacks.length > 0) &&
+          (Select ? (
+            <Box key={`r-${r.task}-fbs`} flexDirection="column" marginTop={1}>
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+                <Text dimColor>Fallbacks</Text>
+                <Button
+                  key={`r-${r.task}-fb-add`}
+                  label="Add fallback"
+                  plain
+                  dimColor
+                  onPress={() => void setRouteFallbacks(r.task, list => [...list, { target: '' }])}
+                />
+              </Box>
+              {fallbacks.map((fb, i) => {
+                const fbTypingKey = `${r.task}:fb:${i}`
+                const fbPickerId = `r-${r.task}-fb-${i}`
+                const fbProblem = routeProblem(fb, hs, isCodexOn)
+                return (
+                  <Box key={`r-${r.task}-fb-${i}`} flexDirection="column" marginTop={i > 0 ? 1 : 0}>
+                    <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+                      <Text dimColor>{`Fallback ${i + 1}`}</Text>
+                      <Button
+                        key={`r-${r.task}-fb-${i}-remove`}
+                        label="Remove"
+                        plain
+                        dimColor
+                        onPress={() => void setRouteFallbacks(r.task, list => list.filter((_x, idx) => idx !== i))}
+                      />
+                    </Box>
+                    <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={0}>
+                      {fieldBox(
+                        `r-${r.task}-fb-${i}-f-agent`,
+                        'Agent',
+                        16,
+                        <Select
+                          key={`r-${r.task}-fb-${i}-target`}
+                          options={targetOptionsFor(fb.target)}
+                          value={fb.target}
+                          onSelect={v =>
+                            void setRouteTyping(fbTypingKey, false)
+                              .then(() =>
+                                update($, modelPickerAtom, cur => {
+                                  if (!(fbPickerId in cur)) return cur
+                                  const { [fbPickerId]: _drop, ...rest } = cur
+                                  return rest
+                                }),
+                              )
+                              .then(() =>
+                                setRouteFallbacks(r.task, list =>
+                                  list.map((item, idx) => (idx === i ? { target: v } : item)),
+                                ),
+                              )
+                              .then(() => (v ? refreshRoutedModels($, { only: v }) : undefined))
+                          }
+                        />,
+                      )}
+                      {fb.target
+                        ? targetModelField({
+                            fieldKey: `r-${r.task}-fb-${i}-f-model`,
+                            pickerId: fbPickerId,
+                            selectKey: `r-${r.task}-fb-${i}-model`,
+                            inputKey: `r-${r.task}-fb-${i}-model-input`,
+                            refreshKey: `r-${r.task}-fb-${i}-refresh`,
+                            typingKey: fbTypingKey,
+                            pick: fb,
+                            onChangeModel: model =>
+                              setRouteFallbacks(r.task, list =>
+                                list.map((item, idx) =>
+                                  idx === i ? { target: item.target, ...(model ? { model } : {}), ...(item.effort ? { effort: item.effort } : {}) } : item,
+                                ),
+                              ),
+                          })
+                        : undefined}
+                      {fb.target
+                        ? targetEffortField({
+                            fieldKey: `r-${r.task}-fb-${i}-f-effort`,
+                            selectKey: `r-${r.task}-fb-${i}-effort`,
+                            pick: fb,
+                            onChangeEffort: effort =>
+                              setRouteFallbacks(r.task, list =>
+                                list.map((item, idx) =>
+                                  idx === i ? { target: item.target, ...(item.model ? { model: item.model } : {}), ...(effort ? { effort } : {}) } : item,
+                                ),
+                              ),
+                          })
+                        : undefined}
+                    </Box>
+                    {fbProblem && <Text color="warning" wrap="wrap">{`Can't run: ${fbProblem}.`}</Text>}
+                  </Box>
+                )
+              })}
+            </Box>
+          ) : (
+            fallbacks.length > 0 && (
+              <Text dimColor wrap="wrap">{`Fallbacks: ${fallbacks.map(formatPick).join(' → ')}`}</Text>
+            )
+          ))}
       </Box>
     )
   }
@@ -3441,11 +3764,16 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const routingSection = () => {
     const isOn = routingState.isOn
     const missing = DEFAULT_TASKS.filter(t => !routingState.routes.some(r => r.task === t.task))
+    const fallbackAt = routingState.fallbackAt ?? DEFAULT_FALLBACK_AT
+    const fallbackAtOptions = [
+      ...FALLBACK_AT_OPTIONS.map(p => ({ value: String(p), label: `${p}%` })),
+      ...(FALLBACK_AT_OPTIONS.includes(fallbackAt) ? [] : [{ value: String(fallbackAt), label: `${fallbackAt}%` }]),
+    ]
     return (
       <Box flexDirection="column" gap={1}>
         {sectionHead(
           'Task routing',
-          'Who does each kind of work: an agent, its model and its effort per task.',
+          'Who does each kind of work: an agent, its model and its effort per task, with fallbacks when a usage limit is nearly up.',
           <Button key="r-toggle" label={isOn ? 'On' : 'Off'} variant={isOn ? 'primary' : undefined} onPress={() => void saveRouting($, { ...routingState, isOn: !isOn })} />,
         )}
         <Text dimColor wrap="wrap">
@@ -3453,6 +3781,19 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
             ? 'On: Claude hands each kind of task to the agent you pick here, and keeps quick questions and small edits itself. Changes reach Claude with your next message.'
             : 'Off: Claude places work as usual. Pick an agent for each kind of task, then switch this on, here or with /agent-deck routing on.'}
         </Text>
+        <Box {...CARD}>
+          {Select ? (
+            <Select
+              key="routing-fallback-at"
+              label="Switch to a fallback at"
+              options={fallbackAtOptions}
+              value={String(fallbackAt)}
+              onSelect={v => void saveRouting($, { ...routingState, fallbackAt: Number(v) || DEFAULT_FALLBACK_AT })}
+            />
+          ) : (
+            <Text dimColor>{`Switch to a fallback at ${fallbackAt}%`}</Text>
+          )}
+        </Box>
         {routingState.routes.map(routeCard)}
         {routingState.routes.length === 0 && <Text dimColor>No tasks yet.</Text>}
         {Input && (
@@ -3791,6 +4132,9 @@ export const register: Register = on => {
     if (anyRunning()) startTicking($)
     await persist($)
     if (codexOn) await startCodexWatcher($)
+    if (!isSameProcess) await update($, foreignCodexAtom, () => [])
+    lastFallbackState.clear()
+    await syncFallbacks($, undefined, { silent: true }).catch(() => undefined)
     // A reload can cut a refresh short: the limits outlive it, the refresh doesn't.
     await update($, limits, l => (l.isRefreshing ? { ...l, isRefreshing: false } : l))
     void refreshClaudeLimits($)
@@ -3813,6 +4157,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (flushPending) await persist($)
     await releaseUnsentClaims($).catch(() => undefined)
+    stopWatcher()
     cacheTicker?.cancel()
     cacheSessionEnd()
     strataTimer?.cancel()
@@ -3829,6 +4174,26 @@ export const register: Register = on => {
     agyPoller = undefined
     codexLimitsPoller?.cancel()
     codexLimitsPoller = undefined
+    return next(e)
+  })
+
+  on('session.attach', async ($, e, next) => {
+    const attached = await next(e)
+    openPane($)
+    return attached
+  })
+
+  on('ui.message', async ($, e, next) => {
+    if (e.element === 'kw-slider' && e.data && typeof e.data === 'object' && 'hours' in e.data) {
+      const raw = (e.data as { hours?: unknown }).hours
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        const hours = clampKeepWarmHours(raw)
+        await setKeepWarmHours($, hours)
+        const now = await $.clock.now()
+        const cv = cacheView(s, now)
+        return { props: { hours, leftText: cv.keepwarm ? fmtDuration(cv.keepwarm.leftMs) : '' } }
+      }
+    }
     return next(e)
   })
 
@@ -3937,6 +4302,16 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (codexOn) await observeCodexShell($, e.command).catch(() => undefined)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {
+    if (codexOn) await observeCodexShell($, e.command).catch(() => undefined)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   // ---- Codex ----
 
   on('tool.call', { tool: 'mcp__agent-deck__codex' }, async ($, e) => {
@@ -4043,7 +4418,8 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__agent-deck__agent_run' }, async ($, e) => {
     await syncSettings($).catch(() => undefined)
     const asked = e as unknown as AgentRunInput
-    const resolved = resolveRun(asked, routing, harnessList, codexOn)
+    const [curLim, now] = await Promise.all([read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits), $.clock.now()])
+    const resolved = resolveRun(asked, routing, harnessList, codexOn, curLim, now)
     if ('error' in resolved) return { deny: `agent-deck: ${resolved.error}` }
     const input: AgentRunInput = { ...asked, harness: resolved.harness, model: resolved.model, effort: resolved.effort, title: asked.title ?? (asked.task && !asked.harness ? `${taskSlug(asked.task)}: ${asked.prompt.replace(/\s+/g, ' ').slice(0, 50)}` : undefined) }
     const h = harnessList.find(x => x.id === input.harness)
@@ -4057,9 +4433,11 @@ export const register: Register = on => {
     // A route's effort that this harness doesn't take (its CLI changed since) is left out.
     if (input.effort && effortProblem(h, input.effort)) input.effort = undefined
     const run = await launchHarnessRun($, h, input)
+    const fbNote = resolved.fallbackFrom ? `Fallback used (${fallbackReason(resolved.fallbackFrom)}). ` : ''
     return {
       result:
         `${h.name} run ${run.id} started in the background (model ${run.model ?? 'default'}${run.effort ? `, effort ${run.effort}` : ''}). ` +
+        fbNote +
         `Its report will arrive as a new message when it finishes; don't wait or poll for it. ` +
         `Continue with other work, or end your turn if there is nothing else to do. agent_result with id "${run.id}" shows its progress.`,
     }
@@ -4164,8 +4542,9 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui
-    // Mobile draws no Select yet: it keeps the buttons.
+    // Mobile draws no Select yet: it keeps the buttons. Client exists on terminal and desktop only.
     const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
+    const Client = (e.surface === 'terminal' || e.surface === 'desktop') && 'Client' in ui ? ui.Client : undefined
     const list = await read($, agents)
     const lim = await read($, limits)
     const cache = await read($, cacheAtom)
@@ -4178,6 +4557,7 @@ export const register: Register = on => {
     const isCodexOn = await read($, codexAtom)
     const meters = await read($, metersAtom)
     const routingState = await read($, routingAtom)
+    const foreignCodex = await read($, foreignCodexAtom)
     // Where settings could not open a pane of their own, this pane draws them until Done.
     if (view.mode !== 'cards' && (await read($, settingsInlineAtom))) return renderSettings($, e, true)
     // Surfaces that draw SVG get thick bars; the terminal keeps its text meters.
@@ -4384,7 +4764,7 @@ export const register: Register = on => {
           </Text>
         ) : (
           <Text dimColor wrap="wrap">
-            keep-warm off · {Select ? 'pick a window with Keep warm above' : 'Keep warm above starts it'}
+            keep-warm off · {Client ? 'drag the Keep warm slider above' : 'use Keep warm above to start it'}
           </Text>
         )}
         {cache.stopped && (
@@ -4408,22 +4788,31 @@ export const register: Register = on => {
 
     // ---- the top row: keep-warm, routing, settings ----
 
-    const keepWarmControls = Select
+    const kwHours = keepWarmHoursOf(kw?.leftMs)
+    const keepWarmControls = Client
       ? [
-          <Select
-            key="kw-window"
-            label={`${ICON.keepWarm} Keep warm`}
-            options={KEEPWARM_OPTIONS}
-            value={keepWarmValue(kw?.leftMs)}
-            onSelect={v => void pickKeepWarm($, v)}
-          />,
+          <Box key="kw-wrap" flexDirection="row" alignItems="center" columnGap={1}>
+            <Text>{`${ICON.keepWarm} Keep warm`}</Text>
+            <Client
+              key="kw-slider"
+              module="./keepwarm-slider.tsx"
+              height={1}
+              width={Math.min(28, Math.max(16, cols - 16))}
+              props={{ hours: kwHours, leftText: kw ? fmtDuration(kw.leftMs) : '' }}
+            />
+          </Box>,
         ]
-      : kw
-        ? [<Button key="kw-stop" label={`${ICON.keepWarm} Stop keep-warm`} onPress={() => void stopKeepWarm($)} />]
-        : [
-            <Button key="kw-2h" label={`${ICON.keepWarm} Keep warm 2h`} onPress={() => void startKeepWarm($, DEFAULT_WINDOW_MS)} />,
-            <Button key="kw-6h" label="6h" onPress={() => void startKeepWarm($, 6 * 3_600_000)} />,
-          ]
+      : [
+          <Box key="kw-fallback" flexDirection="row" alignItems="center" columnGap={1}>
+            <Text>{`${ICON.keepWarm} Keep warm`}</Text>
+            <Button key="kw-dec" label="−" onPress={() => void setKeepWarmHours($, kwHours - 1)} />
+            <Text key="kw-value" bold={kwHours > 0} color={kwHours > 0 ? 'success' : undefined} dimColor={kwHours === 0}>
+              {kwHours === 0 ? 'Off' : kw ? `${kwHours}h (${fmtDuration(kw.leftMs)})` : `${kwHours}h`}
+            </Text>
+            <Button key="kw-inc" label="+" onPress={() => void setKeepWarmHours($, kwHours + 1)} />
+            <Button key="kw-off" label="Off" onPress={() => void setKeepWarmHours($, 0)} />
+          </Box>,
+        ]
 
     // ---- agent cards ----
 
@@ -4704,6 +5093,21 @@ export const register: Register = on => {
       </Box>
     )
 
+    const effRoutes = effectiveRoutes(routingState, hs, isCodexOn, lim, now)
+    const fallbackNotes = effRoutes
+      .map(r => {
+        if (r.fallbackFrom) {
+          const why =
+            r.fallbackFrom.percent !== undefined
+              ? `${r.fallbackFrom.name} ${Math.round(r.fallbackFrom.percent)}%`
+              : `${r.fallbackFrom.name} off`
+          return `${r.task} → ${taskDestName(r)} (${why})`
+        }
+        if (r.nearLimit) return `${r.task} · ${r.nearLimit.name} ${Math.round(r.nearLimit.percent)}% (no fallback free)`
+        return ''
+      })
+      .filter(Boolean)
+
     return (
       <Box flexDirection="column" gap={0}>
         <Box flexDirection="row" justifyContent="flex-end" alignItems="center" columnGap={1} rowGap={0} flexWrap="wrap" marginBottom={1}>
@@ -4720,6 +5124,13 @@ export const register: Register = on => {
             onPress={() => void openSettings($)}
           />
         </Box>
+        {fallbackNotes.length > 0 && (
+          <Box key="routing-fallbacks" marginBottom={1}>
+            <Text dimColor wrap="wrap">
+              {fallbackNotes.join(' · ')}
+            </Text>
+          </Box>
+        )}
         {cacheBox}
         {limitsBlock}
         {list.length === 0 && <Text dimColor>No subagents yet. Codex, Claude and harness runs appear here.</Text>}
@@ -4733,6 +5144,12 @@ export const register: Register = on => {
           </Box>
         )}
         {finished.map(card)}
+        {foreignCodex.length > 0 && (
+          <Box key="codex-foreign" flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap" marginTop={1} paddingX={1}>
+            <Text dimColor>{`Codex ran ${foreignCodex.length === 1 ? 'once' : `${foreignCodex.length} times`} elsewhere`}</Text>
+            <Button key="codex-foreign-show" label="Show here" plain dimColor onPress={() => void showForeignCodex($)} />
+          </Box>
+        )}
       </Box>
     )
   })

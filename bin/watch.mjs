@@ -1,17 +1,19 @@
 // agent-deck watcher: tails Codex rollout files and agent-deck run folders,
 // printing one compact JSON event per line for the hooks module to read.
 //
-//   node watch.mjs <codexSessionsDir> <runsDir> <projectCwd> <sinceMs> [offsetsJson]
+//   node watch.mjs <codexSessionsDir> <runsDir> <projectCwdOrScopeJson> <sinceMs> [offsetsJson] [controlFile]
 //
-// Rollouts whose cwd is inside the project (or inside a Claude scratchpad for
-// this project) are tailed from the start (or a saved byte offset); others only
-// from their last 256 KB, and only their rate limits are reported.
+// Rollouts whose cwd is inside any known root, contains a known Claude session id
+// segment, matches the legacy scratchpad slug, or whose exec start time falls inside
+// a claim window in the control file are tailed from the start (or a saved byte
+// offset); others only from their last 256 KB, and only their rate limits (plus one
+// 'foreign' notice if started after `since`) are reported.
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { limitsOf, newestLimits } from './codex-limits.mjs'
 
-const [, , sessionsDir, runsDir, projectCwd, sinceArg, offsetsArg] = process.argv
+const [, , sessionsDir, runsDir, projectArg, sinceArg, offsetsArg, controlArg] = process.argv
 const since = Number(sinceArg) || Date.now() - 30 * 60_000
 const initialOffsets = (() => {
   if (!offsetsArg) return {}
@@ -37,18 +39,83 @@ const norm = p =>
     .replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:')
     .replace(/\/+$/, '')
     .toLowerCase()
-const project = norm(projectCwd)
-const slug = project.replace(/[^a-z0-9]/g, '-')
-const isOurs = cwd => {
+
+const scope = (() => {
+  const raw = String(projectArg ?? '').trim()
+  if (raw.startsWith('{')) {
+    try {
+      const s = JSON.parse(raw)
+      const roots = Array.isArray(s.roots) ? [...new Set(s.roots.map(norm).filter(Boolean))] : []
+      const ids = Array.isArray(s.ids) ? [...new Set(s.ids.map(x => String(x ?? '').trim().toLowerCase()).filter(Boolean))] : []
+      const control = typeof controlArg === 'string' && controlArg ? controlArg : typeof s.control === 'string' ? s.control : ''
+      return { roots, ids, control }
+    } catch {}
+  }
+  const single = norm(raw)
+  return { roots: single ? [single] : [], ids: [], control: typeof controlArg === 'string' ? controlArg : '' }
+})()
+
+const slugs = scope.roots.map(r => r.replace(/[^a-z0-9]/g, '-')).filter(Boolean)
+
+let controlStamp = ''
+let extraRoots = []
+/** @type {{ from: number, to: number }[]} */
+let claims = []
+
+const reloadControl = () => {
+  if (!scope.control) return
+  let stat
+  try {
+    stat = fs.statSync(scope.control)
+  } catch {
+    return
+  }
+  const stamp = `${stat.mtimeMs}:${stat.size}`
+  if (stamp === controlStamp) return
+  controlStamp = stamp
+  try {
+    const data = JSON.parse(fs.readFileSync(scope.control, 'utf8'))
+    extraRoots = Array.isArray(data?.roots) ? [...new Set(data.roots.map(norm).filter(Boolean))] : []
+    claims = Array.isArray(data?.claims)
+      ? data.claims
+          .filter(w => w && typeof w.from === 'number' && typeof w.to === 'number' && Number.isFinite(w.from) && Number.isFinite(w.to))
+          .map(w => ({ from: w.from, to: w.to }))
+      : []
+  } catch {}
+}
+
+const isOurs = (cwd, metaTs = 0, isExec = false) => {
   const c = norm(cwd)
-  return (project && (c === project || c.startsWith(project + '/'))) || (slug && c.includes(`/claude/${slug}/`))
+  if (c) {
+    for (const r of scope.roots) {
+      if (c === r || c.startsWith(r + '/')) return true
+    }
+    for (const r of extraRoots) {
+      if (c === r || c.startsWith(r + '/')) return true
+    }
+    if (scope.ids.length) {
+      const segs = c.split('/')
+      for (const id of scope.ids) {
+        if (segs.includes(id)) return true
+      }
+    }
+    for (const slug of slugs) {
+      if (c.includes(`/claude/${slug}/`)) return true
+    }
+  }
+  if (isExec && metaTs > 0) {
+    for (const w of claims) {
+      if (metaTs >= w.from && metaTs <= w.to) return true
+    }
+  }
+  return false
 }
 
 const emit = obj => process.stdout.write(JSON.stringify(obj) + '\n')
 const base = p => String(p ?? '').replace(/^file:\/\/\/?/i, '').split(/[\\/]/).pop()
 const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n) + '…' : s)
 
-/** @type {Map<string, {offset: number, matched: boolean, thread: string, partial: Buffer, skipFirst: boolean}>} */
+/** @type {Map<string, {offset: number, matched: boolean, thread: string, partial: Buffer, skipFirst: boolean, cwd: string, metaTs: number, isExec: boolean, foreignEmitted: boolean}>} */
 const files = new Map()
 const runs = new Map() // run id -> thread id once known
 
@@ -239,15 +306,29 @@ const tailFile = (file, stat) => {
     }
     if (meta?.type !== 'session_meta') return
     const thread = meta.payload?.id ?? path.basename(file)
-    const matched = isOurs(meta.payload?.cwd)
+    const cwd = typeof meta.payload?.cwd === 'string' ? meta.payload.cwd : ''
+    const metaTs = Date.parse(meta.payload?.timestamp ?? meta.timestamp) || stat.birthtimeMs
+    const orig = String(meta.payload?.originator ?? '').toLowerCase()
+    const src = typeof meta.payload?.source === 'string' ? meta.payload.source.toLowerCase() : ''
+    const isExec = orig === 'codex_exec' || src === 'exec'
+    const matched = isOurs(cwd, metaTs, isExec)
     const savedOffset = initialOffsets[thread]
     const resumeAt = matched && typeof savedOffset === 'number' && savedOffset > 0 && savedOffset <= stat.size ? savedOffset : 0
     const offset = matched ? resumeAt : Math.max(0, stat.size - 262_144)
-    state = { offset, matched, thread, partial: Buffer.alloc(0), skipFirst: !matched && offset > 0 }
+    state = { offset, matched, thread, partial: Buffer.alloc(0), skipFirst: !matched && offset > 0, cwd, metaTs, isExec, foreignEmitted: false }
     files.set(file, state)
     if (matched && resumeAt === 0) {
-      emit({ f: thread, ts: Date.parse(meta.payload?.timestamp ?? meta.timestamp) || stat.birthtimeMs, t: 'meta', cwd: meta.payload?.cwd, file })
+      emit({ f: thread, ts: metaTs, t: 'meta', cwd, file })
+    } else if (!matched && metaTs >= since) {
+      state.foreignEmitted = true
+      emit({ t: 'foreign', f: thread, ts: metaTs, cwd })
     }
+  } else if (!state.matched && isOurs(state.cwd, state.metaTs, state.isExec)) {
+    state.matched = true
+    state.offset = 0
+    state.partial = Buffer.alloc(0)
+    state.skipFirst = false
+    emit({ f: state.thread, ts: state.metaTs, t: 'meta', cwd: state.cwd, file })
   }
   // Catch up in chunks, at most 8 per tick so one huge file can't stall the rest.
   for (let i = 0; i < 8 && stat.size > state.offset; i++) {
@@ -295,6 +376,7 @@ const scanRuns = () => {
 }
 
 const tick = () => {
+  reloadControl()
   for (const dir of dayDirs()) {
     let names = []
     try {

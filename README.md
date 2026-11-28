@@ -21,7 +21,7 @@ At the top of the pane sit three controls: **♨ Keep warm**, **⇄ Routing** an
 
   A reading older than 15 minutes says how old it is, for example `updated 3h ago`. When a window's reset time has passed since the reading, the meter shows `0%` dimmed with **reset since this reading** instead of a countdown. Whenever the built-in Codex is on, the pane keeps **↻ Refresh** and Codex's **Retry** button available even before any reading arrives, and shows one dim line saying why if a live read failed.
 - **Prompt cache.** Whether the cache is warm or cold and how long it has left. It also estimates what a cold re-write of the current context would cost compared with a warm turn, and shows whether keep-warm is on.
-- **Keep-warm.** Pick 2, 4 or 6 hours with **♨ Keep warm** at the top of the pane, or type `/keepwarm 90m`. agent-deck then sends a tiny tool-less request just before the cache would expire, so a coffee break doesn't cost you a full re-write.
+- **Keep-warm.** Drag the **♨ Keep warm** slider at the top of the pane from **Off** up to **24h** (or use Left/Right arrow keys when it has focus, or `−` / `+` / `Off` on surfaces without a slider such as VS Code or mobile), or type `/keepwarm 90m`. agent-deck then sends a tiny tool-less request just before the cache would expire, so a coffee break doesn't cost you a full re-write.
 - **Cold-send guard.** When the context is 50k tokens or more and the cache has gone cold, agent-deck holds your first message back once and shows the price. Press **Send anyway** in the band above the prompt (or send it again) to go ahead, or **Discard** it. After **Send anyway** the band says at once that it was sent and that the cache is being re-written, since that can take a while before the reply starts. Change this with `/cache guard refuse|warn|off`.
 - **Live agent cards.** Each running agent gets a card with:
   - a header line with the agent, its model by name (as the model pickers show it, for example `Gemini 4 Neon (High)` or `Opus 5.5`), its reasoning effort, how it stands and how long it has run, and the task's title under it
@@ -78,7 +78,7 @@ Fusion's draft, critique, and revision phases show as separate activities with t
 
 **Codex** has three modes, chosen from **Codex** → **Edit** under ⚙ Settings → **Harnesses**:
 
-- **Built in.** The `codex` and `codex_result` tools, with model, effort, sandbox and resume. It also gives a live card for every Codex run, including ones started in a terminal or the Codex app, and the Codex usage meters.
+- **Built in.** The `codex` and `codex_result` tools, with model, effort, sandbox and resume. It also gives a live card for every Codex run in this project or session scratchpad — including ones started through Bash/PowerShell, a terminal, or the Codex app — and the Codex usage meters. If Codex runs in another folder while the session is open, a dim line under the cards offers **Show here** to bring those runs into the pane. The watcher restarts automatically with backoff if it exits unexpectedly.
 - **Custom harness.** Codex runs through `agent_run` like any other harness, from a `codex exec --json` command you can edit.
 - **Off.** For people who don't use Codex.
 
@@ -160,11 +160,16 @@ Set it up under ⚙ Settings → **Task routing**. Each kind of task has a card:
 
   Where there is no list, type the model id.
 - Pick its **Effort** (Default, Low, Medium, High, Extra high, Max, as the agent takes them), or leave it at the default: a harness whose CLI has an effort flag (the table above), the built-in Codex (minimal to xhigh) or a Claude subagent (low to max, the Agent tool's effort). Where the agent has no effort setting, the card says **No effort setting** instead. Picking another agent clears the model and effort.
+- **Fallbacks when a usage limit is nearly up.** Under each task card, press **Add fallback** to list backup agents (with their own model and effort) in order, and pick **Switch to a fallback at** (**80%**, **90%** or **95%**) at the top of **Task routing**. When the primary agent's usage limit reaches that threshold (or the primary is switched off or missing), agent-deck switches the route to the first free fallback, shows a toast once, displays the active fallback in a dim line under the pane's top row, tells Claude in the routing note to use the fallback until the note changes, and runs `agent_run` with that `task` on the fallback. If no fallback is free, Claude is told to warn you before starting large work.
 - The **On/Off** button next to **Task routing**, or **⇄ Routing on/off** next to ⚙ Settings in the main view, switches routing on or off. `/agent-deck routing on`, `off` and `status` do the same from the prompt.
 
-When routing is on, Claude gets a short note with your picks along with your next message. The note says which agent, model and effort gets each kind of task (for example `agent_run with task "ui" (Antigravity, model claude-opus-5-5-high, effort high)`), and that Claude keeps quick questions and small edits itself. The note goes out again after a compaction or `/clear`, and again whenever you change a pick. When you switch routing off, Claude is told so with your next message. Claude starts a routed harness with `agent_run` and the task's name (`task: "review"`), and agent-deck fills in the harness, model and effort. An explicit harness, model or effort that Claude passes still wins. `agent_run` reads your current picks each time it is called, so it follows them right after agent-deck reloads too.
+When routing is on, Claude gets a short note with your picks along with your next message. The note says which agent, model and effort gets each kind of task (for example `agent_run with task "ui" (Antigravity, model claude-opus-5-5-high, effort high)`), tells Claude to use the `codex` tool rather than `codex exec` through a shell so Codex runs show in Agent Deck, and that Claude keeps quick questions and small edits itself. The note goes out again after a compaction or `/clear`, and again whenever you change a pick or a fallback switches on or off. When you switch routing off, Claude is told so with your next message. Claude starts a routed harness with `agent_run` and the task's name (`task: "review"`), and agent-deck fills in the harness, model and effort (including any active fallback). An explicit harness, model or effort that Claude passes still wins. `agent_run` reads your current picks each time it is called, so it follows them right after agent-deck reloads too.
 
-A task routed to an agent that is switched off or missing shows a warning on its card. If Claude tries it, the run doesn't start, and Claude is told to ask you before using another agent.
+A task routed to an agent that is switched off or missing shows a warning on its card. If it has a free fallback, agent-deck uses the fallback; otherwise the run doesn't start, and Claude is told to ask you before using another agent.
+
+## On your phone (Remote Control)
+
+When you attach to a session remotely from the Claude app or another client, agent-deck opens the **Agent Deck** pane for the newly attached client when that client draws plugin panes. On mobile, controls that the phone app does not draw (dropdowns, text inputs and the keep-warm slider) fall back to buttons (`−`, `+`, `Off` for keep-warm) and read-only summaries for task routing and settings.
 
 ## Install
 

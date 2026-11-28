@@ -7,6 +7,30 @@ import type { CacheState } from '../types'
 const HOUR = 60 * 60_000
 const MAX_RETRIES = 3
 export const DEFAULT_WINDOW_MS = 2 * HOUR
+export const MAX_KEEPWARM_HOURS = 24
+
+/** Clamps a keep-warm window in whole hours to 0..24 (0 = Off). */
+export const clampKeepWarmHours = (hours: number): number =>
+  Number.isFinite(hours) ? Math.min(MAX_KEEPWARM_HOURS, Math.max(0, Math.round(hours))) : 0
+
+/** Whole hours (ceiling) remaining on a keep-warm window, clamped to 0..24; 0 when off or expired. */
+export const keepWarmHoursOf = (leftMs: number | undefined): number =>
+  leftMs === undefined || !Number.isFinite(leftMs) || leftMs <= 0 ? 0 : clampKeepWarmHours(Math.ceil(leftMs / HOUR))
+
+/** Maps a pointer x cell on a track `columns` wide to whole keep-warm hours (0..24). */
+export const sliderHoursAt = (x: number, columns: number): number => {
+  if (!Number.isFinite(x) || !Number.isFinite(columns) || columns <= 1) {
+    return Number.isFinite(x) && x > 0 ? MAX_KEEPWARM_HOURS : 0
+  }
+  const clampedX = Math.min(columns - 1, Math.max(0, x))
+  return clampKeepWarmHours(Math.round((clampedX / (columns - 1)) * MAX_KEEPWARM_HOURS))
+}
+
+/** Maps whole keep-warm hours (0..24) to a thumb cell index on a track `columns` wide. */
+export const sliderThumbAt = (hours: number, columns: number): number => {
+  if (!Number.isFinite(columns) || columns <= 1) return 0
+  return Math.round((clampKeepWarmHours(hours) / MAX_KEEPWARM_HOURS) * (columns - 1))
+}
 
 const FIVE_MIN = 5 * 60_000
 

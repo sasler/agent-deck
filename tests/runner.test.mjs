@@ -786,5 +786,116 @@ test('9 (runner): bin/pid-alive.mjs reports alive for running pid and false for 
   const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore', windowsHide: true })
   const deadPid = child.pid
   await once(child, 'close')
-  assert.deepEqual(check(deadPid), { alive: false })
+  assert.equal(check(deadPid).alive, false)
+})
+
+test('watcher matches new scratchpad session-id layout, claim windows, dynamic control-file roots, and reports foreign runs', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-robust-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const now = new Date()
+  const nowMs = now.getTime()
+  const sessionsDir = path.join(root, 'sessions')
+  const dayDir = path.join(
+    sessionsDir,
+    String(now.getFullYear()),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+  )
+  fs.mkdirSync(dayDir, { recursive: true })
+  const runsDir = path.join(root, 'runs')
+  fs.mkdirSync(runsDir, { recursive: true })
+  const controlFile = path.join(root, 'watch-control.json')
+
+  const sid = '8fcc9dd0-7e34-4983-94c3-a2f261ee4170'
+  const writeRollout = (id, payload, msgText) => {
+    const ts = new Date(payload.ts ?? nowMs).toISOString()
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: ts,
+        payload: {
+          id,
+          cwd: payload.cwd,
+          timestamp: ts,
+          ...(payload.originator ? { originator: payload.originator } : {}),
+          ...(payload.source ? { source: payload.source } : {}),
+        },
+      }),
+    ]
+    if (msgText) {
+      lines.push(
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: ts,
+          payload: { type: 'item_completed', item: { type: 'AgentMessage', id: `m-${id}`, content: [{ text: msgText }] } },
+        }),
+      )
+    }
+    fs.writeFileSync(path.join(dayDir, `${id}.jsonl`), lines.join('\n') + '\n')
+  }
+
+  // 1. Matched immediately via session id segment in the new `<tmp>/claude/<hash>/<sid>/scratchpad/review` layout.
+  writeRollout(
+    'th-sid-scratch',
+    { cwd: `C:\\Users\\me\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\${sid}\\scratchpad\\review` },
+    'scratchpad review done',
+  )
+  // 2. Matched via a claim window + originator `codex_exec` (unrelated cwd).
+  writeRollout('th-claimed', { cwd: 'C:\\elsewhere\\claimed-dir', originator: 'codex_exec', ts: nowMs + 100 }, 'claimed run output')
+  // 3. Initially foreign, then matched after its cwd is added to control file's roots.
+  writeRollout('th-late-root', { cwd: 'C:\\other\\late-project', ts: nowMs + 200 }, 'late root output')
+  // 4. Stays foreign (outside roots, not claimed).
+  writeRollout('th-foreign', { cwd: 'C:\\unrelated\\other-repo', originator: 'codex_cli_rs', ts: nowMs + 300 }, 'should not stream')
+
+  // Seed control file with a claim window covering th-claimed only.
+  fs.writeFileSync(controlFile, JSON.stringify({ roots: [], claims: [{ from: nowMs - 5_000, to: nowMs + 60_000 }] }))
+
+  const scope = JSON.stringify({ roots: ['C:\\src\\proj'], ids: [sid], control: controlFile })
+  const child = spawn(process.execPath, [watcher, sessionsDir, runsDir, scope, String(nowMs - 60_000)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell: false,
+  })
+  t.after(() => child.kill('SIGKILL'))
+
+  const events = []
+  let buf = ''
+  let addedLateRoot = false
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`watcher test timed out; saw: ${JSON.stringify(events)}`)), 10_000)
+    child.on('error', err => { clearTimeout(timer); reject(err) })
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      buf += chunk
+      const lines = buf.split('\n')
+      buf = lines.pop() ?? ''
+      for (const l of lines) {
+        if (!l.startsWith('{')) continue
+        events.push(JSON.parse(l))
+      }
+      const metas = new Set(events.filter(e => e.t === 'meta').map(e => e.f))
+      const foreigns = new Set(events.filter(e => e.t === 'foreign').map(e => e.f))
+      if (!addedLateRoot && metas.has('th-sid-scratch') && metas.has('th-claimed') && foreigns.has('th-late-root') && foreigns.has('th-foreign')) {
+        addedLateRoot = true
+        // Dynamically add th-late-root's cwd to the control file after startup.
+        fs.writeFileSync(
+          controlFile,
+          JSON.stringify({ roots: ['C:\\other\\late-project'], claims: [{ from: nowMs - 5_000, to: nowMs + 60_000 }] }),
+        )
+      }
+      if (addedLateRoot && metas.has('th-late-root') && events.some(e => e.t === 'msg' && e.f === 'th-late-root' && e.text === 'late root output')) {
+        clearTimeout(timer)
+        child.kill('SIGKILL')
+        resolve()
+      }
+    })
+  })
+
+  const metaIds = [...new Set(events.filter(e => e.t === 'meta').map(e => e.f))].sort()
+  const foreignIds = [...new Set(events.filter(e => e.t === 'foreign').map(e => e.f))].sort()
+  assert.deepEqual(metaIds, ['th-claimed', 'th-late-root', 'th-sid-scratch'])
+  assert.deepEqual(foreignIds, ['th-foreign', 'th-late-root'])
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-foreign'), false)
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-claimed' && e.text === 'claimed run output'), true)
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-sid-scratch' && e.text === 'scratchpad review done'), true)
 })

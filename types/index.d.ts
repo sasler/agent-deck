@@ -51,15 +51,23 @@ export type Harness = {
   preset?: string
 }
 
+/** One routing target: a harness id, `codex` (the built-in codex tool) or `claude` (a Claude subagent). */
+export type RouteTarget = { target: string; model?: string; effort?: string }
+
 /**
  * Who does one kind of task: a harness id, `codex` (the built-in codex tool) or `claude`
  * (a Claude subagent). An empty target means no preference. `effort` is a reasoning effort
  * the target takes: a harness CLI's flag, the codex tool's effort, or the Agent tool's.
+ * `fallbacks` are tried in order when the primary's usage limit is at or above `fallbackAt`
+ * or the primary is unavailable.
  */
-export type TaskRoute = { task: string; target: string; model?: string; effort?: string }
+export type TaskRoute = RouteTarget & { task: string; fallbacks?: RouteTarget[] }
 
-/** Task routing: the table, and whether Claude is told to follow it. */
-export type Routing = { isOn: boolean; routes: TaskRoute[] }
+/** Task routing: the table, whether Claude is told to follow it, and the usage-limit threshold for fallbacks. */
+export type Routing = { isOn: boolean; routes: TaskRoute[]; fallbackAt?: number }
+
+/** An unmatched Codex rollout started outside this session's known roots. */
+export type ForeignCodexRun = { thread: string; cwd: string; ts: number }
 
 /** The settings pane's sections, one tab each. */
 export type SettingsSection = 'harnesses' | 'routing' | 'meters'
@@ -285,6 +293,8 @@ declare module 'claude-code' {
       routing: Routing
       /** Run keys whose completion reports were already accepted in this session, for receiver-side dedup across reloads. */
       deliveredRuns: string[]
+      /** Codex runs seen outside this session's roots since the watcher started, offered via "Show here". */
+      foreignCodex: ForeignCodexRun[]
     }
   }
 }
