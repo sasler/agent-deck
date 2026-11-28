@@ -21,7 +21,7 @@ import {
   strataTitle,
   toLimitWindows,
 } from '../hooks/register'
-import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderThumbAt, ttlFor } from '../hooks/cache'
+import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
 import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
@@ -290,7 +290,8 @@ test('the pane arms and stops keep-warm via the Client slider (pointer and keys)
       requestId: 'agent-deck',
       props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
     })
-    await ui.resize({ columns: 25, rows: 1, in: 'kw-slider' })
+    // 38 cells: the widest track (25 cells, one per hour) and room for the long label.
+    await ui.resize({ columns: 38, rows: 1, in: 'kw-slider' })
     expect(await ui.find({ text: /Prompt cache/ })).toBeDefined()
     expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
     expect(await ui.find({ in: 'kw-slider', text: 'Off' })).toBeDefined()
@@ -344,6 +345,74 @@ test('keep-warm slider pure helpers clamp hours, ceil remaining time and map cel
   expect(sliderThumbAt(0, 25)).toBe(0)
   expect(sliderThumbAt(12, 25)).toBe(12)
   expect(sliderThumbAt(24, 25)).toBe(24)
+
+  // The region splits into track and label by its width alone.
+  expect(sliderLayout(0)).toEqual({ track: 12, label: 3, isLong: false })
+  expect(sliderLayout(10)).toEqual({ track: 6, label: 3, isLong: false })
+  expect(sliderLayout(16)).toEqual({ track: 12, label: 3, isLong: false })
+  expect(sliderLayout(24)).toEqual({ track: 20, label: 3, isLong: false })
+  expect(sliderLayout(25)).toEqual({ track: 12, label: 12, isLong: true })
+  expect(sliderLayout(38)).toEqual({ track: 25, label: 12, isLong: true })
+  expect(sliderLayout(80)).toEqual({ track: 25, label: 12, isLong: true })
+  // A 12-cell track: about 2h a cell, every hour reachable with a fine pointer.
+  expect([...Array(12).keys()].map(x => sliderHoursAt(x, 12))).toEqual([0, 2, 4, 7, 9, 11, 13, 15, 17, 20, 22, 24])
+  const fineHours = new Set<number>()
+  for (let f = 0; f <= 12; f += 0.05) fineHours.add(sliderHoursAt(sliderPointerX(Math.floor(f), f), 12))
+  expect([...fineHours].sort((a, b) => a - b)).toEqual([...Array(25).keys()])
+  expect(sliderPointerX(3)).toBe(3)
+  expect(sliderPointerX(3, 3.75)).toBe(3.25)
+})
+
+test('a narrow keep-warm slider keeps every hour reachable and holds its mapping through a drag', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  on('session.id', () => ({ value: 'sid-narrow' }))
+  const ui = await $.ui.mount({
+    plugin: 'agent-deck',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: 'agent-deck',
+    props: { title: 'Agents', isFocused: false, bodyColumns: 46, placement: 'dock' } as never,
+  })
+  // 16 cells: a 12-cell track and the short label.
+  await ui.resize({ columns: 16, rows: 1, in: 'kw-slider' })
+  expect(await ui.find({ in: 'kw-slider', text: 'Off' })).toBeDefined()
+
+  // A whole cell lands on its own hour: cell 3 of 12 is 7h, cell 2 is 4h. (The sub-cell
+  // position, where a surface reports one, is covered by the sliderPointerX helper test.)
+  await ui.pointer({ type: 'down', x: 3, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 7h00m/ })).toBeDefined()
+  await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.pointer({ type: 'up', x: 2, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 4h00m/ })).toBeDefined()
+  // The hours between cells are a key press away.
+  await ui.key({ key: 'right', in: 'kw-slider' })
+  await ui.key({ key: 'right', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 6h00m/ })).toBeDefined()
+  // The short label leaves the time left to the prompt cache box.
+  expect(await ui.find({ in: 'kw-slider', text: '6h' })).toBeDefined()
+
+  // The arrow keys step one hour at a time.
+  await ui.key({ key: 'right', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 7h00m/ })).toBeDefined()
+  await ui.key({ key: 'left', in: 'kw-slider' })
+  await ui.key({ key: 'left', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 5h00m/ })).toBeDefined()
+
+  // A drag keeps the track it started on, even if the region widens mid-drag.
+  await ui.pointer({ type: 'down', x: 11, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.resize({ columns: 38, rows: 1, in: 'kw-slider' })
+  await ui.pointer({ type: 'move', x: 11, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.pointer({ type: 'up', x: 11, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 24h00m/ })).toBeDefined()
+  await ui.unmount()
 })
 
 test('mobile and vscode, without Client, render keep-warm − / + / Off fallback buttons', async ($, on) => {
@@ -361,7 +430,9 @@ test('mobile and vscode, without Client, render keep-warm − / + / Off fallback
     expect(await ui.find({ key: 'kw-slider' })).toBeUndefined()
     expect(await ui.find({ key: 'kw-dec' })).toBeDefined()
     expect(await ui.find({ key: 'kw-inc' })).toBeDefined()
-    expect(await ui.find({ key: 'kw-off' })).toBeDefined()
+    // Off shows as the value; the Off button appears only while keep-warm runs.
+    expect(await ui.find({ key: 'kw-off' })).toBeUndefined()
+    expect(await ui.find({ text: 'Off' })).toBeDefined()
     // Decrementing at 0 stays off.
     await ui.press({ key: 'kw-dec' } as never)
     await ui.redraw()
@@ -370,9 +441,11 @@ test('mobile and vscode, without Client, render keep-warm − / + / Off fallback
     await ui.press({ key: 'kw-inc' } as never)
     await ui.redraw()
     expect(await ui.find({ text: /keep-warm 1h00m/ })).toBeDefined()
+    expect(await ui.find({ key: 'kw-off' })).toBeDefined()
     await ui.press({ key: 'kw-inc' } as never)
     await ui.redraw()
     expect(await ui.find({ text: /keep-warm 2h00m/ })).toBeDefined()
+    expect(await ui.find({ text: '2h' })).toBeDefined()
     // Decrement once -> 1h.
     await ui.press({ key: 'kw-dec' } as never)
     await ui.redraw()
@@ -2164,9 +2237,15 @@ test('the top row holds keep-warm, Routing and Settings in that order, above the
   const ui = await mountPane($, 44)
   const order = (await ui.findAll({})).map(e => (e as { key?: string }).key).filter(k => ['kw-slider', 'r-toggle-main', 'h-open', 'cache'].includes(k ?? ''))
   expect(order).toEqual(['kw-slider', 'r-toggle-main', 'h-open', 'cache'])
-  expect(await ui.find({ text: '♨\uFE0E Keep warm' })).toBeDefined()
-  expect(await ui.find({ text: /keep-warm off · drag the Keep warm slider above/ })).toBeDefined()
+  // A narrow pane labels the slider with ♨ alone, so it shares the row with both buttons.
+  expect(await ui.find({ text: '♨\uFE0E' })).toBeDefined()
+  expect(await ui.find({ text: '♨\uFE0E Keep warm' })).toBeUndefined()
+  expect(await ui.find({ text: /keep-warm off · drag the ♨\uFE0E slider above/ })).toBeDefined()
   await ui.unmount()
+  // A wide one spells it out.
+  const wide = await mountPane($, 72)
+  expect(await wide.find({ text: '♨\uFE0E Keep warm' })).toBeDefined()
+  await wide.unmount()
 })
 
 test('usage limits fold into one line, switch views, and Refresh reads them live, Codex too', async ($, on) => {
@@ -4758,10 +4837,10 @@ test('session.attach opens the pane and mobile surface renders pane and settings
   })
   expect(await mobilePane.find({ key: 'kw-dec' })).toBeDefined()
   expect(await mobilePane.find({ key: 'kw-inc' })).toBeDefined()
-  expect(await mobilePane.find({ key: 'kw-off' })).toBeDefined()
   await mobilePane.press({ key: 'kw-inc' } as never)
   await mobilePane.redraw()
   expect(await mobilePane.find({ text: /keep-warm 1h00m/ })).toBeDefined()
+  expect(await mobilePane.find({ key: 'kw-off' })).toBeDefined()
   await mobilePane.press({ key: 'kw-off' } as never)
   await mobilePane.redraw()
   expect(await mobilePane.find({ text: /keep-warm off/ })).toBeDefined()
@@ -4926,7 +5005,7 @@ test('review #5, #6, #7: resolveRun model/harness overrides, stale readAt, Claud
   expect(taskProp?.enum).toEqual(['ui', 'review'])
 })
 
-test('review #8: slider track stays fixed at 25 cells so clicking x=12 while running commits 12h, never shifting mid-gesture', async ($, on) => {
+test('review #8: the slider track depends on its width, never the label, so clicking x=12 while running commits 12h', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on)
   on('session.id', () => ({ value: 'sid-slider-geom' }))
@@ -4937,8 +5016,8 @@ test('review #8: slider track stays fixed at 25 cells so clicking x=12 while run
     requestId: 'agent-deck',
     props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
   })
-  // Even if resized to 25 columns while running (showing `6h · 5h30m`), track mapping stays 0..24 -> x=0..24.
-  await ui.resize({ columns: 25, rows: 1, in: 'kw-slider' })
+  // At 38 columns the track is 25 cells (x=0..24 -> 0..24h), with or without `6h · 5h30m` beside it.
+  await ui.resize({ columns: 38, rows: 1, in: 'kw-slider' })
   await ui.pointer({ type: 'down', x: 6, y: 0, button: 'left', in: 'kw-slider' })
   await ui.pointer({ type: 'up', x: 6, y: 0, button: 'left', in: 'kw-slider' })
   await clock.advance(30 * 60_000) // now showing 6h · 5h30m

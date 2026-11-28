@@ -27,7 +27,8 @@ Background runs started by the release keep going: they are detached, and the de
 ## Verify your work
 
 - A failed load or hook shows as a dim line in the transcript, and comes back to you as a notice at your next turn. Fix it before going on.
-- Look at the pane itself. `mcp__ccd_view__show_pane` opens it, or ask the user for a screenshot. Check the title shows the new version.
+- **Every UI change gets screenshots, and you look at them before calling it done.** To force a reload after an edit, call an agent-deck tool (e.g. `codex_result` with no arguments). Then capture the Claude desktop app window with the computer-use screenshot tools (`anthropic-skills:computer-use` skill). Check the change at the pane's default width, plus narrower and wider if you can. Save the screenshots under `.screenshots/` (gitignored). If you can't take them, say so; never claim a visual check you didn't do. The pane's title should show the new version.
+- **UI and visual design goes to the agent that task routing names for `ui`** (an Opus subagent at the time of writing), not to the `implement` agent. Split a mixed change: logic to `implement`, layout and controls to `ui`.
 - Exercise the change for real. For example, start a short `codex` run and watch its card, drag the slider, or open ⚙ Settings → Task routing.
 - Mid-edit code is live too: a half-finished change can break the pane until the turn that completes it ends. Keep each turn's edits loadable.
 - Still run `claude plugin test .`, `claude plugin validate .` and `node --test tests/runner.test.mjs`.

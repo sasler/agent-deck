@@ -97,6 +97,8 @@ import {
 } from './harness'
 import {
   DEFAULT_WINDOW_MS,
+  SLIDER_MIN_TRACK_COLS,
+  SLIDER_SHORT_LABEL_COLS,
   cacheView,
   clampKeepWarmHours,
   coldUsd,
@@ -155,6 +157,8 @@ const OUTPUT_LINES = 12
  * U+FE0E asking for the plain text form rather than a color emoji where a font has both.
  */
 const ICON = { keepWarm: '\u2668\uFE0E', routing: '\u21C4', settings: '\u2699\uFE0E' } as const
+/** Pane body columns from which the top row spells out "\u2668 Keep warm"; narrower, \u2668 alone. */
+const KEEP_WARM_WORDS_FROM = 64
 
 type $T = EngineInterface
 
@@ -4917,7 +4921,7 @@ export const register: Register = on => {
           </Text>
         ) : (
           <Text dimColor wrap="wrap">
-            keep-warm off · {Client ? 'drag the Keep warm slider above' : 'use Keep warm above to start it'}
+            keep-warm off · {Client ? `drag the ${ICON.keepWarm} slider above` : `press + by ${ICON.keepWarm} above to start it`}
           </Text>
         )}
         {cache.stopped && (
@@ -4941,29 +4945,34 @@ export const register: Register = on => {
 
     // ---- the top row: keep-warm, routing, settings ----
 
+    // The keep-warm control shares one row with Routing and Settings: the slider takes the
+    // room the buttons leave (from a 10-cell minimum), and the words "Keep warm" show only
+    // where the pane is wide; ♨ alone labels it in a narrow one.
     const kwHours = keepWarmHoursOf(kw?.leftMs)
+    const kwLabel = cols >= KEEP_WARM_WORDS_FROM ? `${ICON.keepWarm} Keep warm` : ICON.keepWarm
     const keepWarmControls = Client
       ? [
-          <Box key="kw-wrap" flexDirection="row" alignItems="center" columnGap={1}>
-            <Text>{`${ICON.keepWarm} Keep warm`}</Text>
+          <Box key="kw-wrap" flexDirection="row" alignItems="center" columnGap={1} flexGrow={1}>
+            <Text>{kwLabel}</Text>
             <Client
               key="kw-slider"
               module="./keepwarm-slider.tsx"
               height={1}
-              width={38}
+              width={SLIDER_MIN_TRACK_COLS + 1 + SLIDER_SHORT_LABEL_COLS}
+              flexGrow={1}
               props={{ hours: kwHours, leftText: kw ? fmtDuration(kw.leftMs) : '' }}
             />
           </Box>,
         ]
       : [
-          <Box key="kw-fallback" flexDirection="row" alignItems="center" columnGap={1}>
-            <Text>{`${ICON.keepWarm} Keep warm`}</Text>
+          <Box key="kw-fallback" flexDirection="row" alignItems="center" columnGap={1} flexGrow={1}>
+            <Text>{kwLabel}</Text>
             <Button key="kw-dec" label="−" onPress={() => void setKeepWarmHours($, kwHours - 1)} />
             <Text key="kw-value" bold={kwHours > 0} color={kwHours > 0 ? 'success' : undefined} dimColor={kwHours === 0}>
-              {kwHours === 0 ? 'Off' : kw ? `${kwHours}h (${fmtDuration(kw.leftMs)})` : `${kwHours}h`}
+              {kwHours === 0 ? 'Off' : `${kwHours}h`}
             </Text>
             <Button key="kw-inc" label="+" onPress={() => void setKeepWarmHours($, kwHours + 1)} />
-            <Button key="kw-off" label="Off" onPress={() => void setKeepWarmHours($, 0)} />
+            {kwHours > 0 && <Button key="kw-off" label="Off" onPress={() => void setKeepWarmHours($, 0)} />}
           </Box>,
         ]
 

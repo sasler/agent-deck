@@ -32,7 +32,7 @@ node --test tests/runner.test.mjs
 
 ## Trying changes live (dev copy)
 
-**Always set up the dev copy before you work on this repo, and verify your own changes in the live pane.** The `dev-copy` skill (`.claude/skills/dev-copy/SKILL.md`) has the full steps and the checks.
+**Always set up the dev copy before you work on this repo, and verify your own changes in the live pane.** The `dev-copy` skill (`.claude/skills/dev-copy/SKILL.md`) has the full steps and the checks. Check every UI change with screenshots of the live pane, and give UI and layout work to the agent routed for `ui`.
 
 Run the repo's own code in your session instead of the released plugin, so each edit shows in the pane at the end of the turn, with no PR or release.
 

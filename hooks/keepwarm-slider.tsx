@@ -1,6 +1,6 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent } from 'claude-code'
 
-import { MAX_KEEPWARM_HOURS, SLIDER_TRACK_COLS, clampKeepWarmHours, sliderHoursAt, sliderThumbAt } from './cache'
+import { MAX_KEEPWARM_HOURS, clampKeepWarmHours, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt } from './cache'
 
 export type KeepWarmSliderProps = {
   hours: number
@@ -11,8 +11,15 @@ type SliderState = {
   dragging: boolean
   hours: number
   lastPropHours: number
+  /** The track width a drag started on, kept until it ends so the hour under a cell never moves mid-drag. */
+  dragTrack?: number
 }
 
+// The slider draws in the surface's monospace cells (`mono`), the metric its pointer
+// events use, so the thumb sits under the pointer in the desktop app as in a terminal.
+// The track fits the room the region gets (6 to 25 cells): a narrow track picks the
+// hour from the pointer's sub-cell position where the surface reports one, and the
+// arrow keys always step one hour, so every hour stays reachable.
 const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, surface) => {
   const { Box, Text } = surface.elements
   const propHours = clampKeepWarmHours(typeof props?.hours === 'number' ? props.hours : 0)
@@ -20,39 +27,43 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
   const st = surface.state
   const isDragging = st?.dragging === true
   const shownHours = isDragging || (st && st.lastPropHours === propHours) ? st!.hours : propHours
-  const showLeft = !isDragging && shownHours > 0 && leftText && propHours === shownHours
+
+  const layout = sliderLayout(surface.columns)
+  const trackCols = isDragging && st?.dragTrack ? st.dragTrack : layout.track
+  const showLeft = layout.isLong && !isDragging && shownHours > 0 && leftText && propHours === shownHours
   const label = shownHours === 0 ? 'Off' : showLeft ? `${shownHours}h · ${leftText}` : `${shownHours}h`
 
-  // Fixed track geometry (25 cells = one per hour 0..24) independent of label width so
-  // every hour is reachable and pointer mapping never shifts when dragging hides time-left text.
-  const trackCols = SLIDER_TRACK_COLS
   const thumb = sliderThumbAt(shownHours, trackCols)
   const before = '━'.repeat(thumb)
   const after = '─'.repeat(Math.max(0, trackCols - 1 - thumb))
 
+  const hoursAt = (e: ClientPointerEvent, track: number) => sliderHoursAt(sliderPointerX(e.x, e.fine?.x), track)
+
   surface.onPointer((e: ClientPointerEvent) => {
+    const cur = surface.state
     if (e.type === 'down' && (!e.button || e.button === 'left')) {
-      const hours = sliderHoursAt(e.x, trackCols)
-      surface.setState({ dragging: true, hours, lastPropHours: propHours })
-    } else if (e.type === 'move' && (surface.state?.dragging || e.button === 'left')) {
-      const hours = sliderHoursAt(e.x, trackCols)
-      if (!surface.state?.dragging || surface.state.hours !== hours) {
-        surface.setState({ dragging: true, hours, lastPropHours: propHours })
-      }
-    } else if (e.type === 'up' && (surface.state?.dragging || e.button === 'left')) {
-      const hours = sliderHoursAt(e.x, trackCols)
+      const track = layout.track
+      surface.setState({ dragging: true, hours: hoursAt(e, track), lastPropHours: propHours, dragTrack: track })
+    } else if (e.type === 'move' && cur?.dragging) {
+      const hours = hoursAt(e, cur.dragTrack ?? layout.track)
+      if (cur.hours !== hours) surface.setState({ ...cur, hours })
+    } else if (e.type === 'up' && cur?.dragging) {
+      const hours = hoursAt(e, cur.dragTrack ?? layout.track)
       surface.setState({ dragging: false, hours, lastPropHours: propHours })
       surface.post({ hours })
     }
   })
 
   surface.onKey((e: ClientKeyEvent) => {
+    // Read the latest state, not this draw's: two presses can land before the next frame.
+    const cur = surface.state
+    const at = cur && (cur.dragging || cur.lastPropHours === propHours) ? cur.hours : propHours
     let next: number | undefined
-    if (e.key === 'left') next = clampKeepWarmHours(shownHours - 1)
-    else if (e.key === 'right') next = clampKeepWarmHours(shownHours + 1)
+    if (e.key === 'left' || e.key === 'down') next = clampKeepWarmHours(at - 1)
+    else if (e.key === 'right' || e.key === 'up') next = clampKeepWarmHours(at + 1)
     else if (e.key === 'home') next = 0
     else if (e.key === 'end') next = MAX_KEEPWARM_HOURS
-    if (next === undefined || next === shownHours) return
+    if (next === undefined || next === at) return
     surface.setState({ dragging: false, hours: next, lastPropHours: propHours })
     surface.post({ hours: next })
   })
@@ -60,13 +71,17 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
   const isOn = shownHours > 0
   return (
     <Box flexDirection="row">
-      <Text color={isOn ? 'success' : undefined}>{before}</Text>
-      <Text bold color={isOn ? 'success' : undefined}>
+      <Text mono color={isOn ? 'success' : undefined}>
+        {before}
+      </Text>
+      <Text mono bold color={isOn ? 'success' : undefined}>
         ●
       </Text>
-      <Text dimColor>{after}</Text>
-      <Text> </Text>
-      <Text bold={isOn} color={isOn ? 'success' : undefined} dimColor={!isOn}>
+      <Text mono dimColor>
+        {after}
+      </Text>
+      <Text mono> </Text>
+      <Text mono bold={isOn} color={isOn ? 'success' : undefined} dimColor={!isOn}>
         {label}
       </Text>
     </Box>

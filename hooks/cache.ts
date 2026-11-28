@@ -8,8 +8,39 @@ const HOUR = 60 * 60_000
 const MAX_RETRIES = 3
 export const DEFAULT_WINDOW_MS = 2 * HOUR
 export const MAX_KEEPWARM_HOURS = 24
-/** Constant track width: 25 cells = one cell per whole hour 0..24 so every hour is reachable and mapping never shifts mid-gesture. */
+/** The widest slider track: 25 cells, one per whole hour 0..24. */
 export const SLIDER_TRACK_COLS = MAX_KEEPWARM_HOURS + 1
+/** The narrowest slider track; keys still step every hour, and a fine pointer reaches each one. */
+export const SLIDER_MIN_TRACK_COLS = 6
+/** The track the slider draws before its first layout tells it how much room it has. */
+export const SLIDER_DEFAULT_TRACK_COLS = 12
+/** Room for the short label: `Off`, `6h`, `24h`. */
+export const SLIDER_SHORT_LABEL_COLS = 3
+/** Room for the long label, `24h · 23h59m`, drawn only when the slider is this wide or more. */
+export const SLIDER_LONG_LABEL_COLS = 12
+const SLIDER_LONG_LABEL_FROM = 12 + 1 + SLIDER_LONG_LABEL_COLS
+
+/**
+ * How a slider region `columns` wide splits into track and label. It depends on the
+ * region alone, never on the label's text, so the hour under a cell stays put while
+ * the label changes (the slider also freezes it for the length of a drag).
+ */
+export const sliderLayout = (columns: number): { track: number; label: number; isLong: boolean } => {
+  if (!Number.isFinite(columns) || columns <= 0) {
+    return { track: SLIDER_DEFAULT_TRACK_COLS, label: SLIDER_SHORT_LABEL_COLS, isLong: false }
+  }
+  const isLong = columns >= SLIDER_LONG_LABEL_FROM
+  const label = isLong ? SLIDER_LONG_LABEL_COLS : SLIDER_SHORT_LABEL_COLS
+  const track = Math.min(SLIDER_TRACK_COLS, Math.max(SLIDER_MIN_TRACK_COLS, Math.floor(columns) - 1 - label))
+  return { track, label, isLong }
+}
+
+/**
+ * The track position under the pointer, in cells: the fine position where the surface
+ * reports one (`fine.x - 0.5`, so a cell's centre lands on its index), else the cell.
+ */
+export const sliderPointerX = (x: number, fineX?: number): number =>
+  typeof fineX === 'number' && Number.isFinite(fineX) ? fineX - 0.5 : x
 
 /** Clamps a keep-warm window in whole hours to 0..24 (0 = Off). */
 export const clampKeepWarmHours = (hours: number): number =>
