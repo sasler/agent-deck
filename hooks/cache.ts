@@ -8,6 +8,8 @@ const HOUR = 60 * 60_000
 const MAX_RETRIES = 3
 export const DEFAULT_WINDOW_MS = 2 * HOUR
 export const MAX_KEEPWARM_HOURS = 24
+/** Constant track width: 25 cells = one cell per whole hour 0..24 so every hour is reachable and mapping never shifts mid-gesture. */
+export const SLIDER_TRACK_COLS = MAX_KEEPWARM_HOURS + 1
 
 /** Clamps a keep-warm window in whole hours to 0..24 (0 = Off). */
 export const clampKeepWarmHours = (hours: number): number =>

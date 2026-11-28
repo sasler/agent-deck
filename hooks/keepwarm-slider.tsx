@@ -1,6 +1,6 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent } from 'claude-code'
 
-import { MAX_KEEPWARM_HOURS, clampKeepWarmHours, sliderHoursAt, sliderThumbAt } from './cache'
+import { MAX_KEEPWARM_HOURS, SLIDER_TRACK_COLS, clampKeepWarmHours, sliderHoursAt, sliderThumbAt } from './cache'
 
 export type KeepWarmSliderProps = {
   hours: number
@@ -23,8 +23,9 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
   const showLeft = !isDragging && shownHours > 0 && leftText && propHours === shownHours
   const label = shownHours === 0 ? 'Off' : showLeft ? `${shownHours}h · ${leftText}` : `${shownHours}h`
 
-  const totalCols = surface.columns > 0 ? surface.columns : 25
-  const trackCols = Math.max(5, totalCols - label.length - 1)
+  // Fixed track geometry (25 cells = one per hour 0..24) independent of label width so
+  // every hour is reachable and pointer mapping never shifts when dragging hides time-left text.
+  const trackCols = SLIDER_TRACK_COLS
   const thumb = sliderThumbAt(shownHours, trackCols)
   const before = '━'.repeat(thumb)
   const after = '─'.repeat(Math.max(0, trackCols - 1 - thumb))

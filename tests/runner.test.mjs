@@ -789,7 +789,7 @@ test('9 (runner): bin/pid-alive.mjs reports alive for running pid and false for 
   assert.equal(check(deadPid).alive, false)
 })
 
-test('watcher matches new scratchpad session-id layout, claim windows, dynamic control-file roots, and reports foreign runs', async t => {
+test('watcher matches new scratchpad session-id layout, directory-scoped claims, thread imports, and reports foreign runs', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-robust-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const now = new Date()
@@ -840,15 +840,24 @@ test('watcher matches new scratchpad session-id layout, claim windows, dynamic c
     { cwd: `C:\\Users\\me\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\${sid}\\scratchpad\\review` },
     'scratchpad review done',
   )
-  // 2. Matched via a claim window + originator `codex_exec` (unrelated cwd).
-  writeRollout('th-claimed', { cwd: 'C:\\elsewhere\\claimed-dir', originator: 'codex_exec', ts: nowMs + 100 }, 'claimed run output')
-  // 3. Initially foreign, then matched after its cwd is added to control file's roots.
-  writeRollout('th-late-root', { cwd: 'C:\\other\\late-project', ts: nowMs + 200 }, 'late root output')
-  // 4. Stays foreign (outside roots, not claimed).
-  writeRollout('th-foreign', { cwd: 'C:\\unrelated\\other-repo', originator: 'codex_cli_rs', ts: nowMs + 300 }, 'should not stream')
+  // 2. Matched via a directory-scoped claim window + originator `codex_exec`.
+  writeRollout('th-claimed', { cwd: 'C:\\elsewhere\\claimed-dir\\sub', originator: 'codex_exec', ts: nowMs + 100 }, 'claimed run output')
+  // 3. Inside the same claim time window + originator `codex_exec`, but in a DIFFERENT dir -> must NOT be claimed (#1)!
+  writeRollout('th-unclaimed-dir', { cwd: 'C:\\unrelated\\other-exec', originator: 'codex_exec', ts: nowMs + 150 }, 'must stay foreign')
+  // 4. Initially foreign, then imported specifically by thread id via Show here (`threads: [...]`) (#1).
+  writeRollout('th-late-thread', { cwd: 'C:\\other\\shared-folder', ts: nowMs + 200 }, 'late thread output')
+  // 5. Same folder as th-late-thread -> stays foreign because Show here imported only the thread id, not its folder!
+  writeRollout('th-same-folder-other', { cwd: 'C:\\other\\shared-folder', ts: nowMs + 250 }, 'must stay foreign too')
 
-  // Seed control file with a claim window covering th-claimed only.
-  fs.writeFileSync(controlFile, JSON.stringify({ roots: [], claims: [{ from: nowMs - 5_000, to: nowMs + 60_000 }] }))
+  // Seed control file with a claim scoped ONLY to C:\elsewhere\claimed-dir.
+  fs.writeFileSync(
+    controlFile,
+    JSON.stringify({
+      roots: [],
+      threads: [],
+      claims: [{ from: nowMs - 5_000, to: nowMs + 60_000, dirs: ['C:\\elsewhere\\claimed-dir'] }],
+    }),
+  )
 
   const scope = JSON.stringify({ roots: ['C:\\src\\proj'], ids: [sid], control: controlFile })
   const child = spawn(process.execPath, [watcher, sessionsDir, runsDir, scope, String(nowMs - 60_000)], {
@@ -860,7 +869,7 @@ test('watcher matches new scratchpad session-id layout, claim windows, dynamic c
 
   const events = []
   let buf = ''
-  let addedLateRoot = false
+  let importedLateThread = false
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`watcher test timed out; saw: ${JSON.stringify(events)}`)), 10_000)
     child.on('error', err => { clearTimeout(timer); reject(err) })
@@ -875,15 +884,29 @@ test('watcher matches new scratchpad session-id layout, claim windows, dynamic c
       }
       const metas = new Set(events.filter(e => e.t === 'meta').map(e => e.f))
       const foreigns = new Set(events.filter(e => e.t === 'foreign').map(e => e.f))
-      if (!addedLateRoot && metas.has('th-sid-scratch') && metas.has('th-claimed') && foreigns.has('th-late-root') && foreigns.has('th-foreign')) {
-        addedLateRoot = true
-        // Dynamically add th-late-root's cwd to the control file after startup.
+      if (
+        !importedLateThread &&
+        metas.has('th-sid-scratch') &&
+        metas.has('th-claimed') &&
+        foreigns.has('th-unclaimed-dir') &&
+        foreigns.has('th-late-thread') &&
+        foreigns.has('th-same-folder-other')
+      ) {
+        importedLateThread = true
         fs.writeFileSync(
           controlFile,
-          JSON.stringify({ roots: ['C:\\other\\late-project'], claims: [{ from: nowMs - 5_000, to: nowMs + 60_000 }] }),
+          JSON.stringify({
+            roots: [],
+            threads: ['th-late-thread'],
+            claims: [{ from: nowMs - 5_000, to: nowMs + 60_000, dirs: ['C:\\elsewhere\\claimed-dir'] }],
+          }),
         )
       }
-      if (addedLateRoot && metas.has('th-late-root') && events.some(e => e.t === 'msg' && e.f === 'th-late-root' && e.text === 'late root output')) {
+      if (
+        importedLateThread &&
+        metas.has('th-late-thread') &&
+        events.some(e => e.t === 'msg' && e.f === 'th-late-thread' && e.text === 'late thread output')
+      ) {
         clearTimeout(timer)
         child.kill('SIGKILL')
         resolve()
@@ -893,9 +916,185 @@ test('watcher matches new scratchpad session-id layout, claim windows, dynamic c
 
   const metaIds = [...new Set(events.filter(e => e.t === 'meta').map(e => e.f))].sort()
   const foreignIds = [...new Set(events.filter(e => e.t === 'foreign').map(e => e.f))].sort()
-  assert.deepEqual(metaIds, ['th-claimed', 'th-late-root', 'th-sid-scratch'])
-  assert.deepEqual(foreignIds, ['th-foreign', 'th-late-root'])
-  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-foreign'), false)
+  assert.deepEqual(metaIds, ['th-claimed', 'th-late-thread', 'th-sid-scratch'])
+  assert.deepEqual(foreignIds, ['th-late-thread', 'th-same-folder-other', 'th-unclaimed-dir'])
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-unclaimed-dir'), false)
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-same-folder-other'), false)
   assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-claimed' && e.text === 'claimed run output'), true)
   assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-sid-scratch' && e.text === 'scratchpad review done'), true)
+})
+
+test('watcher fixes #2, #3, #9, #10, #11: resumed older-date threads, activity time, managed external runs, UNC/extended paths, corrupt control retry, and late-adoption saved offset', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-fixes-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const now = new Date()
+  const nowMs = now.getTime()
+  const sessionsDir = path.join(root, 'sessions')
+  const todayDir = path.join(
+    sessionsDir,
+    String(now.getFullYear()),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+  )
+  // Older date dir (5 days ago) for #2 (`codex exec resume <id>`).
+  const oldDate = new Date(nowMs - 5 * 86_400_000)
+  const oldDir = path.join(
+    sessionsDir,
+    String(oldDate.getFullYear()),
+    String(oldDate.getMonth() + 1).padStart(2, '0'),
+    String(oldDate.getDate()).padStart(2, '0'),
+  )
+  fs.mkdirSync(todayDir, { recursive: true })
+  fs.mkdirSync(oldDir, { recursive: true })
+  const runsDir = path.join(root, 'runs')
+  fs.mkdirSync(path.join(runsDir, 'managed-ext'), { recursive: true })
+  // #3: managed run outside project root — scanRuns runs first so it is never foreign.
+  fs.writeFileSync(
+    path.join(runsDir, 'managed-ext', 'events.jsonl'),
+    '{"type":"thread.started","thread_id":"th-managed-ext"}\n',
+  )
+  fs.writeFileSync(
+    path.join(todayDir, 'th-managed-ext.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: now.toISOString(), payload: { id: 'th-managed-ext', cwd: 'D:\\outside\\folder', timestamp: now.toISOString() } }),
+      JSON.stringify({ type: 'event_msg', timestamp: now.toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm-me', content: [{ text: 'managed outside output' }] } } }),
+    ].join('\n') + '\n',
+  )
+
+  // #10: extended-length Windows path and extended UNC path match normal forms.
+  fs.writeFileSync(
+    path.join(todayDir, 'th-ext-path.jsonl'),
+    JSON.stringify({ type: 'session_meta', timestamp: now.toISOString(), payload: { id: 'th-ext-path', cwd: '\\\\?\\C:\\src\\proj\\sub', timestamp: now.toISOString() } }) + '\n',
+  )
+  fs.writeFileSync(
+    path.join(todayDir, 'th-unc-path.jsonl'),
+    JSON.stringify({ type: 'session_meta', timestamp: now.toISOString(), payload: { id: 'th-unc-path', cwd: '\\\\?\\UNC\\filesrv\\share\\repo', timestamp: now.toISOString() } }) + '\n',
+  )
+
+  // #2: old-meta rollout in today's dir appended after `since` -> classified by newest line timestamp -> emits foreign.
+  const oldTsIso = new Date(nowMs - 4 * 3_600_000).toISOString()
+  fs.writeFileSync(
+    path.join(todayDir, 'th-resumed-activity.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: oldTsIso, payload: { id: 'th-resumed-activity', cwd: 'D:\\untracked\\old', timestamp: oldTsIso } }),
+      JSON.stringify({ type: 'event_msg', timestamp: now.toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm-act', content: [{ text: 'resumed today' }] } } }),
+    ].join('\n') + '\n',
+  )
+
+  // #2: rollout in 5-day-old date dir, resolved by thread id via control file (`threads: ['th-old-resume']`).
+  fs.writeFileSync(
+    path.join(oldDir, 'rollout-th-old-resume.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: oldDate.toISOString(), payload: { id: 'th-old-resume', cwd: 'D:\\archive\\repo', timestamp: oldDate.toISOString() } }),
+      JSON.stringify({ type: 'event_msg', timestamp: now.toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm-old', content: [{ text: 'old date dir resumed' }] } } }),
+    ].join('\n') + '\n',
+  )
+
+  // #11: initially unmatched rollout that has a saved offset; when adopted late via control file, resumes from saved offset without replaying line 2!
+  const lateLine1 = JSON.stringify({ type: 'session_meta', timestamp: now.toISOString(), payload: { id: 'th-late-off', cwd: 'D:\\late\\folder', timestamp: now.toISOString() } }) + '\n'
+  const lateLine2 = JSON.stringify({ type: 'event_msg', timestamp: now.toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm-l1', content: [{ text: 'already seen before reload' }] } } }) + '\n'
+  const lateLine3 = JSON.stringify({ type: 'event_msg', timestamp: now.toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm-l2', content: [{ text: 'only new line after late adopt' }] } } }) + '\n'
+  fs.writeFileSync(path.join(todayDir, 'th-late-off.jsonl'), lateLine1 + lateLine2 + lateLine3)
+  const savedOff = Buffer.byteLength(lateLine1 + lateLine2, 'utf8')
+
+  // #9: start with temporarily corrupt JSON in control file -> watcher must NOT cache that stamp and must succeed once valid JSON is written.
+  const controlFile = path.join(root, 'control.json')
+  fs.writeFileSync(controlFile, '{corrupt json')
+
+  const scope = JSON.stringify({ roots: ['C:\\src\\proj', '\\\\filesrv\\share\\repo'], ids: [], control: controlFile })
+  const child = spawn(
+    process.execPath,
+    [watcher, sessionsDir, runsDir, scope, String(nowMs - 60_000), JSON.stringify({ 'th-late-off': savedOff })],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false },
+  )
+  t.after(() => child.kill('SIGKILL'))
+
+  const events = []
+  let buf = ''
+  let repairedControl = false
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`watcher fixes test timed out; saw: ${JSON.stringify(events)}`)), 10_000)
+    child.on('error', err => { clearTimeout(timer); reject(err) })
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      buf += chunk
+      const lines = buf.split('\n')
+      buf = lines.pop() ?? ''
+      for (const l of lines) {
+        if (!l.startsWith('{')) continue
+        events.push(JSON.parse(l))
+      }
+      const metas = new Set(events.filter(e => e.t === 'meta').map(e => e.f))
+      const foreigns = new Set(events.filter(e => e.t === 'foreign').map(e => e.f))
+      if (
+        !repairedControl &&
+        metas.has('th-managed-ext') &&
+        metas.has('th-ext-path') &&
+        metas.has('th-unc-path') &&
+        foreigns.has('th-resumed-activity') &&
+        foreigns.has('th-late-off')
+      ) {
+        repairedControl = true
+        // Use bin/control.mjs to atomically write valid JSON (tests #9 helper too!).
+        const controlScript = fileURLToPath(new URL('../bin/control.mjs', import.meta.url))
+        const res = spawnSync(
+          process.execPath,
+          [controlScript, controlFile, JSON.stringify({ now: nowMs, threads: ['th-old-resume', 'th-late-off'] })],
+          { encoding: 'utf8', timeout: 5_000 },
+        )
+        assert.equal(res.status, 0, res.stderr)
+      }
+      if (
+        repairedControl &&
+        events.some(e => e.t === 'msg' && e.f === 'th-old-resume' && e.text === 'old date dir resumed') &&
+        events.some(e => e.t === 'msg' && e.f === 'th-late-off' && e.text === 'only new line after late adopt')
+      ) {
+        clearTimeout(timer)
+        child.kill('SIGKILL')
+        resolve()
+      }
+    })
+  })
+
+  // #3: managed external run was NEVER reported as foreign and streamed its message.
+  assert.equal(events.some(e => e.t === 'foreign' && e.f === 'th-managed-ext'), false)
+  assert.equal(events.some(e => e.t === 'msg' && e.f === 'th-managed-ext' && e.text === 'managed outside output'), true)
+  // #11: th-late-off resumed from savedOff and NEVER replayed line 2!
+  assert.deepEqual(
+    events.filter(e => e.t === 'msg' && e.f === 'th-late-off').map(e => e.text),
+    ['only new line after late adopt'],
+  )
+})
+
+test('bin/control.mjs atomically merges updates, prunes expired claims, drops dir-less claims, and caps lists at 50', t => {
+  const controlScript = fileURLToPath(new URL('../bin/control.mjs', import.meta.url))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-ctrl-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'watch.json')
+  const now = 1_000_000
+  const run = patch => {
+    const r = spawnSync(process.execPath, [controlScript, file, JSON.stringify(patch)], { encoding: 'utf8', timeout: 5_000 })
+    assert.ifError(r.error)
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout.trim()).control
+  }
+  const manyThreads = Array.from({ length: 60 }, (_, i) => `t-${i}`)
+  const c1 = run({
+    now,
+    threads: manyThreads,
+    claims: [
+      { from: now - 200_000, to: now - 100_000, dirs: ['C:\\expired'] }, // expired -> pruned
+      { from: now - 1_000, to: now + 60_000, dirs: [] }, // empty dirs -> dropped
+      { from: now - 1_000, to: now + 60_000, dirs: ['\\\\?\\C:\\src\\A'] }, // kept & normalized
+    ],
+  })
+  assert.equal(c1.threads.length, 50)
+  assert.equal(c1.threads[0], 't-10')
+  assert.equal(c1.threads.at(-1), 't-59')
+  assert.deepEqual(c1.claims, [{ from: now - 1_000, to: now + 60_000, dirs: ['c:/src/a'] }])
+
+  const c2 = run({ now, threads: ['t-extra'] })
+  assert.equal(c2.threads.length, 50)
+  assert.equal(c2.threads.at(-1), 't-extra')
+  assert.equal(c2.claims.length, 1)
 })

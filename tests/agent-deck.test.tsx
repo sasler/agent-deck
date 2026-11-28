@@ -22,7 +22,7 @@ import {
   toLimitWindows,
 } from '../hooks/register'
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderThumbAt, ttlFor } from '../hooks/cache'
-import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, isDeliveryTaken, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
+import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
 import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
@@ -4259,27 +4259,57 @@ test('9b: polling a running harness card whose pid is gone marks it failed with 
 
 // ---------- 0.18.0: robust Codex watcher, fallbacks, slider & remote sessions ----------
 
-test('parseCodexShellCommand detects codex exec/e in Bash and PowerShell and resolves trivial vars', () => {
+test('parseCodexShellCommand detects codex exec/e in Bash and PowerShell, resolves relative cd/-C paths, subshells, and resume ids', () => {
   // Real command shape from scratchpad review run.
   const realCmd =
     'S="C:\\Users\\sasch\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\8fcc9dd0-7e34-4983-94c3-a2f261ee4170\\scratchpad"; ' +
     '"$(npm prefix -g)/codex.cmd" exec --skip-git-repo-check -C "$S/review" -'
-  expect(parseCodexShellCommand(realCmd)).toEqual({
-    dirs: ['C:\\Users\\sasch\\AppData\\Local\\Temp\\claude\\6ed336ddc8f199d9\\8fcc9dd0-7e34-4983-94c3-a2f261ee4170\\scratchpad/review'],
+  expect(parseCodexShellCommand(realCmd, 'C:\\src\\proj')).toEqual({
+    dirs: ['c:/users/sasch/appdata/local/temp/claude/6ed336ddc8f199d9/8fcc9dd0-7e34-4983-94c3-a2f261ee4170/scratchpad/review'],
+    threads: [],
+  })
+
+  // #10: step-by-step relative cd + -C records ONLY the final launch directory, not intermediate cd dirs.
+  expect(parseCodexShellCommand('cd C:/org; cd repo; codex exec -C ../shared -', 'C:/start')).toEqual({
+    dirs: ['c:/org/shared'],
+    threads: [],
+  })
+
+  // #10: subshell parentheses restore cwd for later commands.
+  expect(parseCodexShellCommand('(cd /other && codex exec "a"); codex exec "b"', '/base')).toEqual({
+    dirs: ['/other', '/base'],
+    threads: [],
   })
 
   // PowerShell variable assignment, call operator and --cd.
   expect(
-    parseCodexShellCommand('$S = "C:\\temp\\work"; & "C:\\npm\\codex.exe" exec --cd "$S\\sub" "review this"'),
-  ).toEqual({ dirs: ['C:\\temp\\work\\sub'] })
+    parseCodexShellCommand('$S = "C:\\temp\\work"; & "C:\\npm\\codex.exe" exec --cd "$S\\sub" "review this"', 'C:\\start'),
+  ).toEqual({ dirs: ['c:/temp/work/sub'], threads: [] })
 
-  // cd + codex e shorthand + flags before subcommand.
-  expect(parseCodexShellCommand('cd "/tmp/my dir" && codex -m gpt-6 e --cd=/tmp/other "hi"')).toEqual({
-    dirs: ['/tmp/my dir', '/tmp/other'],
+  // cd + codex e shorthand + --cd overrides cd.
+  expect(parseCodexShellCommand('cd "/tmp/my dir" && codex -m gpt-6 e --cd=/tmp/other "hi"', '/start')).toEqual({
+    dirs: ['/tmp/other'],
+    threads: [],
   })
 
-  // Unresolved variables and subshells are skipped while still detecting codex exec.
-  expect(parseCodexShellCommand('codex exec -C "$UNKNOWN/review" --cd "$(mktemp -d)" -')).toEqual({ dirs: [] })
+  // #2: `codex exec resume <thread-id>` extracts the resumed thread id.
+  expect(parseCodexShellCommand('codex exec resume 019abc-def123 "continue"', 'C:\\src\\proj')).toEqual({
+    dirs: ['c:/src/proj'],
+    threads: ['019abc-def123'],
+  })
+
+  // Unresolved variables and subshells on explicit -C/--cd skip recording a dir (never falsely claim baseCwd).
+  expect(parseCodexShellCommand('codex exec -C "$UNKNOWN/review" --cd "$(mktemp -d)" -', 'C:\\src\\proj')).toEqual({
+    dirs: [],
+    threads: [],
+  })
+
+  // #10: normWatchPath normalizes extended Windows paths and UNC paths identically.
+  expect(normWatchPath('\\\\?\\C:\\src\\Repo\\')).toBe('c:/src/repo')
+  expect(normWatchPath('//?/C:/src/Repo')).toBe('c:/src/repo')
+  expect(normWatchPath('/c/src/Repo')).toBe('c:/src/repo')
+  expect(normWatchPath('\\\\?\\UNC\\server\\share\\sub\\')).toBe('//server/share/sub')
+  expect(normWatchPath('\\\\server\\share\\sub')).toBe('//server/share/sub')
 
   // Non-exec codex commands and echoed strings are ignored.
   expect(parseCodexShellCommand('codex --version')).toBeUndefined()
@@ -4287,7 +4317,7 @@ test('parseCodexShellCommand detects codex exec/e in Bash and PowerShell and res
   expect(parseCodexShellCommand('git status')).toBeUndefined()
 })
 
-test('Bash and PowerShell hooks write a claim window and dirs to the watch control file without modifying the call', async ($, on) => {
+test('Bash and PowerShell hooks write directory-scoped claims only on allowed calls, never on denied calls (#1, #9)', async ($, on) => {
   const start = Date.UTC(2026, 10, 28, 10)
   mock.clock(on, { now: start })
   mock.store(on, { harnesses: [], 'codex-enabled': true })
@@ -4317,37 +4347,53 @@ test('Bash and PowerShell hooks write a claim window and dirs to the watch contr
     await new Promise(() => {})
     return { value: { code: 0, signal: null } }
   })
-  const calls: string[] = []
   on('tool.call', (_$, e) => {
-    calls.push(`${e.tool}:${String((e as { command?: string }).command ?? '')}`)
+    const cmd = String((e as { command?: string }).command ?? '')
+    if (cmd.includes('DENY_ME')) return { deny: 'permission denied' }
     return { result: 'ok' }
   })
 
   await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
 
-  const bashRes = await $.tool.call({
+  // #1: Denied call must NOT write any claim.
+  const deniedRes = await $.tool.call({
     tool: 'Bash',
-    tool_use_id: 'bash-1',
-    command: '"$(npm prefix -g)/codex.cmd" exec -C "C:\\Temp\\rev1" -',
+    tool_use_id: 'bash-denied',
+    command: 'codex exec -C "C:\\Temp\\DENY_ME" -',
   } as never)
-  expect(bashRes).toEqual({ result: 'ok' })
-
-  const psRes = await $.tool.call({
-    tool: 'PowerShell',
-    tool_use_id: 'ps-1',
-    command: '$D = "C:\\Temp\\rev2"; codex.exe exec --cd "$D" -',
-  } as never)
-  expect(psRes).toEqual({ result: 'ok' })
-  expect(calls.length).toBe(2)
-
+  expect(deniedRes).toEqual({ deny: 'permission denied' })
   const controlPath = normKey('C:\\Users\\me/.claude/agent-deck/watch/sid-bash-obs.json')
-  const control = JSON.parse(written.get(controlPath) ?? '{}') as { roots: string[]; claims: { from: number; to: number }[] }
-  expect(control.roots).toEqual(['C:\\Temp\\rev1', 'C:\\Temp\\rev2'])
+  expect(written.has(controlPath)).toBe(false)
+
+  // #9: Two concurrent allowed calls serialize through the control queue without losing either claim.
+  const [bashRes, psRes] = await Promise.all([
+    $.tool.call({
+      tool: 'Bash',
+      tool_use_id: 'bash-1',
+      command: '"$(npm prefix -g)/codex.cmd" exec -C "C:\\Temp\\rev1" -',
+    } as never),
+    $.tool.call({
+      tool: 'PowerShell',
+      tool_use_id: 'ps-1',
+      command: '$D = "C:\\Temp\\rev2"; codex.exe exec --cd "$D" -',
+    } as never),
+  ])
+  expect(bashRes).toEqual({ result: 'ok' })
+  expect(psRes).toEqual({ result: 'ok' })
+
+  const control = JSON.parse(written.get(controlPath) ?? '{}') as {
+    roots: string[]
+    threads: string[]
+    claims: { from: number; to: number; dirs: string[] }[]
+  }
+  expect(control.roots).toEqual([])
   expect(control.claims.length).toBe(2)
-  expect(control.claims[0]).toEqual({ from: start - 5_000, to: start + 10 * 60_000 })
+  expect(control.claims.map(c => c.dirs).sort()).toEqual([['c:/temp/rev1'], ['c:/temp/rev2']])
+  expect(control.claims[0]?.from).toBe(start - 5_000)
+  expect(control.claims[0]?.to).toBe(start + 10 * 60_000)
 })
 
-test('foreign Codex runs show a dim line with Show here that writes their cwds to the watch control file', async ($, on) => {
+test('foreign Codex runs show a dim line with Show here that imports thread ids only, preserves notices on write failure, and clears on adoptThread (#1, #3, #9)', async ($, on) => {
   const start = Date.UTC(2026, 10, 28, 10)
   mock.clock(on, { now: start })
   mock.store(on, { harnesses: [], 'codex-enabled': true })
@@ -4364,11 +4410,13 @@ test('foreign Codex runs show a dim line with Show here that writes their cwds t
   on('fs.list', () => ({ value: [] }))
   const normKey = (p: string) => p.replace(/\\/g, '/')
   const written = new Map<string, string>()
+  let failWrite = true
   on('fs.read', (_$, e) => {
     const v = written.get(normKey(e.path))
     return v === undefined ? { deny: 'not found' } : { value: v }
   })
   on('fs.write', (_$, e) => {
+    if (failWrite && normKey(e.path).includes('/watch/')) return { deny: 'disk full' }
     written.set(normKey(e.path), e.text)
     return { value: undefined }
   })
@@ -4385,11 +4433,23 @@ test('foreign Codex runs show a dim line with Show here that writes their cwds t
   const ui = await mountPane($, 60)
   expect(await ui.find({ text: /Codex ran 2 times elsewhere/ })).toBeDefined()
   expect(await ui.find({ key: 'codex-foreign-show' })).toBeDefined()
+
+  // #9: Failed write must NOT clear the foreign notices.
+  await ui.press({ key: 'codex-foreign-show' } as never)
+  await ui.redraw()
+  expect(await ui.find({ key: 'codex-foreign-show' })).toBeDefined()
+
+  // Once write succeeds, Show here writes `threads` (not `roots`) and clears the imported notices.
+  failWrite = false
   await ui.press({ key: 'codex-foreign-show' } as never)
   await ui.redraw()
   expect(await ui.find({ key: 'codex-foreign-show' })).toBeUndefined()
-  const control = JSON.parse(written.get(normKey('C:\\Users\\me/.claude/agent-deck/watch/sid-foreign.json')) ?? '{}') as { roots: string[] }
-  expect(control.roots).toEqual(['C:\\other\\a', 'C:\\other\\b'])
+  const control = JSON.parse(written.get(normKey('C:\\Users\\me/.claude/agent-deck/watch/sid-foreign.json')) ?? '{}') as {
+    roots: string[]
+    threads: string[]
+  }
+  expect(control.roots).toEqual([])
+  expect(control.threads).toEqual(['f-1', 'f-2'])
   await ui.unmount()
 })
 
@@ -4480,7 +4540,7 @@ test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRou
   expect(targetUsage('antigravity', 'gemini-4-neon-high', hs, lim, now)?.percent).toBe(94)
   expect(targetUsage('antigravity', 'gemini-4-argon-high', hs, lim, now)?.percent).toBe(20)
 
-  // loadRouting validates fallbacks & fallbackAt.
+  // loadRouting validates fallbacks & fallbackAt and assigns stable fallback ids (#13).
   expect(
     loadRouting({
       isOn: true,
@@ -4496,7 +4556,7 @@ test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRou
   ).toEqual({
     isOn: true,
     fallbackAt: 85,
-    routes: [{ task: 'review', target: 'codex', fallbacks: [{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }] }],
+    routes: [{ task: 'review', target: 'codex', fallbacks: [{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }] }],
   })
   expect(loadRouting({ isOn: true, fallbackAt: 999, routes: [] })).toEqual({ isOn: true, routes: [] })
   expect(DEFAULT_FALLBACK_AT).toBe(90)
@@ -4510,15 +4570,15 @@ test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRou
         task: 'review',
         target: 'codex',
         fallbacks: [
-          { target: 'antigravity', model: 'gemini-4-neon-high' }, // 94% -> skipped
-          { target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, // 55% -> chosen!
+          { id: 'fb1', target: 'antigravity', model: 'gemini-4-neon-high' }, // 94% -> skipped
+          { id: 'fb2', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, // 55% -> chosen!
         ],
       },
       {
         task: 'research',
         target: 'antigravity',
         model: 'gemini-4-neon-high',
-        fallbacks: [{ target: 'codex' }], // 92% -> skipped, so research stays primary with nearLimit
+        fallbacks: [{ id: 'fb1', target: 'codex' }], // 92% -> skipped, so research stays primary with nearLimit
       },
     ],
   }
@@ -4544,10 +4604,15 @@ test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRou
     },
   ])
 
+  // #12: routingNote uses stable wording without exact percentages so 92%->97% doesn't resend the note.
   const note = routingNote(eff)!
-  expect(note).toContain('agent_run with task "review" (Copilot, model claude-opus-5-5, effort high) — fallback: Codex is at 92% of its weekly limit.')
-  expect(note).toContain('Antigravity is at 94% of its Gemini · Weekly limit and no fallback is free; warn the person before starting large work.')
+  expect(note).toContain('agent_run with task "review" (Copilot, model claude-opus-5-5, effort high) — fallback: Codex is near its weekly limit.')
+  expect(note).toContain('Antigravity is near its Gemini · Weekly limit and no fallback is free; warn the person before starting large work.')
   expect(note).toContain('Use the fallback until the note changes.')
+  expect(note).not.toMatch(/92%|94%/)
+  const limHigher = { ...lim, codex: [{ label: '7d', percent: 97, resetsAt: now + 60_000 }] }
+  const noteHigher = routingNote(effectiveRoutes(routing, hs, true, limHigher, now))!
+  expect(routingContext(noteHigher, note)).toBeUndefined()
 
   // resolveRun uses the effective fallback and returns fallbackFrom.
   expect(resolveRun({ task: 'review' }, routing, hs, true, lim, now)).toEqual({
@@ -4615,9 +4680,9 @@ test('routing fallbacks: Settings UI edits fallbacks and threshold, pane shows a
   await settings.select({ key: 'r-review-fb-0-target', value: 'copilot' })
   await settings.select({ key: 'r-review-fb-0-model', value: 'claude-opus-5-5' })
   await settings.select({ key: 'r-review-fb-0-effort', value: 'high' })
-  const saved = store.get('routing') as { fallbackAt?: number; routes: { task: string; fallbacks?: { target: string; model?: string; effort?: string }[] }[] }
+  const saved = store.get('routing') as { fallbackAt?: number; routes: { task: string; fallbacks?: { id?: string; target: string; model?: string; effort?: string }[] }[] }
   expect(saved.fallbackAt).toBe(80)
-  expect(saved.routes[0]?.fallbacks).toEqual([{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }])
+  expect(saved.routes[0]?.fallbacks).toEqual([{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }])
 
   // Toast fired once for switching to fallback.
   expect(toasts.some(t => t.includes('review switched to fallback Copilot'))).toBe(true)
@@ -4714,4 +4779,241 @@ test('session.attach opens the pane and mobile surface renders pane and settings
   expect(await mobileSettings.find({ text: /Switch to a fallback at 90%/ })).toBeDefined()
   expect(await mobileSettings.find({ text: /Fallbacks: Copilot · gpt-6/ })).toBeDefined()
   await mobileSettings.unmount()
+})
+
+// ---------- review-fix regression tests (#4, #5, #6, #7, #8, #11, #13) ----------
+
+test('review #4: session.end during watcher backoff/start prevents zombie spawns', async ($, on) => {
+  const clock = mock.clock(on, { now: 100_000 })
+  mock.store(on, { harnesses: [], 'codex-enabled': true })
+  on('session.id', () => ({ value: 'sid-watch-race' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: 'sid-watch-race' }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  let watchSpawns = 0
+  on('process.spawn', async function* (_$, e) {
+    if (e.argv.some(a => a.endsWith('/bin/watch.mjs'))) watchSpawns++
+    return { value: { code: 1, signal: null } }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+  expect(watchSpawns).toBe(1)
+  // End session while 2s backoff timer is armed -> timer must be invalidated and never spawn again.
+  await $.session.end({ reason: 'prompt_input_exit' } as never)
+  await clock.advance(10_000)
+  expect(watchSpawns).toBe(1)
+})
+
+test('review #5, #6, #7: resolveRun model/harness overrides, stale readAt, Claude model windows, Copilot BYOK, and stable agent_run task enum', () => {
+  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), model: 'gpt-6' }
+  const copilotPresetWithByok = {
+    ...fromPreset(PRESETS.find(p => p.id === 'copilot')!),
+    id: 'copilot-custom-byok',
+    provider: { type: 'openai' as const, baseUrl: 'https://my-api.example/v1' },
+  }
+  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), model: 'gemini-4-neon-high' }
+  const hs = [copilot, copilotPresetWithByok, agy]
+  const now = 10 * 3_600_000
+
+  // #6: Copilot preset edited with BYOK provider must have NO meter provider.
+  expect(routeMeterProvider('copilot-custom-byok', undefined, hs)).toBeUndefined()
+
+  // #6: Stale readings (>30m without future resetsAt, or >6h even with future resetsAt) are ignored.
+  expect(
+    targetUsage('codex', undefined, hs, {
+      codex: [{ label: '7d', percent: 98 }],
+      claude: [],
+      readAt: { codex: now - 31 * 60_000 },
+    }, now),
+  ).toBeUndefined()
+  expect(
+    targetUsage('codex', undefined, hs, {
+      codex: [{ label: '7d', percent: 98, resetsAt: now + 3_600_000 }],
+      claude: [],
+      readAt: { codex: now - 2 * 3_600_000 }, // 2h old, < 6h, future resetsAt -> still valid!
+    }, now)?.percent,
+  ).toBe(98)
+  expect(
+    targetUsage('codex', undefined, hs, {
+      codex: [{ label: '7d', percent: 98, resetsAt: now + 3_600_000 }],
+      claude: [],
+      readAt: { codex: now - 7 * 3_600_000 }, // > 6h old -> ignored!
+    }, now),
+  ).toBeUndefined()
+
+  // #6: Claude model-specific windows only apply to matching model routes.
+  const claudeLim = {
+    codex: [],
+    claude: [
+      { label: '5h', name: '5-hour limit', percent: 30, resetsAt: now + 3_600_000 },
+      { label: 'Opus', name: 'Weekly Opus limit', percent: 99, resetsAt: now + 86_400_000 },
+      { label: 'Sonnet', name: 'Weekly Sonnet limit', percent: 45, resetsAt: now + 86_400_000 },
+    ],
+    readAt: { claude: now - 60_000 },
+  }
+  expect(targetUsage('claude', 'sonnet', hs, claudeLim, now)?.percent).toBe(45)
+  expect(targetUsage('claude', undefined, hs, claudeLim, now)?.percent).toBe(30)
+  expect(targetUsage('claude', 'opus', hs, claudeLim, now)?.percent).toBe(99)
+
+  // #5: Explicit model override checks quota on primary bucket and never carries onto a different fallback harness.
+  const agyLim = {
+    codex: [],
+    claude: [],
+    copilot: [{ label: 'mo', percent: 20, resetsAt: now + 86_400_000 }],
+    antigravity: [
+      { label: 'Gemini 7d', name: 'Gemini · Weekly limit', percent: 95, resetsAt: now + 86_400_000, group: 'gemini' },
+      { label: 'Argon 7d', name: 'Argon · Weekly limit', percent: 25, resetsAt: now + 86_400_000, group: 'argon' },
+    ],
+    readAt: { antigravity: now - 60_000, copilot: now - 60_000 },
+  }
+  const routing = {
+    isOn: true,
+    fallbackAt: 90,
+    routes: [
+      {
+        task: 'ui',
+        target: 'antigravity',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        fallbacks: [{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'medium' }],
+      },
+      {
+        task: 'review',
+        target: 'codex',
+        fallbacks: [{ id: 'fb1', target: 'copilot', model: 'gpt-6' }],
+      },
+    ],
+  }
+  // Passing Argon model checks Argon bucket (25% < 90%) -> stays on Antigravity!
+  expect(resolveRun({ task: 'ui', model: 'gemini-4-argon-high' }, routing, hs, true, agyLim, now)).toEqual({
+    harness: 'antigravity',
+    model: 'gemini-4-argon-high',
+    effort: 'high',
+  })
+  // When Argon is ALSO exhausted -> falls back to Copilot with Copilot's model, NOT 'gemini-4-argon-high'!
+  const agyBothFull = {
+    ...agyLim,
+    antigravity: agyLim.antigravity.map(w => ({ ...w, percent: 96 })),
+  }
+  expect(resolveRun({ task: 'ui', model: 'gemini-4-argon-high' }, routing, hs, true, agyBothFull, now)).toEqual({
+    harness: 'copilot',
+    model: 'claude-opus-5-5',
+    effort: 'medium',
+    fallbackFrom: { name: 'Antigravity', percent: 96, label: 'Argon · Weekly limit' },
+  })
+  // Explicit primary harness while fallback is active keeps primary's configured model & effort.
+  expect(resolveRun({ task: 'ui', harness: 'antigravity' }, routing, hs, true, agyLim, now)).toEqual({
+    harness: 'antigravity',
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+  })
+
+  // #7: agent_run task enum always includes tasks with a harness as primary OR any fallback.
+  const configured = harnessTaskNames(routing, hs)
+  expect(configured).toEqual(['ui', 'review'])
+  const spec = agentRunSpec(hs, effectiveRoutes(routing, hs, true, agyLim, now), configured)
+  const taskProp = (spec.inputSchema as { properties: { task?: { enum?: string[] } } }).properties.task
+  expect(taskProp?.enum).toEqual(['ui', 'review'])
+})
+
+test('review #8: slider track stays fixed at 25 cells so clicking x=12 while running commits 12h, never shifting mid-gesture', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  on('session.id', () => ({ value: 'sid-slider-geom' }))
+  const ui = await $.ui.mount({
+    plugin: 'agent-deck',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: 'agent-deck',
+    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
+  })
+  // Even if resized to 25 columns while running (showing `6h · 5h30m`), track mapping stays 0..24 -> x=0..24.
+  await ui.resize({ columns: 25, rows: 1, in: 'kw-slider' })
+  await ui.pointer({ type: 'down', x: 6, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.pointer({ type: 'up', x: 6, y: 0, button: 'left', in: 'kw-slider' })
+  await clock.advance(30 * 60_000) // now showing 6h · 5h30m
+  await ui.redraw()
+  expect(await ui.find({ in: 'kw-slider', text: '6h · 5h30m' })).toBeDefined()
+
+  // Click x=12: must commit 12h (previously shifted to 7h when label changed on pointer-down!).
+  await ui.pointer({ type: 'down', x: 12, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.pointer({ type: 'up', x: 12, y: 0, button: 'left', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm 12h00m/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('review #11: restored Codex card without saved offset deduplicates replayed events carrying offsets via watermark', () => {
+  const card = newCodexCard('codex-th-wm', 'Old', 1000, {
+    threadId: 'th-wm',
+    isExternal: true,
+    output: 'Already shown\n',
+    lastEventAt: 5000,
+    // No rolloutOffset saved!
+  })
+  applyToCard(card, { t: 'msg', f: 'th-wm', ts: 3000, off: 200, text: 'Already shown' }, 5000)
+  expect(card.output).toBe('Already shown\n')
+  expect(card.rolloutOffset).toBe(200)
+  // Newer event past watermark applies normally.
+  applyToCard(card, { t: 'msg', f: 'th-wm', ts: 6000, off: 400, text: 'Brand new' }, 5000)
+  expect(card.output).toBe('Already shown\nBrand new\n')
+  expect(card.rolloutOffset).toBe(400)
+})
+
+test('review #13: removing first fallback preserves stable id of second fallback and never collides with primary task names', async ($, on) => {
+  mock.clock(on)
+  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), models: [{ id: 'gpt-6', name: 'GPT-6' }] }
+  const oc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), models: [{ id: 'openai/gpt-6', name: 'GPT-6' }] }
+  const store = memStore(on, {
+    harnesses: [copilot, oc],
+    'codex-enabled': true,
+    routing: {
+      isOn: true,
+      routes: [
+        {
+          task: 'review',
+          target: 'codex',
+          fallbacks: [
+            { id: 'fb1', target: 'copilot', model: 'gpt-6' },
+            { id: 'fb2', target: 'opencode', model: 'openai/gpt-6' },
+          ],
+        },
+        { task: 'review-fb-0', target: 'copilot', model: 'gpt-6' },
+      ],
+    },
+  })
+  on('session.id', () => ({ value: 'sid-fb-ids' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('env.get', () => ({ value: undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+
+  const settings = await mountSettings($, 80)
+  await settings.press({ key: 's-tab-routing' } as never)
+  // Removing fallback 0 leaves fallback 1 with its stable id `fb2` intact.
+  await settings.press({ key: 'r-review-fb-0-remove' } as never)
+  const saved = store.get('routing') as { routes: { task: string; fallbacks?: { id?: string; target: string; model?: string }[] }[] }
+  expect(saved.routes.find(r => r.task === 'review')?.fallbacks).toEqual([{ id: 'fb2', target: 'opencode', model: 'openai/gpt-6' }])
+  expect(saved.routes.find(r => r.task === 'review-fb-0')?.target).toBe('copilot')
+  await settings.unmount()
 })

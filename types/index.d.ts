@@ -54,6 +54,9 @@ export type Harness = {
 /** One routing target: a harness id, `codex` (the built-in codex tool) or `claude` (a Claude subagent). */
 export type RouteTarget = { target: string; model?: string; effort?: string }
 
+/** One fallback entry on a task route, carrying a stable id for picker state across edits. */
+export type RouteFallback = RouteTarget & { id?: string }
+
 /**
  * Who does one kind of task: a harness id, `codex` (the built-in codex tool) or `claude`
  * (a Claude subagent). An empty target means no preference. `effort` is a reasoning effort
@@ -61,7 +64,7 @@ export type RouteTarget = { target: string; model?: string; effort?: string }
  * `fallbacks` are tried in order when the primary's usage limit is at or above `fallbackAt`
  * or the primary is unavailable.
  */
-export type TaskRoute = RouteTarget & { task: string; fallbacks?: RouteTarget[] }
+export type TaskRoute = RouteTarget & { task: string; fallbacks?: RouteFallback[] }
 
 /** Task routing: the table, whether Claude is told to follow it, and the usage-limit threshold for fallbacks. */
 export type Routing = { isOn: boolean; routes: TaskRoute[]; fallbackAt?: number }
