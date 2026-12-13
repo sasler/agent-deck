@@ -3038,6 +3038,208 @@ export const deadRunnerFailure = (opts: {
   return DEAD_RUNNER_REASON
 }
 
+// ---------- pruning finished run folders and stale codex-find files ----------
+
+/** Finished, delivered run folders are kept for 7 days before being cleaned up. */
+export const RUN_PRUNE_AFTER_MS = 7 * 86_400_000
+/** Undelivered finished run folders are kept for 30 days before being cleaned up. */
+export const RUN_PRUNE_UNDELIVERED_MS = 30 * 86_400_000
+/** Leftover codex-find-*.json files are cleaned up once older than 1 hour. */
+export const CODEX_FIND_PRUNE_MS = 60 * 60_000
+/** At most one background prune pass runs per 24 hours across sessions. */
+export const RUN_PRUNE_INTERVAL_MS = 24 * 60 * 60_000
+/** Maximum number of run folders deleted in one prune pass. */
+export const RUN_PRUNE_MAX_PER_PASS = 200
+
+const RUN_ID_RE = /^[0-9a-z]{7,10}-[0-9a-z]{4}$/
+const CODEX_FIND_FILE_RE = /^codex-find-[0-9a-zA-Z_-]+\.json$/
+
+/** True when `name` matches the `<base36-ms>-<4-char>` run id format created by agent-deck. */
+export const isRunFolderName = (name: string): boolean => RUN_ID_RE.test(name)
+
+/** True when `name` is a `codex-find-*.json` temporary lookup file in `runs/`. */
+export const isCodexFindFileName = (name: string): boolean => CODEX_FIND_FILE_RE.test(name)
+
+/** Extracts the creation timestamp (ms) from a run id, or undefined when not a valid run id. */
+export const runIdTimestamp = (id: string): number | undefined => {
+  if (!isRunFolderName(id)) return undefined
+  const dash = id.indexOf('-')
+  const ts = Number.parseInt(id.slice(0, dash), 36)
+  return Number.isSafeInteger(ts) && ts > 0 ? ts : undefined
+}
+
+/** True when enough time has passed since the last prune pass (default 24 hours). */
+export const shouldRunPrune = (lastPruneAt: unknown, now: number, intervalMs = RUN_PRUNE_INTERVAL_MS): boolean =>
+  typeof lastPruneAt !== 'number' || !Number.isFinite(lastPruneAt) || now - lastPruneAt >= intervalMs
+
+export type PruneChildEntry = {
+  name: string
+  kind: 'file' | 'dir' | 'other'
+  mtimeMs: number
+  isLink: boolean
+}
+
+export type PruneFolderCandidate = {
+  root: 'runs' | 'harness-runs'
+  name: string
+  kind: 'file' | 'dir' | 'other'
+  isLink: boolean
+  /** Direct entries inside the folder (when it is a non-link directory). */
+  children?: readonly PruneChildEntry[]
+  /** Contents of delivered.txt when present. */
+  deliveredText?: string
+  /** Contents of pid.txt when present. */
+  pidText?: string
+  /** Result of checking pid liveness via bin/pid-alive.mjs; undefined when unchecked or unavailable. */
+  isPidAlive?: boolean
+}
+
+export type PruneCodexFindCandidate = {
+  name: string
+  kind: 'file' | 'dir' | 'other'
+  mtimeMs: number
+  isLink: boolean
+}
+
+export type RunPrunePlanInput = {
+  now: number
+  folders: readonly PruneFolderCandidate[]
+  codexFindFiles?: readonly PruneCodexFindCandidate[]
+  /** Run ids belonging to this session's current runs, harness runs or cards. */
+  activeIds?: ReadonlySet<string> | readonly string[]
+  /** Maximum run folders to remove in one pass (default 200). */
+  maxFolders?: number
+}
+
+export type PlannedPruneFolder = {
+  root: 'runs' | 'harness-runs'
+  name: string
+  lastActivityMs: number
+  reason: 'delivered' | 'undelivered-expired'
+}
+
+export type RunPrunePlan = {
+  /** Qualifying run folders to remove, oldest last-activity first, capped to `maxFolders`. */
+  folders: PlannedPruneFolder[]
+  /** Qualifying stale `codex-find-*.json` file names in `runs/` to remove. */
+  codexFindFiles: string[]
+  /** Total qualifying run folders before the per-pass cap was applied. */
+  totalEligibleFolders: number
+}
+
+/**
+ * Evaluates a single run-folder candidate against all prune rules.
+ * Returns the planned removal record when ALL conditions hold, or undefined to keep it:
+ *  - real directory (not a link), name matches the run-id pattern, not in `activeIds`
+ *  - contains at least one file and no links or subdirectories
+ *  - newest file mtime (`lastActivityMs`) is more than 7 days old
+ *  - never has a live pid; finished via `exit.txt`, or missing `exit.txt` with a confirmed-dead pid (and > 7 days old)
+ *  - delivered per `readDeliveryMark(delivered.txt)`, or older than 30 days
+ */
+export const evaluatePruneFolder = (
+  folder: PruneFolderCandidate,
+  now: number,
+  activeIds: ReadonlySet<string>,
+): PlannedPruneFolder | undefined => {
+  if (folder.isLink || folder.kind !== 'dir') return undefined
+  if (!isRunFolderName(folder.name)) return undefined
+  if (activeIds.has(folder.name)) return undefined
+  if (!folder.children || folder.children.length === 0) return undefined
+  if (folder.children.some(c => c.isLink || c.kind !== 'file' || !c.name || c.name === '.' || c.name === '..' || /[\\/]/.test(c.name))) {
+    return undefined
+  }
+  let lastActivityMs = 0
+  for (const c of folder.children) {
+    if (Number.isFinite(c.mtimeMs) && c.mtimeMs > lastActivityMs) lastActivityMs = c.mtimeMs
+  }
+  if (lastActivityMs <= 0) return undefined
+  const ageMs = now - lastActivityMs
+  if (ageMs <= RUN_PRUNE_AFTER_MS) return undefined
+
+  if (folder.isPidAlive === true) return undefined
+  const hasExit = folder.children.some(c => c.name === 'exit.txt')
+  if (!hasExit) {
+    const pid = parseRunPid(folder.pidText)
+    if (deadRunnerFailure({ hasExit: false, pid, isPidAlive: folder.isPidAlive }) === undefined) return undefined
+  }
+
+  const hasDeliveredFile = folder.children.some(c => c.name === 'delivered.txt')
+  const mark = hasDeliveredFile ? readDeliveryMark(folder.deliveredText) : ({ state: 'none' } as const)
+  const isDelivered = mark.state === 'delivered'
+  const isExpiredUndelivered = ageMs > RUN_PRUNE_UNDELIVERED_MS
+  if (!isDelivered && !isExpiredUndelivered) return undefined
+
+  return {
+    root: folder.root,
+    name: folder.name,
+    lastActivityMs,
+    reason: isDelivered ? 'delivered' : 'undelivered-expired',
+  }
+}
+
+/**
+ * Pure planner deciding which run folders under `runs/` and `harness-runs/` and which
+ * stale `codex-find-*.json` files under `runs/` are safe to remove in one pass.
+ */
+export const planRunPrune = (input: RunPrunePlanInput): RunPrunePlan => {
+  const activeSet: ReadonlySet<string> =
+    input.activeIds instanceof Set ? input.activeIds : new Set(input.activeIds ?? [])
+  const eligible: PlannedPruneFolder[] = []
+  const seenFolders = new Set<string>()
+  for (const f of input.folders) {
+    const key = `${f.root}/${f.name}`
+    if (seenFolders.has(key)) continue
+    const planned = evaluatePruneFolder(f, input.now, activeSet)
+    if (planned) {
+      seenFolders.add(key)
+      eligible.push(planned)
+    }
+  }
+  eligible.sort(
+    (a, b) => a.lastActivityMs - b.lastActivityMs || a.root.localeCompare(b.root) || a.name.localeCompare(b.name),
+  )
+  const cap = Math.max(0, Math.floor(input.maxFolders ?? RUN_PRUNE_MAX_PER_PASS))
+
+  const staleFinds: { name: string; mtimeMs: number }[] = []
+  const seenFinds = new Set<string>()
+  for (const file of input.codexFindFiles ?? []) {
+    if (file.isLink || file.kind !== 'file') continue
+    if (!isCodexFindFileName(file.name) || seenFinds.has(file.name)) continue
+    if (!Number.isFinite(file.mtimeMs) || file.mtimeMs <= 0) continue
+    if (input.now - file.mtimeMs <= CODEX_FIND_PRUNE_MS) continue
+    seenFinds.add(file.name)
+    staleFinds.push({ name: file.name, mtimeMs: file.mtimeMs })
+  }
+  staleFinds.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name))
+
+  return {
+    folders: eligible.slice(0, cap),
+    codexFindFiles: staleFinds.map(f => f.name),
+    totalEligibleFolders: eligible.length,
+  }
+}
+
+/**
+ * Plain-words message when `codex_result` or `agent_result` is asked for a run not in this session:
+ * distinguishes a run older than 7 days whose folder has been cleaned up from an unknown id.
+ */
+export const missingRunResultMessage = (opts: {
+  kind: 'codex' | 'harness'
+  id: string
+  now: number
+  dirExists: boolean | undefined
+}): string => {
+  const ts = runIdTimestamp(opts.id)
+  if (opts.dirExists !== true && ts !== undefined && opts.now - ts > RUN_PRUNE_AFTER_MS) {
+    return opts.kind === 'codex'
+      ? `Codex run ${opts.id} was older than 7 days and has been cleaned up.`
+      : `Run ${opts.id} was older than 7 days and has been cleaned up.`
+  }
+  return opts.kind === 'codex'
+    ? `No Codex run with id ${opts.id} in this session.`
+    : `No agent_run with id ${opts.id} in this session.`
+}
+
 // ---------- observing shell commands that invoke `codex exec` directly ----------
 
 /**

@@ -223,7 +223,7 @@ Then restart Claude Code, or run `/reload-plugins`. At the prompt, `/plugin` →
 - **Current Copilot flags need a recent CLI.** Use `copilot update` if it rejects an Auto profile, WebSockets, or an AI credit limit. Fusion is a preview and can still be unavailable for your account or organization; agent-deck does not bypass those checks.
 - **Keep-warm pings use tokens.** Each one is a short cache read, a small fraction of what a cold re-write costs.
 - **A run needs its working folder to exist.** When the folder passed as `cwd` is missing, the run fails at once and says so.
-- **Run files live under `~/.claude/agent-deck/`.** Each run keeps its prompt, events and report there.
+- **Run files and automatic cleanup.** agent-deck keeps each background run's prompt, events, output and report in a folder under `~/.claude/agent-deck/runs/` (Codex) or `~/.claude/agent-deck/harness-runs/` (other harnesses). At most once a day on session start, it removes finished runs whose report was delivered once they are older than 7 days, and finished runs whose report was never delivered once they are older than 30 days, along with temporary `codex-find-*.json` files older than an hour. Running processes and this session's runs are never deleted.
 - **Strata cards are optional.** agent-deck also shows requests to a local model server at `127.0.0.1:8080` when one is running. Without it, nothing happens.
 
 ## Credits

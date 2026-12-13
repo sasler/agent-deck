@@ -21,23 +21,34 @@ import {
   CARD_STALE_MS,
   DEAD_RUNNER_REASON,
   METER_PROVIDERS,
+  RUN_PRUNE_AFTER_MS,
+  RUN_PRUNE_MAX_PER_PASS,
+  RUN_PRUNE_UNDELIVERED_MS,
   cardModelName,
   cardsKey,
   deadRunnerFailure,
   effortProblem,
+  evaluatePruneFolder,
   fmtSpan,
+  isCodexFindFileName,
   isResetPast,
+  isRunFolderName,
   limitSummary,
+  missingRunResultMessage,
   codexLiveError,
   parseCodexLimitsOutput,
   pickerLevels,
+  planRunPrune,
   readingAge,
   resetNote,
   routeEffortChoices,
   routeModelOptionLabel,
   routeModels,
+  shouldRunPrune,
   shouldTakeCodexLimits,
   type PickerLevel,
+  type PruneCodexFindCandidate,
+  type PruneFolderCandidate,
   type RoutedTask,
   CODEX_UPDATE_COMMAND,
   DEFAULT_ROUTING,
@@ -1092,12 +1103,18 @@ const findCodex = async ($: $T, opts: { force?: boolean } = {}): Promise<CodexFo
     const override = await codexOverride($)
     const args = ['node', `${$.plugin.root}/bin/codex-find.mjs`, file]
     if (override) args.push('--override', override)
-    await $.fs.write(file, '')
-    await $.process.run(args, { timeoutMs: 60_000 }).catch(() => undefined)
     let find: CodexFind = { candidates: [], error: 'the Codex finder wrote nothing (it needs Node.js on PATH)' }
     try {
-      find = JSON.parse((await readText($, file)) ?? '') as CodexFind
-    } catch {}
+      await $.fs.write(file, '')
+      await $.process.run(args, { timeoutMs: 60_000 }).catch(() => undefined)
+      try {
+        find = JSON.parse((await readText($, file)) ?? '') as CodexFind
+      } catch {}
+    } finally {
+      try {
+        await $.fs.remove(file)
+      } catch {}
+    }
     const result: CodexFound = { at: await $.clock.now(), find, chosen: pickCodex(find) }
     const isEnvOverride = !!(await $.env.get('CODEX_PATH'))?.trim()
     if (gen === codexFindGen) {
@@ -2363,6 +2380,151 @@ const loadHarnessRuns = async ($: $T) => {
   }
   startHarnessPoller($)
   startTicking($)
+}
+
+// ---------- pruning old finished run folders and stale codex-find files ----------
+
+const KEY_RUNS_PRUNED_AT = 'runs-pruned-at'
+let isPruningRuns = false
+
+const activeRunIds = (): Set<string> => {
+  const ids = new Set<string>()
+  for (const id of runs.keys()) ids.add(id)
+  for (const id of hruns.keys()) ids.add(id)
+  for (const c of cards.values()) if (c.runId) ids.add(c.runId)
+  return ids
+}
+
+/** Removes one run folder and its regular files using `$.fs.remove`, never following links or leaving the folder. */
+const removeRunFolder = async ($: $T, dir: string): Promise<void> => {
+  try {
+    const st = await $.fs.stat(dir).catch(() => undefined)
+    if (!st || st.isLink || st.kind !== 'dir') return
+    const children = await $.fs.list(dir).catch(() => undefined)
+    if (
+      !children ||
+      children.some(c => c.isLink || c.kind !== 'file' || !c.name || c.name === '.' || c.name === '..' || /[\\/]/.test(c.name))
+    ) {
+      return
+    }
+    for (const child of children) {
+      await $.fs.remove(`${dir}/${child.name}`).catch(() => undefined)
+    }
+    await $.fs.remove(dir).catch(() => undefined)
+  } catch {}
+}
+
+/**
+ * Cleans up old finished run folders under `runs/` and `harness-runs/`, plus stale `codex-find-*.json` files.
+ * Runs at most once per 24 h across sessions (gated in `$.store`) and caps each pass to 200 folders.
+ * Safe when two sessions start and prune concurrently: missing files and per-folder errors are ignored.
+ */
+const pruneOldRuns = async ($: $T): Promise<void> => {
+  if (isPruningRuns) return
+  isPruningRuns = true
+  try {
+    const [runsDir, harnessDir] = await Promise.all([runsRoot($), harnessRunsRoot($)])
+    if (!runsDir && !harnessDir) return
+    const now = await $.clock.now()
+    const lastPruneAt = await $.store.get(KEY_RUNS_PRUNED_AT).catch(() => undefined)
+    if (!shouldRunPrune(lastPruneAt, now)) return
+    await $.store.set(KEY_RUNS_PRUNED_AT, now).catch(() => undefined)
+
+    const activeIds = activeRunIds()
+    const [runEntries, harnessEntries] = await Promise.all([
+      runsDir ? $.fs.list(runsDir).catch(() => []) : Promise.resolve([]),
+      harnessDir ? $.fs.list(harnessDir).catch(() => []) : Promise.resolve([]),
+    ])
+
+    const codexFindFiles: PruneCodexFindCandidate[] = []
+    if (runsDir) {
+      for (const entry of runEntries) {
+        if (entry.isLink || entry.kind !== 'file' || !isCodexFindFileName(entry.name)) continue
+        let mtimeMs = entry.mtimeMs
+        if (!Number.isFinite(mtimeMs) || mtimeMs <= 0) {
+          const st = await $.fs.stat(`${runsDir}/${entry.name}`).catch(() => undefined)
+          if (!st || st.isLink || st.kind !== 'file') continue
+          mtimeMs = st.mtimeMs
+        }
+        codexFindFiles.push({ name: entry.name, kind: entry.kind, mtimeMs, isLink: entry.isLink })
+      }
+    }
+
+    type DirEntry = { root: 'runs' | 'harness-runs'; base: string; name: string; kind: 'file' | 'dir' | 'other'; isLink: boolean }
+    const dirEntries: DirEntry[] = []
+    const collect = (root: 'runs' | 'harness-runs', base: string | undefined, list: typeof runEntries) => {
+      if (!base) return
+      for (const entry of list) {
+        if (entry.isLink || entry.kind !== 'dir' || !isRunFolderName(entry.name) || activeIds.has(entry.name)) continue
+        dirEntries.push({ root, base, name: entry.name, kind: entry.kind, isLink: entry.isLink })
+      }
+    }
+    collect('runs', runsDir, runEntries)
+    collect('harness-runs', harnessDir, harnessEntries)
+    // Run ids begin with a base-36 start timestamp, so sorting by length then name visits the oldest folders first.
+    dirEntries.sort((a, b) => a.name.length - b.name.length || a.name.localeCompare(b.name) || a.root.localeCompare(b.root))
+
+    const folders: PruneFolderCandidate[] = []
+    let eligibleFound = 0
+    for (const d of dirEntries) {
+      const dir = `${d.base}/${d.name}`
+      try {
+        const children = await $.fs.list(dir).catch(() => undefined)
+        if (!children || children.length === 0) continue
+        if (children.some(c => c.isLink || c.kind !== 'file')) continue
+        let newestMtime = 0
+        for (const c of children) {
+          if (Number.isFinite(c.mtimeMs) && c.mtimeMs > newestMtime) newestMtime = c.mtimeMs
+        }
+        if (newestMtime <= 0 || now - newestMtime <= RUN_PRUNE_AFTER_MS) continue
+
+        const hasDelivered = children.some(c => c.name === 'delivered.txt')
+        const deliveredText = hasDelivered ? await readText($, `${dir}/delivered.txt`) : undefined
+        const hasExit = children.some(c => c.name === 'exit.txt')
+        let pidText: string | undefined
+        let isPidAlive: boolean | undefined
+        if (!hasExit) {
+          const canDeliverExpire =
+            (hasDelivered && readDeliveryMark(deliveredText).state === 'delivered') || now - newestMtime > RUN_PRUNE_UNDELIVERED_MS
+          if (canDeliverExpire && children.some(c => c.name === 'pid.txt')) {
+            pidText = await readText($, `${dir}/pid.txt`)
+            const pid = parseRunPid(pidText)
+            if (pid !== undefined) isPidAlive = await checkPidAlive($, pid)
+          }
+        }
+        const candidate: PruneFolderCandidate = {
+          root: d.root,
+          name: d.name,
+          kind: d.kind,
+          isLink: d.isLink,
+          children,
+          deliveredText,
+          pidText,
+          isPidAlive,
+        }
+        folders.push(candidate)
+        if (evaluatePruneFolder(candidate, now, activeIds)) {
+          eligibleFound++
+          if (eligibleFound >= RUN_PRUNE_MAX_PER_PASS) break
+        }
+      } catch {}
+    }
+
+    const plan = planRunPrune({ now, folders, codexFindFiles, activeIds, maxFolders: RUN_PRUNE_MAX_PER_PASS })
+    if (runsDir) {
+      for (const name of plan.codexFindFiles) {
+        if (!isCodexFindFileName(name)) continue
+        await $.fs.remove(`${runsDir}/${name}`).catch(() => undefined)
+      }
+    }
+    for (const item of plan.folders) {
+      const base = item.root === 'runs' ? runsDir : harnessDir
+      if (!base || !isRunFolderName(item.name) || activeRunIds().has(item.name)) continue
+      await removeRunFolder($, `${base}/${item.name}`)
+    }
+  } finally {
+    isPruningRuns = false
+  }
 }
 
 const clearTempSecretFile = async ($: $T, file: string) => {
@@ -5059,6 +5221,7 @@ export const register: Register = on => {
     const root = await runsRoot($)
     if (root) await loadRuns($, root)
     await loadHarnessRuns($)
+    void pruneOldRuns($).catch(() => undefined)
     if (anyRunning()) startTicking($)
     await persist($)
     if (codexOn) await startCodexWatcher($)
@@ -5362,11 +5525,19 @@ export const register: Register = on => {
       return { result: lines.join('\n') }
     }
     const run = runs.get(id)
-    if (!run) return { result: `No Codex run with id ${id} in this session.` }
+    if (!run) {
+      const [root, now] = await Promise.all([runsRoot($), $.clock.now()])
+      const dirExists = root && isRunFolderName(id) ? await $.fs.exists(`${root}/${id}`).catch(() => undefined) : undefined
+      return { result: missingRunResultMessage({ kind: 'codex', id, now, dirExists }) }
+    }
     const outcome = await outcomeOf($, run)
     const card = cards.get(`codex-run-${id}`)
     if (outcome.status === 'running') {
-      const elapsed = fmtElapsed((await $.clock.now()) - run.startedAt)
+      const now = await $.clock.now()
+      if (run.isFinished && (await $.fs.exists(run.dir).catch(() => undefined)) === false) {
+        return { result: missingRunResultMessage({ kind: 'codex', id, now, dirExists: false }) }
+      }
+      const elapsed = fmtElapsed(now - run.startedAt)
       return { result: `Codex run ${id} is still running (${elapsed}).\n\n${progressOf(card)}\n\n${footerOf(run, card)}` }
     }
     if (!run.isFinished) await finishRun($, run, outcome)
@@ -5414,7 +5585,11 @@ export const register: Register = on => {
       }
     }
     const run = hruns.get(id)
-    if (!run) return { result: `No agent_run with id ${id} in this session.` }
+    if (!run) {
+      const [root, now] = await Promise.all([harnessRunsRoot($), $.clock.now()])
+      const dirExists = root && isRunFolderName(id) ? await $.fs.exists(`${root}/${id}`).catch(() => undefined) : undefined
+      return { result: missingRunResultMessage({ kind: 'harness', id, now, dirExists }) }
+    }
     const card = cards.get(harnessCardId(id))
     if (!run.isFinished) {
       const elapsed = fmtElapsed((await $.clock.now()) - run.startedAt)
