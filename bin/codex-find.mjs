@@ -1,57 +1,43 @@
-// agent-deck Codex finder: lists every Codex CLI on this machine with its version and
-// model list, plus the newest version published on npm, so the mod can start the newest.
+// agent-deck Codex finder: lists every Codex CLI on this machine with its version,
+// install info (viaNpm / isGlobalNpm / package) and model list, plus the newest version
+// published on npm, so the mod can start the newest.
 //
 //   node codex-find.mjs <out.json> [--override <path>] [--no-latest] [--update]
 //
 // Looks in: the override (only that, when given), every `codex` on PATH, npm's global
 // folder, the standalone install (%LOCALAPPDATA%\Programs\OpenAI\Codex\bin) and WinGet.
-// --update first runs `npm i -g @openai/codex@latest`. Writes
-// { override?, candidates: [{ path, version?, models?, error? }], latest?, updated?, error? }.
-import { execFile } from 'node:child_process'
+// Writes { override?, candidates: [{ path, version?, models?, viaNpm?, isGlobalNpm?, package?, error? }], latest?, updated?, error? }.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { launchArgv } from './launch.mjs'
+import {
+  execArgv,
+  inspectNpmInstall,
+  isFile,
+  isMainModule,
+  launchArgv,
+  npmGlobalPrefix,
+  npmGlobalRoot,
+  resolvedBinaryOf,
+  runNpm,
+} from './launch.mjs'
 
 const isWindows = process.platform === 'win32'
-const argv = process.argv.slice(2)
-const outFile = argv[0]
-if (!outFile) {
-  process.stderr.write('usage: node codex-find.mjs <out.json> [--override <path>] [--no-latest] [--update]\n')
-  process.exit(2)
-}
-const flag = name => argv.includes(name)
-const overrideAt = argv.indexOf('--override')
-const override = overrideAt > 0 ? argv[overrideAt + 1] : undefined
 
 /** Runs a program without a shell; resolves with its stdout, or rejects with its last stderr line. */
-const run = (command, args, timeout) =>
-  new Promise((resolve, reject) => {
-    let full
-    try {
-      full = launchArgv(command, args)
-    } catch (e) {
-      return reject(e)
-    }
-    execFile(full[0], full.slice(1), { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(String(stderr || err.message).trim().split('\n').pop()))
-      resolve(String(stdout))
-    })
-  })
-
-/** npm itself: its CLI script run with this node, since Node's npm.cmd is not a plain shim. */
-const npm = (args, timeout) => {
-  const cli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
-  return isFile(cli) ? run(process.execPath, [cli, ...args], timeout) : run('npm', args, timeout)
-}
-
-const isFile = p => {
+const run = (command, args, timeout) => {
+  let full
   try {
-    return fs.statSync(p).isFile()
-  } catch {
-    return false
+    full = launchArgv(command, args)
+  } catch (e) {
+    return Promise.reject(e)
   }
+  return execArgv(full, { timeout, maxBuffer: 16 * 1024 * 1024 })
+    .then(r => r.stdout)
+    .catch(err => {
+      throw new Error(String(err.stderr || err.message).trim().split(/\r?\n/).pop() || err.message)
+    })
 }
 
 /** Every codex program on PATH; on Windows the .exe and .cmd files (the bare `codex` is a sh script). */
@@ -65,23 +51,39 @@ const onPath = () => {
   return found
 }
 
-const npmPrefix = async () => {
-  try {
-    return (await npm(['prefix', '-g'], 20_000)).trim()
-  } catch {
-    return isWindows && process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : undefined
-  }
+const prefixFromRoot = globalRoot => {
+  if (!globalRoot) return undefined
+  if (path.basename(globalRoot).toLowerCase() !== 'node_modules') return undefined
+  const parent = path.dirname(globalRoot)
+  if (isWindows) return parent
+  return path.basename(parent) === 'lib' ? path.dirname(parent) : undefined
 }
 
 const parseVersion = text => text.match(/(\d+\.\d+\.\d+(?:-[\w.]+)?)/)?.[1]
 
-const describe = async file => {
+const describe = async (file, globalRoot) => {
   const c = { path: file }
+  let full
   try {
-    c.version = parseVersion(await run(file, ['--version'], 15_000))
-    if (!c.version) c.error = 'printed no version'
+    full = launchArgv(file, ['--version'])
   } catch (e) {
     c.error = String(e?.message ?? e).slice(0, 200)
+    return c
+  }
+  const candidate = resolvedBinaryOf(full, 1)
+  const resolvedPath = isFile(candidate) ? candidate : undefined
+  const install = inspectNpmInstall(resolvedPath, globalRoot)
+  c.viaNpm = install.viaNpm
+  c.isGlobalNpm = install.isGlobalNpm
+  if (install.package) c.package = install.package
+
+  try {
+    const { stdout } = await execArgv(full, { timeout: 15_000, maxBuffer: 16 * 1024 * 1024 })
+    c.version = parseVersion(stdout)
+    if (!c.version) c.error = 'printed no version'
+  } catch (e) {
+    const line = String(e?.stderr || e?.message || e).trim().split(/\r?\n/).pop()
+    c.error = String(line || e?.message || e).slice(0, 200)
     return c
   }
   try {
@@ -92,23 +94,29 @@ const describe = async file => {
   return c
 }
 
-const main = async () => {
+export const findCodexBins = async (opts = {}) => {
+  const { override, noLatest = false, update = false } = opts
+  const npmOpts = opts.npmCommand ? { npmCommand: opts.npmCommand } : {}
   const out = {}
-  if (flag('--update')) {
+  if (update) {
     try {
-      await npm(['i', '-g', '@openai/codex@latest'], 300_000)
+      await runNpm(['i', '-g', '@openai/codex@latest'], 300_000, npmOpts)
       out.updated = true
     } catch (e) {
-      out.updateError = String(e?.message ?? e).slice(0, 300)
+      out.updateError = String(e?.stderr || e?.message || e).trim().split(/\r?\n/).pop()?.slice(0, 300) || String(e?.message ?? e).slice(0, 300)
     }
   }
+  const globalRoot = opts.globalRoot !== undefined ? opts.globalRoot : await npmGlobalRoot(20_000, npmOpts)
   let files
   if (override) {
     out.override = override
     files = [override]
   } else {
     files = onPath()
-    const prefix = await npmPrefix()
+    const prefix =
+      prefixFromRoot(globalRoot) ??
+      (await npmGlobalPrefix(20_000, npmOpts)) ??
+      (isWindows && process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : undefined)
     if (prefix) files.push(isWindows ? path.join(prefix, 'codex.cmd') : path.join(prefix, 'bin', 'codex'))
     const local = process.env.LOCALAPPDATA
     if (local) {
@@ -135,13 +143,25 @@ const main = async () => {
     seen.add(key)
     unique.push(f)
   }
-  const latest = flag('--no-latest') ? undefined : npm(['view', '@openai/codex', 'version'], 20_000).catch(() => undefined)
-  out.candidates = await Promise.all(unique.map(f => (isFile(f) ? describe(f) : { path: f, error: 'no such file' })))
+  const latest = noLatest ? undefined : runNpm(['view', '@openai/codex', 'version'], 20_000, npmOpts).catch(() => undefined)
+  out.candidates = await Promise.all(unique.map(f => (isFile(f) ? describe(f, globalRoot) : { path: f, error: 'no such file' })))
   const l = await latest
   if (l) out.latest = parseVersion(l)
   return out
 }
 
-main()
-  .then(out => fs.writeFileSync(outFile, JSON.stringify(out)))
-  .catch(e => fs.writeFileSync(outFile, JSON.stringify({ candidates: [], error: String(e?.message ?? e) })))
+if (isMainModule(import.meta.url)) {
+  const argv = process.argv.slice(2)
+  const outFile = argv[0]
+  if (!outFile) {
+    process.stderr.write('usage: node codex-find.mjs <out.json> [--override <path>] [--no-latest] [--update]\n')
+    process.exit(2)
+  }
+  const flag = name => argv.includes(name)
+  const overrideAt = argv.indexOf('--override')
+  const override = overrideAt > 0 ? argv[overrideAt + 1] : undefined
+
+  findCodexBins({ override, noLatest: flag('--no-latest'), update: flag('--update') })
+    .then(out => fs.writeFileSync(outFile, JSON.stringify(out)))
+    .catch(e => fs.writeFileSync(outFile, JSON.stringify({ candidates: [], error: String(e?.message ?? e) })))
+}

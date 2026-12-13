@@ -2660,16 +2660,29 @@ export const AGENT_RESULT_SPEC: ToolSpec = {
 
 // ---------- which Codex CLI to start ----------
 
-/** One Codex CLI bin/codex-find.mjs found: its path, version and model list. */
-export type CodexCandidate = { path: string; version?: string; models?: string[]; error?: string }
+/** One Codex CLI bin/codex-find.mjs found: its path, version, install info and model list. */
+export type CodexCandidate = {
+  path: string
+  version?: string
+  models?: string[]
+  viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
+  error?: string
+}
 export type CodexFind = { override?: string; candidates: CodexCandidate[]; latest?: string; updated?: boolean; updateError?: string; error?: string }
+
+const splitPreRelease = (v: string): [string, string | undefined] => {
+  const dash = v.indexOf('-')
+  return dash < 0 ? [v, undefined] : [v.slice(0, dash), v.slice(dash + 1)]
+}
 
 /** Compares two dotted versions (0.170.0 vs 0.99.1) number by number; a pre-release sorts below its release. */
 export const compareVersions = (a: string, b: string): number => {
-  const [ma, pa] = a.split('-', 2)
-  const [mb, pb] = b.split('-', 2)
-  const na = ma!.split('.').map(n => Number.parseInt(n, 10) || 0)
-  const nb = mb!.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const [ma, pa] = splitPreRelease(a)
+  const [mb, pb] = splitPreRelease(b)
+  const na = ma.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const nb = mb.split('.').map(n => Number.parseInt(n, 10) || 0)
   for (let i = 0; i < Math.max(na.length, nb.length); i++) {
     const d = (na[i] ?? 0) - (nb[i] ?? 0)
     if (d) return d
@@ -2698,39 +2711,122 @@ export const codexUpdateNote = (chosen: CodexCandidate | undefined, latest: stri
 export const parseCliVersion = (text: string): string | undefined =>
   stripAnsi(text).match(/(?:^|[^\w.])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/)?.[1]
 
-const OWN_UPDATER_BY_PRESET: Readonly<Record<string, string>> = {
-  copilot: 'copilot update',
-  'copilot-api': 'copilot update',
-  'claude-cli': 'claude update',
-  opencode: 'opencode upgrade',
+/** Validates a plain or scoped npm package name (no spaces, flags, or path traversal). */
+export const isValidNpmPackageName = (pkg: string | undefined): pkg is string => {
+  if (typeof pkg !== 'string') return false
+  if (pkg.length === 0 || pkg.length > 214) return false
+  if (pkg.includes('..')) return false
+  return /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(pkg)
 }
 
-const OWN_UPDATER_BY_PARSER: Partial<Record<HarnessParser, string>> = {
-  copilot: 'copilot update',
-  claude: 'claude update',
-  opencode: 'opencode upgrade',
+/** Version and install details used to decide how a harness CLI can be updated. */
+export type HarnessUpdateInfo = {
+  version?: string
+  latest?: string
+  viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
+}
+
+/**
+ * What an Update action will run for a CLI that has a newer version:
+ * a verified global npm update, a preset CLI's own updater, or manual instructions.
+ */
+export type HarnessUpdateAction =
+  | { kind: 'npm'; command: string; args: string[]; display: string }
+  | { kind: 'self'; command: string; args: string[]; display: string }
+  | { kind: 'manual'; note: string }
+
+/** Self-updater subcommand per preset id. A custom harness's parser alone never authorizes running an updater. */
+const SELF_UPDATER_ARG_BY_PRESET: Readonly<Record<string, 'update' | 'upgrade'>> = {
+  copilot: 'update',
+  'copilot-api': 'update',
+  'claude-cli': 'update',
+  opencode: 'upgrade',
+}
+
+const fmtDisplayArgv = (command: string, args: readonly string[]): string =>
+  [(/\s/.test(command) ? `"${command}"` : command), ...args].join(' ')
+
+/**
+ * Decides how to update a harness's CLI when a newer version is published:
+ * 1. Verified global npm install -> `npm i -g <detected-package>@latest` (detected package beats PRESET_NPM_PACKAGES);
+ * 2. Known self-updating preset (Copilot, Claude Code, OpenCode) -> `<configured command> update|upgrade`;
+ * 3. Anything else -> manual instructions.
+ * Returns undefined when installed or latest version is unknown, or installed is already current/newer.
+ */
+export const harnessUpdateAction = (
+  h: (Pick<Harness, 'preset'> & { command?: string; parser?: HarnessParser }) | undefined,
+  info: HarnessUpdateInfo | undefined,
+): HarnessUpdateAction | undefined => {
+  if (!info?.version || !info.latest || compareVersions(info.latest, info.version) <= 0) return undefined
+  if (info.isGlobalNpm) {
+    const pkg = info.package !== undefined ? info.package : h ? harnessNpmPackage(h) : undefined
+    if (isValidNpmPackageName(pkg)) {
+      const args = ['i', '-g', `${pkg}@latest`]
+      return { kind: 'npm', command: 'npm', args, display: `npm i -g ${pkg}@latest` }
+    }
+  }
+  const selfArg = h?.preset ? SELF_UPDATER_ARG_BY_PRESET[h.preset] : undefined
+  const cmd = h?.command?.trim()
+  if (selfArg && cmd) {
+    return { kind: 'self', command: cmd, args: [selfArg], display: fmtDisplayArgv(cmd, [selfArg]) }
+  }
+  return { kind: 'manual', note: `${info.latest} is out — update it the way you installed it` }
+}
+
+/**
+ * Decides how to update the built-in Codex CLI when a newer version is published:
+ * verified global npm install -> `npm i -g <detected-package>@latest`, otherwise manual instructions.
+ */
+export const codexUpdateAction = (
+  chosen: Pick<CodexCandidate, 'version' | 'isGlobalNpm' | 'package'> | undefined,
+  latest: string | undefined,
+): HarnessUpdateAction | undefined => {
+  if (!chosen?.version || !latest || compareVersions(latest, chosen.version) <= 0) return undefined
+  if (chosen.isGlobalNpm) {
+    const pkg = chosen.package !== undefined ? chosen.package : '@openai/codex'
+    if (isValidNpmPackageName(pkg)) {
+      const args = ['i', '-g', `${pkg}@latest`]
+      return { kind: 'npm', command: 'npm', args, display: `npm i -g ${pkg}@latest` }
+    }
+  }
+  return { kind: 'manual', note: `${latest} is out — update it the way you installed it` }
+}
+
+const updateActionNote = (latest: string, action: HarnessUpdateAction | undefined): string | undefined => {
+  if (!action) return undefined
+  return action.kind === 'manual' ? action.note : `${latest} is out — update with: ${action.display}`
+}
+
+/** Stable deduplication key for an npm/self update's install target so cards sharing a CLI/package share one run. */
+export const updateTargetKey = (
+  action: Extract<HarnessUpdateAction, { kind: 'npm' | 'self' }>,
+  resolvedPath?: string,
+): string => {
+  if (action.kind === 'npm') {
+    const pkg = (action.args[2] ?? '').replace(/@latest$/, '').toLowerCase()
+    return `npm:${pkg}`
+  }
+  const norm = resolvedPath?.trim() ? normWatchPath(resolvedPath) : ''
+  if (norm) return `path:${norm}`
+  return `cmd:${action.command.trim().toLowerCase()}:${action.args[0] ?? ''}`
 }
 
 /**
  * Plain-English update note when a newer version of a harness's CLI is out:
- * `npm i -g <pkg>@latest` for npm installs, the CLI's own updater where known,
- * or "update it the way you installed it". Undefined when up to date or unknown.
+ * agrees with `harnessUpdateAction`. Undefined when up to date or unknown.
  */
 export const harnessUpdateNote = (
-  h: Pick<Harness, 'preset' | 'parser'> | undefined,
-  info: { version?: string; latest?: string; viaNpm?: boolean; package?: string } | undefined,
-): string | undefined => {
-  if (!info?.version || !info.latest || compareVersions(info.latest, info.version) <= 0) return undefined
-  const pkg = info.package || (h ? harnessNpmPackage(h) : undefined)
-  if (info.viaNpm && pkg) return `${info.latest} is out — update with: npm i -g ${pkg}@latest`
-  const own = (h?.preset && OWN_UPDATER_BY_PRESET[h.preset]) || (h?.parser && OWN_UPDATER_BY_PARSER[h.parser])
-  if (own) return `${info.latest} is out — update with: ${own}`
-  return `${info.latest} is out — update it the way you installed it`
-}
+  h: (Pick<Harness, 'preset'> & { command?: string; parser?: HarnessParser }) | undefined,
+  info: HarnessUpdateInfo | undefined,
+): string | undefined => (info?.latest ? updateActionNote(info.latest, harnessUpdateAction(h, info)) : undefined)
 
-/** The short update note for the built-in Codex, worded like a harness's: "0.178.0 is out — update with: npm i -g @openai/codex@latest". */
-export const codexShortUpdateNote = (chosen: Pick<CodexCandidate, 'version'> | undefined, latest: string | undefined): string | undefined =>
-  chosen?.version && latest && compareVersions(latest, chosen.version) > 0 ? `${latest} is out — update with: ${CODEX_UPDATE_COMMAND}` : undefined
+/** The short update note for the built-in Codex, agreeing with `codexUpdateAction`. */
+export const codexShortUpdateNote = (
+  chosen: Pick<CodexCandidate, 'version' | 'isGlobalNpm' | 'package'> | undefined,
+  latest: string | undefined,
+): string | undefined => (latest ? updateActionNote(latest, codexUpdateAction(chosen, latest)) : undefined)
 
 /**
  * Why `model` can't run on the chosen Codex, or undefined when it can (or can't be told:

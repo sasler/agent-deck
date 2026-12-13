@@ -158,8 +158,8 @@ export type AgentCard = {
 
 /** The Codex CLIs agent-deck found and the one runs start with. */
 export type CodexBin = {
-  candidates?: { path: string; version?: string; models?: string[]; error?: string }[]
-  chosen?: { path: string; version?: string; models?: string[] }
+  candidates?: { path: string; version?: string; models?: string[]; viaNpm?: boolean; isGlobalNpm?: boolean; package?: string; error?: string }[]
+  chosen?: { path: string; version?: string; models?: string[]; viaNpm?: boolean; isGlobalNpm?: boolean; package?: string }
   latest?: string
   override?: string
   /** The override came from CODEX_PATH, not the settings. */
@@ -175,6 +175,8 @@ export type HarnessVersion = {
   version?: string
   latest?: string
   viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
   path?: string
   error?: string
   updateNote?: string
@@ -185,6 +187,16 @@ export type HarnessVersions = {
   at?: number
   isChecking?: boolean
   results: Record<string, HarnessVersion>
+}
+
+export type HarnessUpdatePhase = 'confirm' | 'updating' | 'checking' | 'failed'
+
+/** Per-card CLI update confirmation, progress and error state (keyed by harness id or 'codex'). */
+export type HarnessUpdateState = {
+  phase: HarnessUpdatePhase
+  display: string
+  error?: string
+  target?: string
 }
 
 export type LimitWindow = {
@@ -315,6 +327,8 @@ declare module 'claude-code' {
       codexBin: CodexBin
       /** Installed and latest CLI versions for the enabled harnesses. */
       harnessVersions: HarnessVersions
+      /** Per-card CLI update confirmation, progress and error state (keyed by harness id or 'codex'). */
+      harnessUpdates: Record<string, HarnessUpdateState>
       meters: MeterChoice
       /** Task routing: who does each kind of task, and whether Claude is told. */
       routing: Routing

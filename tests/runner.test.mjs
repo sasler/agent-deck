@@ -17,6 +17,8 @@ const modelLister = fileURLToPath(new URL('../bin/models.mjs', import.meta.url))
 const watcher = fileURLToPath(new URL('../bin/watch.mjs', import.meta.url))
 const codexLimitsScript = fileURLToPath(new URL('../bin/codex-limits.mjs', import.meta.url))
 const cliVersionsScript = fileURLToPath(new URL('../bin/cli-versions.mjs', import.meta.url))
+const codexFindScript = fileURLToPath(new URL('../bin/codex-find.mjs', import.meta.url))
+const cliUpdateScript = fileURLToPath(new URL('../bin/cli-update.mjs', import.meta.url))
 const pluginVersion = JSON.parse(fs.readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version
 const fixture = `
 import fs from 'node:fs'
@@ -1187,4 +1189,340 @@ test('bin/cli-versions.mjs runs CLIs via launchArgv, detects npm installs, delet
   assert.equal(parseCliVersion('2.1.346 (Claude Code)'), '2.1.346')
   assert.equal(parseCliVersion('1.5.30'), '1.5.30')
   assert.equal(parseCliVersion('tool 2.4'), '2.4')
+})
+
+/** Creates a fake CLI executable (Windows npm-style .cmd shim or Unix executable script). */
+const makeFakeCli = (dir, name, body) => {
+  fs.mkdirSync(dir, { recursive: true })
+  if (process.platform === 'win32') {
+    const script = path.join(dir, `${name}-script.mjs`)
+    const shim = path.join(dir, `${name}.cmd`)
+    fs.writeFileSync(script, body)
+    fs.writeFileSync(shim, `@echo off\r\n"node" "%dp0%\\${name}-script.mjs" %*\r\n`)
+    return shim
+  }
+  const bin = path.join(dir, name)
+  fs.writeFileSync(bin, `#!${process.execPath}\n${body}`)
+  fs.chmodSync(bin, 0o755)
+  return bin
+}
+
+/** Creates a fake npm-installed CLI under `<baseDir>/node_modules/<pkg>/bin/<name>.mjs` with shim/symlink in `<binDir>`. */
+const makeFakeNpmPackageCli = (baseDir, binDir, pkg, name, body) => {
+  const pkgBinDir = path.join(baseDir, 'node_modules', ...pkg.split('/'), 'bin')
+  fs.mkdirSync(pkgBinDir, { recursive: true })
+  fs.mkdirSync(binDir, { recursive: true })
+  const script = path.join(pkgBinDir, `${name}.mjs`)
+  if (process.platform === 'win32') {
+    fs.writeFileSync(script, body)
+    const rel = path.relative(binDir, script).replace(/\//g, '\\')
+    const shim = path.join(binDir, `${name}.cmd`)
+    fs.writeFileSync(shim, `@echo off\r\n"node" "%dp0%\\${rel}" %*\r\n`)
+    return { cmd: shim, script }
+  }
+  fs.writeFileSync(script, `#!${process.execPath}\n${body}`)
+  fs.chmodSync(script, 0o755)
+  const link = path.join(binDir, name)
+  fs.symlinkSync(script, link)
+  return { cmd: link, script }
+}
+
+test('cli-versions.mjs and codex-find.mjs distinguish global npm installs, project-local node_modules, standalone binaries and Codex overrides', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-global-npm-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  // Fake global npm prefix + root.
+  const globalPrefix = path.join(root, 'global-npm')
+  const globalBase = process.platform === 'win32' ? globalPrefix : path.join(globalPrefix, 'lib')
+  const globalBin = process.platform === 'win32' ? globalPrefix : path.join(globalPrefix, 'bin')
+  const globalRoot = path.join(globalBase, 'node_modules')
+  fs.mkdirSync(globalRoot, { recursive: true })
+
+  // Fake npm placed first on PATH that records every call and answers `root -g` / `prefix -g`.
+  const fakeNpmDir = path.join(root, 'fake-npm-bin')
+  const npmCallsLog = path.join(root, 'npm-calls.jsonl')
+  makeFakeCli(
+    fakeNpmDir,
+    'npm',
+    `
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(npmCallsLog)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'root' && args[1] === '-g') {
+  process.stdout.write(${JSON.stringify(globalRoot)} + '\\n')
+} else if (args[0] === 'prefix' && args[1] === '-g') {
+  process.stdout.write(${JSON.stringify(globalPrefix)} + '\\n')
+} else {
+  process.exit(1)
+}
+`,
+  )
+  const envWithFakeNpm = { ...process.env, PATH: `${fakeNpmDir}${path.delimiter}${process.env.PATH || ''}` }
+
+  // 1. Global npm CLIs (scoped and plain).
+  const globalOpencode = makeFakeNpmPackageCli(
+    globalBase,
+    globalBin,
+    '@acme/opencode',
+    'opencode',
+    `process.stdout.write('opencode 2.3.2\\n')\n`,
+  )
+  const globalGemini = makeFakeNpmPackageCli(
+    globalBase,
+    globalBin,
+    '@google/gemini-cli',
+    'gemini',
+    `process.stdout.write('0.1.0\\n')\n`,
+  )
+
+  // 2. Project-local node_modules CLI.
+  const projectDir = path.join(root, 'project')
+  const localPkg = makeFakeNpmPackageCli(
+    projectDir,
+    path.join(projectDir, 'node_modules', '.bin'),
+    'opencode-ai',
+    'local-oc',
+    `process.stdout.write('opencode 2.1.0\\n')\n`,
+  )
+
+  // 3. Standalone CLI (not in node_modules).
+  const standaloneCmd = makeFakeCli(
+    path.join(root, 'standalone'),
+    'copilot',
+    `process.stdout.write('GitHub Copilot CLI 1.0.125.\\n')\n`,
+  )
+
+  const inFile = path.join(root, 'versions-in.json')
+  const outFile = path.join(root, 'versions-out.json')
+  fs.writeFileSync(
+    inFile,
+    JSON.stringify([
+      { id: 'global-oc', command: globalOpencode.cmd, package: 'opencode-ai' },
+      { id: 'global-gem', command: globalGemini.cmd, package: '@google/gemini-cli' },
+      { id: 'local-oc', command: localPkg.cmd, package: 'opencode-ai' },
+      { id: 'standalone', command: standaloneCmd, package: '@github/copilot' },
+    ]),
+  )
+
+  const res = spawnSync(process.execPath, [cliVersionsScript, outFile, inFile, '--no-latest'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: envWithFakeNpm,
+  })
+  assert.ifError(res.error)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(fs.existsSync(inFile), false)
+
+  const out = JSON.parse(fs.readFileSync(outFile, 'utf8'))
+  assert.equal(out.results['global-oc'].viaNpm, true)
+  assert.equal(out.results['global-oc'].isGlobalNpm, true)
+  assert.equal(out.results['global-oc'].package, '@acme/opencode')
+
+  assert.equal(out.results['global-gem'].viaNpm, true)
+  assert.equal(out.results['global-gem'].isGlobalNpm, true)
+  assert.equal(out.results['global-gem'].package, '@google/gemini-cli')
+
+  assert.equal(out.results['local-oc'].viaNpm, true)
+  assert.equal(out.results['local-oc'].isGlobalNpm, false)
+  assert.equal(out.results['local-oc'].package, 'opencode-ai')
+
+  assert.equal(out.results.standalone.viaNpm, false)
+  assert.equal(out.results.standalone.isGlobalNpm, false)
+  assert.equal(out.results.standalone.package, undefined)
+
+  // `npm root -g` was queried only ONCE across all entries.
+  const npmCalls = fs
+    .readFileSync(npmCallsLog, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map(l => JSON.parse(l))
+  assert.deepEqual(npmCalls, [['root', '-g']])
+
+  // 4. codex-find.mjs with overrides: global npm, project-local npm, and standalone.
+  const codexBody = `
+if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.177.4\\n')
+else if (process.argv[2] === 'debug') process.stdout.write(JSON.stringify({ models: [{ slug: 'gpt-6.2-sol' }] }))
+`
+  const globalCodex = makeFakeNpmPackageCli(globalBase, globalBin, '@openai/codex', 'codex', codexBody)
+  const localCodex = makeFakeNpmPackageCli(
+    projectDir,
+    path.join(projectDir, 'node_modules', '.bin'),
+    '@openai/codex',
+    'codex',
+    codexBody,
+  )
+  const standaloneCodex = makeFakeCli(path.join(root, 'standalone-codex'), 'codex', codexBody)
+
+  const runCodexFind = overridePath => {
+    const fOut = path.join(root, `codex-out-${Math.random().toString(36).slice(2)}.json`)
+    const r = spawnSync(process.execPath, [codexFindScript, fOut, '--override', overridePath, '--no-latest'], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: envWithFakeNpm,
+    })
+    assert.ifError(r.error)
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(fs.readFileSync(fOut, 'utf8'))
+  }
+
+  const cfGlobal = runCodexFind(globalCodex.cmd)
+  assert.equal(cfGlobal.candidates[0].path, globalCodex.cmd)
+  assert.equal(cfGlobal.candidates[0].version, '0.177.4')
+  assert.equal(cfGlobal.candidates[0].viaNpm, true)
+  assert.equal(cfGlobal.candidates[0].isGlobalNpm, true)
+  assert.equal(cfGlobal.candidates[0].package, '@openai/codex')
+
+  const cfLocal = runCodexFind(localCodex.cmd)
+  assert.equal(cfLocal.candidates[0].viaNpm, true)
+  assert.equal(cfLocal.candidates[0].isGlobalNpm, false)
+  assert.equal(cfLocal.candidates[0].package, '@openai/codex')
+
+  const cfStandalone = runCodexFind(standaloneCodex)
+  assert.equal(cfStandalone.candidates[0].viaNpm, false)
+  assert.equal(cfStandalone.candidates[0].isGlobalNpm, false)
+  assert.equal(cfStandalone.candidates[0].package, undefined)
+})
+
+test('bin/cli-update.mjs validates requests, runs exact argv without a shell, deletes in.json, handles shims/batch/timeouts and redacts secrets', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-cli-update-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const fakeBin = path.join(root, 'bin')
+  const recordFile = path.join(root, 'recorded.jsonl')
+
+  // Fake npm that records argv and checks provider env isolation.
+  makeFakeCli(
+    fakeBin,
+    'npm',
+    `
+import fs from 'node:fs'
+fs.appendFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ bin: 'npm', argv: process.argv.slice(2), hasProviderKey: 'COPILOT_PROVIDER_API_KEY' in process.env }) + '\\n')
+process.stdout.write('added 1 package\\n')
+`,
+  )
+
+  // Fake self-updating CLI (handles Windows .cmd shim via makeFakeCli).
+  const fakeSelf = makeFakeCli(
+    fakeBin,
+    'mycli',
+    `
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ bin: 'mycli', argv: args, hasProviderKey: 'COPILOT_PROVIDER_API_KEY' in process.env }) + '\\n')
+process.stdout.write('updated ok\\n')
+`,
+  )
+
+  // Fake failing CLI that leaks ANSI + secrets on stderr.
+  const failingCli = makeFakeCli(
+    fakeBin,
+    'failcli',
+    `
+process.stderr.write('\\x1b[31mError: Authorization: Bearer ghp_1234567890abcdef1234567890\\n')
+process.stderr.write('npm ERR! //registry.npmjs.org/:_authToken=npm_secret1234567890abcd token=sk-proj-secretkey99999999\\n')
+process.stderr.write('actual failure reason: EACCES permission denied\\x1b[0m\\n')
+process.exit(1)
+`,
+  )
+
+  // Fake slow CLI for timeout testing.
+  const slowCli = makeFakeCli(fakeBin, 'slowcli', `setInterval(() => {}, 60_000)\n`)
+
+  const envWithFakeNpm = {
+    ...process.env,
+    PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+    COPILOT_PROVIDER_API_KEY: 'must-not-leak-to-updater',
+  }
+
+  const callUpdate = (payload, extraArgs = []) => {
+    const id = Math.random().toString(36).slice(2)
+    const inFile = path.join(root, `in-${id}.json`)
+    const outFile = path.join(root, `out-${id}.json`)
+    fs.writeFileSync(inFile, typeof payload === 'string' ? payload : JSON.stringify(payload))
+    const r = spawnSync(process.execPath, [cliUpdateScript, outFile, inFile, ...extraArgs], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: envWithFakeNpm,
+    })
+    assert.ifError(r.error)
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(fs.existsSync(inFile), false, 'in.json must always be deleted immediately')
+    return JSON.parse(fs.readFileSync(outFile, 'utf8'))
+  }
+
+  // 1. Valid npm update -> exact argv ['i', '-g', '@acme/fake-cli@latest'] and no raw stdout in result.
+  const npmRes = callUpdate({ kind: 'npm', package: '@acme/fake-cli' })
+  assert.deepEqual(npmRes, { ok: true })
+
+  // 2. Valid self update ('update' and 'upgrade') through Windows .cmd shim / Unix script.
+  assert.deepEqual(callUpdate({ kind: 'self', command: fakeSelf, arg: 'update' }), { ok: true })
+  assert.deepEqual(callUpdate({ kind: 'self', command: fakeSelf, arg: 'upgrade' }), { ok: true })
+
+  const recorded = fs
+    .readFileSync(recordFile, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .map(l => JSON.parse(l))
+  assert.deepEqual(recorded, [
+    { bin: 'npm', argv: ['i', '-g', '@acme/fake-cli@latest'], hasProviderKey: false },
+    { bin: 'mycli', argv: ['update'], hasProviderKey: false },
+    { bin: 'mycli', argv: ['upgrade'], hasProviderKey: false },
+  ])
+
+  // 3. Invalid package names rejected without running npm.
+  for (const badPkg of ['--registry=http://evil', '-g', 'foo bar', '../evil', '@scope/', '@UPPER/pkg', '', 'pkg@1.0.0']) {
+    const r = callUpdate({ kind: 'npm', package: badPkg })
+    assert.equal(r.ok, false, `expected ${JSON.stringify(badPkg)} to be rejected`)
+    assert.match(r.error, /Invalid npm package name/)
+  }
+
+  // 4. Invalid self arg and invalid kind rejected without running CLI.
+  for (const badArg of ['install', '--version', 'update --force', '', null]) {
+    const r = callUpdate({ kind: 'self', command: fakeSelf, arg: badArg })
+    assert.equal(r.ok, false)
+    assert.match(r.error, /Only update or upgrade is allowed/)
+  }
+  const badKind = callUpdate({ kind: 'shell', command: 'echo hi' })
+  assert.equal(badKind.ok, false)
+  assert.match(badKind.error, /Unsupported update kind/)
+
+  // 5. Malformed JSON still deletes in.json and returns an error.
+  const malformed = callUpdate('{not-json')
+  assert.equal(malformed.ok, false)
+  assert.match(malformed.error, /valid JSON/)
+
+  // 6. On Windows, an arbitrary .bat / non-npm .cmd file is refused without executing it.
+  if (process.platform === 'win32') {
+    const marker = path.join(root, 'bat-ran.txt')
+    const unsafeBat = path.join(root, 'unsafe.bat')
+    fs.writeFileSync(unsafeBat, `@echo off\r\necho ran > "${marker}"\r\n`)
+    const batRes = callUpdate({ kind: 'self', command: unsafeBat, arg: 'update' })
+    assert.equal(batRes.ok, false)
+    assert.match(batRes.error, /cannot start safely without a shell/i)
+    assert.equal(fs.existsSync(marker), false)
+  }
+
+  // 7. Failure exit: ANSI stripped, secrets redacted, length capped, no raw secret leaked.
+  const failRes = callUpdate({ kind: 'self', command: failingCli, arg: 'update' })
+  assert.equal(failRes.ok, false)
+  assert.ok(failRes.error && failRes.error.length <= 240)
+  assert.equal(failRes.error.includes('\x1b'), false)
+  assert.equal(failRes.error.includes('ghp_1234567890abcdef1234567890'), false)
+  assert.equal(failRes.error.includes('npm_secret1234567890abcd'), false)
+  assert.equal(failRes.error.includes('sk-proj-secretkey99999999'), false)
+  assert.match(failRes.error, /\[redacted\]/)
+  assert.match(failRes.error, /EACCES permission denied/)
+
+  // 8. Timeout with short test override.
+  const timeoutRes = callUpdate({ kind: 'self', command: slowCli, arg: 'update' }, ['--timeout', '200'])
+  assert.deepEqual(timeoutRes, { ok: false, error: 'The update timed out.' })
+
+  // Verify rejected calls did NOT invoke npm or mycli again.
+  const recordedAfter = fs
+    .readFileSync(recordFile, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .map(l => JSON.parse(l))
+  assert.equal(recordedAfter.length, 3)
 })
