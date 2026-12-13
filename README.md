@@ -56,7 +56,6 @@ Under ⚙ Settings → **Harnesses** you can:
     it also offers **Auto** and **Copilot Fusion** Standard and Max. Fusion models (`hydrafusion`, `hydrafusion-max`) run directly as `--model <id>` without `--auto-tier`, and do not inherit a route's reasoning effort unless you pass one explicitly. Explicit Auto routing profiles (under Edit with model Auto) run as `--model auto --auto-tier <profile>`. If a model or profile is disabled for your plan, the card and report show the CLI's error along with a hint to pick another Copilot model;
   - OpenCode: `opencode models`;
   - Antigravity: `agy models`, which lists the Gemini, Claude and other models your plan has, one id per effort level (for example `gemini-4-neon-high`);
-  - Codex (custom harness): Codex's own model cache;
   - Claude Code: its aliases and current model ids;
   - a harness on your own API: the API's `/models` endpoint.
 
@@ -76,13 +75,9 @@ Claude starts a harness with the `agent_run` tool, for example: "have Copilot wr
 
 Fusion's draft, critique, and revision phases show as separate activities with the model doing the work when the CLI reports them. Intermediate phase drafts are not delivered as the final report. The CLI's JSON stream may omit usage events, so agent-deck also asks for `--usage-output-file` and reads its final per-model totals before marking the run finished. Checkpoints and final totals replace running totals, so phases and subagents are not counted twice. Per-model usage is included in the completion report as well as the card. If you set a custom usage file in Arguments, don't share it between concurrent runs.
 
-**Codex** has three modes, chosen from **Codex** → **Edit** under ⚙ Settings → **Harnesses**:
+**Codex** is built in, and it is either on or off: switch it under ⚙ Settings → **Harnesses** → **Codex** → **Edit**. When it is on, Claude gets the `codex` and `codex_result` tools, with model, effort, sandbox and resume. You also get a live card for every Codex run in this project or session scratchpad — including ones started through Bash/PowerShell, a terminal, or the Codex app — and the Codex usage meters. If Codex runs in another folder while the session is open, a dim line under the cards offers **Show here** to bring those runs into the pane. The watcher restarts automatically with backoff if it exits unexpectedly. Switch it off if you don't use Codex.
 
-- **Built in.** The `codex` and `codex_result` tools, with model, effort, sandbox and resume. It also gives a live card for every Codex run in this project or session scratchpad — including ones started through Bash/PowerShell, a terminal, or the Codex app — and the Codex usage meters. If Codex runs in another folder while the session is open, a dim line under the cards offers **Show here** to bring those runs into the pane. The watcher restarts automatically with backoff if it exits unexpectedly.
-- **Custom harness.** Codex runs through `agent_run` like any other harness, from a `codex exec --json` command you can edit.
-- **Off.** For people who don't use Codex.
-
-On first start, the built-in Codex is on if `codex` is on your PATH. Its On/Off button switches it any time.
+On first start, the built-in Codex is on if `codex` is on your PATH. Codex is not offered as a harness preset: there is one Codex, the built-in one. A Codex harness saved by an older version is removed when agent-deck loads.
 
 **Which Codex CLI runs use.** You may have more than one Codex installed: the npm one (`npm i -g @openai/codex`), the standalone installer's, WinGet's. agent-deck looks at all of them and starts the newest, not just the first one on your PATH. An old Codex doesn't know the newest models. It also checks npm for the latest published version and tells you when yours is older. agent-deck looks again every ten minutes at most, so this doesn't slow down runs. Codex's **Edit** view under **Harnesses** shows which Codex runs start with, every other one it found, and these controls:
 
@@ -128,13 +123,11 @@ The arguments are a template. `{prompt}`, `{model}`, `{session}`, `{cwd}` and `{
 | Claude Code | `--effort` | low, medium, high, xhigh, max |
 | Antigravity | `--effort` | low, medium, high, xhigh, max |
 | OpenCode | `--variant` | minimal, low, medium, high, xhigh, max (each provider takes its own) |
-| Codex (custom harness) | `-c model_reasoning_effort=` | minimal, low, medium, high, xhigh |
 
 Gemini and Cursor have no effort setting, so they get no effort. A custom CLI gets one where you put `{effort}` in its arguments. Antigravity's model ids also name an effort (`gemini-4-neon-high`); `--effort` sets it for the run.
 
 | Preset | Command | Output read |
 | --- | --- | --- |
-| Codex | `codex exec --json --skip-git-repo-check …` | Codex exec JSON (custom mode) |
 | Copilot | `copilot -p {prompt} --output-format json --allow-all-tools …` | Copilot JSON events, including AI credits |
 | Copilot (own API) | the same, with a Model API set | Copilot JSON events |
 | OpenCode | `opencode run --format json …` | OpenCode JSON events, including cost |
@@ -150,9 +143,9 @@ Gemini and Cursor have no effort setting, so they get no effort. A custom CLI ge
 
 Pick an agent and model for each kind of task, and Claude hands that work to them. For example, implementation goes to Codex, code review to Copilot on Claude Opus, research to Antigravity on Gemini, and UI design to a Claude subagent.
 
-Set it up under ⚙ Settings → **Task routing**. Each kind of task has a card: its name and what it covers, a **Remove** button, and under them **Agent**, **Model** and **Effort** side by side. On a narrow pane the three wrap onto more lines.
+Set it up under ⚙ Settings → **Task routing**. Each kind of task has a card: its name and what it covers, **Edit** and **Remove** buttons, and under them **Agent**, **Model** and **Effort** side by side. On a narrow pane the three wrap onto more lines.
 
-- The cards start with **implement**, **review**, **research**, **image** and **ui**. Add your own at the bottom: type a name, for example `tests` or `docs`, and press **Add** (or Enter). **Remove** the ones you don't need.
+- The cards start with **implement**, **review**, **research**, **image** and **ui**. Add your own at the bottom: type a name, for example `3D design and implementation`, and under it **When to use it**: what the task covers, for example `3D models, scenes and shaders`. Then press **Add**. Claude reads that description in the routing note to decide which work belongs to the task, so a task without one gives Claude only its name to go on. **Edit** on a card changes its name or description later, the built-in ones too; the agent, model, effort and fallbacks stay. **Remove** the ones you don't need.
 - For each task, pick the **Agent**: any harness, the built-in **Codex**, or a **Claude subagent**. Then pick its **Model**, or leave it at the agent's default:
   - a harness offers the models its CLI reports, by name (for example `Gemini 4 Neon (High)`), with the model's id in a dim line under the field. For harnesses with more than 64 models, the card shows the same provider groups and **Search models** box as the harness edit form. agent-deck asks the CLI again when you pick the harness and when you open Settings (at most every ten minutes), and **↻** at the end of the Model field asks right away;
   - Codex offers the models of the Codex CLI it starts;

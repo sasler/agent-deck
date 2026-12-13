@@ -64,6 +64,7 @@ import {
   routingContext,
   routingNote,
   taskHint,
+  cleanTaskHint,
   taskSlug,
   PARSERS,
   PRESETS,
@@ -91,6 +92,7 @@ import {
   type CopilotRunOptions,
   pickCodex,
   slugId,
+  storedHarnesses,
   type CodexCandidate,
   type CodexFind,
   withFusion,
@@ -137,6 +139,10 @@ const viewAtom = atom({ plugin: 'agent-deck', key: 'harnessView' } as const, { m
 const settingsSectionAtom = atom({ plugin: 'agent-deck', key: 'settingsSection' } as const, 'harnesses' as SettingsSection)
 const settingsInlineAtom = atom({ plugin: 'agent-deck', key: 'settingsInline' } as const, false)
 const taskDraftAtom = atom({ plugin: 'agent-deck', key: 'taskDraft' } as const, '')
+const taskHintDraftAtom = atom({ plugin: 'agent-deck', key: 'taskHintDraft' } as const, '')
+/** The task card open for editing (`task` empty when none), with its name and description as typed. */
+const NO_TASK_EDIT = { task: '', name: '', hint: '' }
+const taskEditAtom = atom({ plugin: 'agent-deck', key: 'taskEdit' } as const, NO_TASK_EDIT)
 const routeTypingAtom = atom({ plugin: 'agent-deck', key: 'routeTyping' } as const, [] as string[])
 const modelPickerAtom = atom({ plugin: 'agent-deck', key: 'modelPicker' } as const, {} as Record<string, { group?: string[]; filter?: string }>)
 const foundAtom = atom({ plugin: 'agent-deck', key: 'found' } as const, {} as Record<string, boolean>)
@@ -1593,16 +1599,18 @@ async function saveHarnesses($: $T, list: Harness[]) {
 
 /** The stored harnesses; on first use, the presets whose CLI is installed. */
 async function loadHarnesses($: $T) {
-  const stored = storedHarnesses(await $.store.get(KEY_HARNESSES))
+  const raw = await $.store.get(KEY_HARNESSES)
+  const stored = storedHarnesses(raw)
   if (stored) {
     harnessList = stored
+    if (Array.isArray(raw) && stored.length !== raw.length) await $.store.set(KEY_HARNESSES, stored)
     await update($, harnessesAtom, () => harnessList)
     await registerAgentTools($)
     void detectHarnesses($, harnessList)
     return
   }
-  // Codex has its own built-in mode; Claude Code, Custom and the own-API Copilot are added by hand.
-  const candidates = PRESETS.filter(p => !['custom', 'claude-cli', 'codex-cli', 'copilot-api'].includes(p.id)).map(p => fromPreset(p))
+  // Claude Code, Custom and the own-API Copilot are added by hand.
+  const candidates = PRESETS.filter(p => !['custom', 'claude-cli', 'copilot-api'].includes(p.id)).map(p => fromPreset(p))
   const found = await detectHarnesses($, candidates)
   await saveHarnesses($, candidates.filter(h => found[h.id]))
 }
@@ -1813,9 +1821,7 @@ const launchHarnessRun = async ($: $T, h: Harness, input: AgentRunInput): Promis
   }
   const dir = `${root}/${id}`
   const command = harnessCommand(h, { ...input, session: input.resume, cwd, usageFile: `${dir}/usage.json` })
-  // A Codex harness left at the bare `codex` command starts the newest Codex found, like the codex tool.
-  const program = h.preset === 'codex-cli' && h.command === 'codex' ? ((await findCodex($).catch(() => undefined))?.chosen?.path ?? h.command) : h.command
-  const argv = [program, ...command.args]
+  const argv = [h.command, ...command.args]
   await $.fs.write(`${dir}/prompt.txt`, input.prompt)
   await $.fs.write(`${dir}/meta.json`, JSON.stringify(meta, null, 2))
   const isolateProvider = h.parser === 'copilot' && !!h.provider?.baseUrl.trim()
@@ -1920,9 +1926,6 @@ async function loadRoutingSetting($: $T) {
   routing = loadRouting(await $.store.get(KEY_ROUTING))
   await update($, routingAtom, () => routing)
 }
-
-const storedHarnesses = (stored: unknown): Harness[] | undefined =>
-  Array.isArray(stored) ? (stored as Harness[]).map(h => (h.models ? { ...h, models: withFusion(h, h.models) } : h)) : undefined
 
 /**
  * Reads task routing, the harnesses and the Codex switch again from the store, where every
@@ -2945,7 +2948,7 @@ const meterReadings = (list: readonly AgentCard[], hs: readonly Harness[], lim: 
   const used = new Set<MeterProvider>(['claude'])
   for (const c of list) {
     const h = hs.find(x => x.id === c.harness)
-    if (c.provider === 'codex' || h?.preset === 'codex-cli') used.add('codex')
+    if (c.provider === 'codex') used.add('codex')
     if (h && (h.preset === 'copilot' || h.parser === 'copilot') && !isByokHarness(h)) used.add('copilot')
     if (h?.parser === 'antigravity') used.add('antigravity')
   }
@@ -2997,6 +3000,8 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const meters = await read($, metersAtom)
   const routingState = await read($, routingAtom)
   const taskDraft = await read($, taskDraftAtom)
+  const taskHintDraft = await read($, taskHintDraftAtom)
+  const taskEdit = await read($, taskEditAtom)
   const routeTyping = await read($, routeTypingAtom)
   const modelPicker = await read($, modelPickerAtom)
   const { hasReading } = meterReadings(list, hs, lim, isCodexOn)
@@ -3563,12 +3568,104 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       routes: routingState.routes.map(r => {
         if (r.task !== task) return r
         const next = fn([...(r.fallbacks ?? [])])
-        return next.length ? { ...r, fallbacks: next } : { task: r.task, target: r.target, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) }
+        if (next.length) return { ...r, fallbacks: next }
+        const { fallbacks: _drop, ...rest } = r
+        return rest
       }),
     })
 
   const setRouteTyping = (typingKey: string, on: boolean) =>
     update($, routeTypingAtom, cur => (on ? (cur.includes(typingKey) ? cur : [...cur, typingKey]) : cur.filter(t => t !== typingKey)))
+
+  /** A description as stored for `task`: none when empty or the same as the built-in one, so the default keeps applying. */
+  const hintToStore = (task: string, text: string) => {
+    const clean = cleanTaskHint(text)
+    return clean && clean !== DEFAULT_TASKS.find(t => t.task === task)?.hint ? clean : undefined
+  }
+
+  /** Why a typed task name can't be saved: empty, or taken by another task (`current` is the task being renamed). */
+  const taskNameProblem = (name: string, current?: string) => {
+    const task = taskSlug(name)
+    if (!task) return name.trim() ? 'Use letters or numbers in the name.' : 'Give the task a name.'
+    if (task !== current && routingState.routes.some(r => r.task === task)) return `There is already a task called ${task}.`
+    return undefined
+  }
+
+  /** How Claude will see a typed name, when that differs from what was typed. */
+  const taskSlugNote = (name: string) => {
+    const task = taskSlug(name)
+    return task && task !== name.trim() ? `Claude sees it as ${task}.` : undefined
+  }
+
+  const startTaskEdit = (r: TaskRoute) => update($, taskEditAtom, () => ({ task: r.task, name: r.task, hint: taskHint(r.task, r.hint) ?? '' }))
+  const cancelTaskEdit = () => update($, taskEditAtom, () => NO_TASK_EDIT)
+
+  /** Saves a card's new name and description, keeping its agent, model, effort and fallbacks. */
+  const saveTaskEdit = async (r: TaskRoute, draft: { name: string; hint: string }) => {
+    if (taskNameProblem(draft.name, r.task)) return
+    const task = taskSlug(draft.name)
+    const hint = hintToStore(task, draft.hint)
+    const { task: _task, hint: _hint, ...rest } = r
+    const next: TaskRoute = { task, ...(hint ? { hint } : {}), ...rest }
+    if (task !== r.task) {
+      // The card's UI state is keyed by its old name: let it go.
+      const pickers = new Set([`r-${r.task}`, ...(r.fallbacks ?? []).map((fb, i) => `rf-${r.task}-${fb.id ?? `i${i}`}`)])
+      await update($, routeTypingAtom, cur => cur.filter(k => k !== r.task && !k.startsWith(`rf:${r.task}:`)))
+      await update($, modelPickerAtom, cur => Object.fromEntries(Object.entries(cur).filter(([k]) => !pickers.has(k))))
+    }
+    await saveRouting($, { ...routingState, routes: routingState.routes.map(x => (x.task === r.task ? next : x)) })
+    await cancelTaskEdit()
+  }
+
+  /** A task's Name and "When to use it" fields, for adding a task and for editing one. */
+  const taskFields = (opts: {
+    nameKey: string
+    hintKey: string
+    name: string
+    hint: string
+    submitLabel: string
+    nameNote?: string
+    problem?: string
+    onName: (v: string) => void
+    onHint: (v: string) => void
+    onSubmit: (draft: { name: string; hint: string }) => void
+  }) =>
+    Input && (
+      <Box flexDirection="column">
+        <Text dimColor>Name</Text>
+        <Input
+          key={opts.nameKey}
+          value={opts.name}
+          placeholder="e.g. 3D design and implementation"
+          submitLabel={opts.submitLabel}
+          onInput={v => opts.onName(v)}
+          onSubmit={v => opts.onSubmit({ name: v, hint: opts.hint })}
+        />
+        {opts.problem ? (
+          <Text color="warning" wrap="wrap">
+            {opts.problem}
+          </Text>
+        ) : (
+          opts.nameNote && (
+            <Text dimColor wrap="wrap">
+              {opts.nameNote}
+            </Text>
+          )
+        )}
+        <Box marginTop={1}>
+          <Text dimColor>When to use it</Text>
+        </Box>
+        <Input
+          key={opts.hintKey}
+          rows={3}
+          value={opts.hint}
+          placeholder="e.g. 3D models, scenes and shaders: modelling, texturing and the code that uses them"
+          submitLabel={opts.submitLabel}
+          onInput={v => opts.onHint(v)}
+          onSubmit={v => opts.onSubmit({ name: opts.name, hint: v })}
+        />
+      </Box>
+    )
 
   const targetOptionsFor = (selectedTarget: string) => [
     { value: '', label: 'Not set' },
@@ -3710,32 +3807,62 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
 
   const routeCard = (r: TaskRoute) => {
     const problem = routeProblem(r, hs, isCodexOn)
-    const hint = taskHint(r.task)
+    const hint = taskHint(r.task, r.hint)
+    const isEditing = !!Input && taskEdit.task === r.task
     const targets = targetOptionsFor(r.target)
     const fallbacks = r.fallbacks ?? []
     const formatPick = (p: RouteTarget) =>
       `${targetName(p.target)}${p.model ? ` · ${p.model}` : ''}${p.effort ? ` · effort ${effortLabel(p.effort)}` : ''}`
     return (
       <Box key={`r-${r.task}`} {...CARD}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-          <Box flexDirection="row" columnGap={1} flexShrink={1} minWidth={0} overflow="hidden">
-            <Text bold>{r.task}</Text>
-            {hint && (
-              <Text dimColor wrap="truncate-end">
-                {hint}
-              </Text>
-            )}
+        {isEditing ? (
+          <Box key={`r-edit-form-${r.task}`} flexDirection="column">
+            {taskFields({
+              nameKey: `r-edit-name-${r.task}`,
+              hintKey: `r-edit-hint-${r.task}`,
+              name: taskEdit.name,
+              hint: taskEdit.hint,
+              submitLabel: 'save',
+              problem: taskNameProblem(taskEdit.name, r.task),
+              nameNote: taskSlugNote(taskEdit.name),
+              onName: v => void update($, taskEditAtom, cur => ({ ...cur, name: v })),
+              onHint: v => void update($, taskEditAtom, cur => ({ ...cur, hint: v })),
+              onSubmit: draft => void saveTaskEdit(r, draft),
+            })}
+            <Text dimColor wrap="wrap">
+              Claude reads this to decide which work goes here. Clear it to use the built-in description, where there is one.
+            </Text>
+            <Box flexDirection="row" justifyContent="flex-end" columnGap={1}>
+              <Button key={`r-edit-cancel-${r.task}`} label="Cancel" plain dimColor onPress={() => void cancelTaskEdit()} />
+              <Button key={`r-edit-save-${r.task}`} label="Save" variant="primary" onPress={() => void saveTaskEdit(r, taskEdit)} />
+            </Box>
           </Box>
-          {Select && (
-            <Button
-              key={`r-remove-${r.task}`}
-              label="Remove"
-              plain
-              dimColor
-              onPress={() => void saveRouting($, { ...routingState, routes: routingState.routes.filter(x => x.task !== r.task) })}
-            />
-          )}
-        </Box>
+        ) : (
+          <Box flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+              <Box flexShrink={1} minWidth={0}>
+                <Text bold wrap="truncate-end">
+                  {r.task}
+                </Text>
+              </Box>
+              <Box flexDirection="row" columnGap={1} flexShrink={0}>
+                {Input && <Button key={`r-edit-${r.task}`} label="Edit" plain dimColor onPress={() => void startTaskEdit(r)} />}
+                {Select && (
+                  <Button
+                    key={`r-remove-${r.task}`}
+                    label="Remove"
+                    plain
+                    dimColor
+                    onPress={() => void saveRouting($, { ...routingState, routes: routingState.routes.filter(x => x.task !== r.task) })}
+                  />
+                )}
+              </Box>
+            </Box>
+            <Text dimColor wrap="wrap">
+              {hint ?? 'No description yet: press Edit and say when to use it, so Claude knows which work goes here.'}
+            </Text>
+          </Box>
+        )}
         {Select ? (
           <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={0}>
             {fieldBox(
@@ -3885,10 +4012,13 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     )
   }
 
-  const addTask = (text: string) => {
-    const task = taskSlug(text)
-    if (!task || routingState.routes.some(r => r.task === task)) return
-    void saveRouting($, { ...routingState, routes: [...routingState.routes, { task, target: '' }] }).then(() => update($, taskDraftAtom, () => ''))
+  const addTask = (draft: { name: string; hint: string }) => {
+    if (taskNameProblem(draft.name)) return
+    const task = taskSlug(draft.name)
+    const hint = hintToStore(task, draft.hint)
+    void saveRouting($, { ...routingState, routes: [...routingState.routes, { task, ...(hint ? { hint } : {}), target: '' }] })
+      .then(() => update($, taskDraftAtom, () => ''))
+      .then(() => update($, taskHintDraftAtom, () => ''))
   }
 
   const routingSection = () => {
@@ -3927,18 +4057,26 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         {routingState.routes.map(routeCard)}
         {routingState.routes.length === 0 && <Text dimColor>No tasks yet.</Text>}
         {Input && (
-          <Box flexDirection="row" columnGap={1} alignItems="center">
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Input
-                key="r-add"
-                value={taskDraft}
-                placeholder="Add a task, for example tests or docs"
-                submitLabel="add"
-                onInput={v => void update($, taskDraftAtom, () => v)}
-                onSubmit={v => addTask(v)}
-              />
+          <Box key="r-add-form" {...CARD}>
+            <Text bold>Add a task</Text>
+            <Text dimColor wrap="wrap">
+              Name a kind of work and say when to use it. Claude reads the description to decide which work goes to this task.
+            </Text>
+            {taskFields({
+              nameKey: 'r-add',
+              hintKey: 'r-add-hint',
+              name: taskDraft,
+              hint: taskHintDraft,
+              submitLabel: 'add',
+              problem: taskDraft.trim() ? taskNameProblem(taskDraft) : undefined,
+              nameNote: taskSlugNote(taskDraft),
+              onName: v => void update($, taskDraftAtom, () => v),
+              onHint: v => void update($, taskHintDraftAtom, () => v),
+              onSubmit: draft => addTask(draft),
+            })}
+            <Box flexDirection="row" justifyContent="flex-end">
+              <Button key="r-add-button" label="Add" onPress={() => addTask({ name: taskDraft, hint: taskHintDraft })} />
             </Box>
-            <Button key="r-add-button" label="Add" onPress={() => addTask(taskDraft)} />
           </Box>
         )}
         {Select && missing.length > 0 && (
@@ -4027,28 +4165,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     </Box>
   )
 
-  // ---- Codex: built in, a custom harness, or off; and which CLI runs start with ----
-
-  const codexHarnesses = hs.filter(x => x.preset === 'codex-cli')
-  const codexMode = isCodexOn ? 'builtin' : codexHarnesses.some(x => x.isEnabled) ? 'custom' : 'off'
-
-  const pickCodexMode = async (mode: string) => {
-    if (mode === 'builtin' || mode === 'off') {
-      if (codexHarnesses.some(x => x.isEnabled)) {
-        await saveHarnesses($, hs.map(x => (x.preset === 'codex-cli' ? { ...x, isEnabled: false } : x)))
-      }
-      await setCodexEnabled($, mode === 'builtin')
-      return
-    }
-    await setCodexEnabled($, false)
-    const existing = codexHarnesses[0]
-    if (existing) {
-      await saveHarnesses($, hs.map(x => (x.id === existing.id ? { ...x, isEnabled: true } : x)))
-      return openEdit({ ...existing, isEnabled: true }, existing.id)
-    }
-    const preset = PRESETS.find(x => x.id === 'codex-cli')
-    if (preset) return openEdit(fromPreset(preset, hs.map(x => x.id)))
-  }
+  // ---- Codex: on or off, and which CLI runs start with ----
 
   /** Which Codex CLI runs start with: the newest found, or a path set here or in CODEX_PATH. */
   const codexBinSection = () => {
@@ -4121,29 +4238,21 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         Edit <Text color={CODEX_ACCENT}>● Codex</Text>
       </Text>
       <Text dimColor wrap="wrap">
-        How Codex runs, and which Codex CLI it starts.
+        Turn the built-in Codex on or off, and pick which Codex CLI it starts.
       </Text>
       <Box {...CARD}>
-        {Select && (
-          <Select
-            key="cx-mode"
-            label="Runs as"
-            options={[
-              { value: 'builtin', label: 'Built in' },
-              { value: 'custom', label: 'Custom harness' },
-              { value: 'off', label: 'Off' },
-            ]}
-            value={codexMode}
-            onSelect={v => void pickCodexMode(v)}
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+          <Text bold>Built-in Codex</Text>
+          <Button
+            key="cx-toggle"
+            label={isCodexOn ? 'On' : 'Off'}
+            variant={isCodexOn ? 'primary' : undefined}
+            onPress={() => void setCodexEnabled($, !isCodexOn)}
           />
-        )}
+        </Box>
         <Text dimColor wrap="wrap">
-          Built in: the codex tool (model, effort, sandbox, resume), a live card for every Codex run, also ones started in a
+          On: the codex tool (model, effort, sandbox, resume), a live card for every Codex run including ones started in a
           terminal or the Codex app, and Codex usage meters.
-        </Text>
-        <Text dimColor wrap="wrap">
-          Custom harness: Codex runs through agent_run like the other harnesses, with a command and arguments you edit.
-          Only its own runs get cards, and there are no usage meters.
         </Text>
       </Box>
       <Box {...CARD}>{codexBinSection()}</Box>

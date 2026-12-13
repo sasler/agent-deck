@@ -9,12 +9,9 @@
 //           answers with availableModels
 //   lines   a command that prints one model per line (opencode models), optionally
 //           followed by a tab and its display name (agy models)
-//   codex   Codex's own cache, ~/.codex/models_cache.json
 //   api     the provider's /models endpoint (OpenAI-compatible, Azure or Anthropic)
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 
 import { launchArgv, launchEnv } from './launch.mjs'
 
@@ -122,13 +119,6 @@ const fromLines = () =>
     })
   })
 
-const fromCodex = () => {
-  const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.codex', 'models_cache.json'), 'utf8'))
-  return (j.models ?? [])
-    .filter(m => m.visibility === undefined || m.visibility === 'list')
-    .map(m => ({ id: m.slug, name: m.display_name !== m.slug ? m.display_name : undefined }))
-}
-
 const fromApi = async () => {
   const p = spec.provider
   const base = p.baseUrl.replace(/\/+$/, '')
@@ -158,7 +148,7 @@ const fromApi = async () => {
     .filter(m => typeof m.id === 'string' && m.id)
 }
 
-const SOURCES = { acp: fromAcp, lines: fromLines, codex: fromCodex, api: fromApi }
+const SOURCES = { acp: fromAcp, lines: fromLines, api: fromApi }
 
 try {
   const fn = SOURCES[spec.source]

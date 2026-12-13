@@ -64,7 +64,8 @@ export type RouteFallback = RouteTarget & { id?: string }
  * `fallbacks` are tried in order when the primary's usage limit is at or above `fallbackAt`
  * or the primary is unavailable.
  */
-export type TaskRoute = RouteTarget & { task: string; fallbacks?: RouteFallback[] }
+/** One kind of task: its name, what it covers (told to Claude so it knows when to use it), its agent and its fallbacks. */
+export type TaskRoute = RouteTarget & { task: string; hint?: string; fallbacks?: RouteFallback[] }
 
 /** Task routing: the table, whether Claude is told to follow it, and the usage-limit threshold for fallbacks. */
 export type Routing = { isOn: boolean; routes: TaskRoute[]; fallbackAt?: number }
@@ -281,6 +282,10 @@ declare module 'claude-code' {
       settingsInline: boolean
       /** What is typed in Task routing's Add a task field. */
       taskDraft: string
+      /** What is typed in Task routing's "When to use it" field for a new task. */
+      taskHintDraft: string
+      /** The task card being edited (`task` empty when none), with its name and description as typed. */
+      taskEdit: { task: string; name: string; hint: string }
       /** Task names whose routing Model field is typing a custom id via Other…. */
       routeTyping: string[]
       /** Model picker group path and search text, keyed `h` for the edit view and `r-<task>` for routing cards. */

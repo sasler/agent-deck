@@ -9,15 +9,6 @@ export type Preset = Omit<Harness, 'isEnabled' | 'preset'> & { note: string }
 /** CLIs agent-deck knows how to read. Each one's args run it headless, printing JSON events. */
 export const PRESETS: Preset[] = [
   {
-    id: 'codex-cli',
-    name: 'Codex',
-    color: '#10A37F',
-    command: 'codex',
-    args: 'exec --json --skip-git-repo-check --model {model} {prompt}',
-    parser: 'codex',
-    note: 'OpenAI Codex CLI as a plain harness. Resuming a conversation and the usage meters need the built-in Codex.',
-  },
-  {
     id: 'copilot',
     name: 'Copilot',
     color: '#8957E5',
@@ -97,7 +88,6 @@ export const PRESETS: Preset[] = [
 ]
 
 export const PARSERS: { value: HarnessParser; label: string }[] = [
-  { value: 'codex', label: 'Codex exec JSON' },
   { value: 'copilot', label: 'Copilot JSON' },
   { value: 'opencode', label: 'OpenCode JSON' },
   { value: 'gemini', label: 'Gemini stream-json' },
@@ -653,7 +643,7 @@ const routeChoice = (m: HarnessModel): RouteModelChoice => {
 
 /** What bin/models.mjs is asked to do; the env and provider can hold a key, so it goes through a file it deletes. */
 export type ModelQuery = {
-  source: 'acp' | 'lines' | 'codex' | 'api'
+  source: 'acp' | 'lines' | 'api'
   command?: string
   args?: string[]
   env?: Record<string, string>
@@ -669,8 +659,6 @@ export const modelQuery = (h: Harness): { models: HarnessModel[] } | { query: Mo
     case 'opencode':
     case 'antigravity':
       return { query: { source: 'lines', command: h.command, args: ['models'] } }
-    case 'codex':
-      return { query: { source: 'codex' } }
     case 'claude':
       return { models: CLAUDE_MODELS }
     default:
@@ -703,6 +691,14 @@ export const withFusion = (h: Pick<Harness, 'parser' | 'provider'>, models: Harn
     ? [{ id: 'auto', name: 'Auto', note: 'picks a model per prompt' }, ...COPILOT_FUSION, ...models.filter(m => m.id !== 'auto' && !COPILOT_FUSION.some(f => f.id === m.id))]
     : models
 
+/** Reads stored harnesses, dropping removed codex-cli / Codex exec JSON entries and refreshing Copilot Fusion choices. */
+export const storedHarnesses = (stored: unknown): Harness[] | undefined =>
+  Array.isArray(stored)
+    ? (stored as Harness[])
+        .filter(h => h && h.preset !== 'codex-cli' && h.parser !== 'codex')
+        .map(h => (h.models ? { ...h, models: withFusion(h, h.models) } : h))
+    : undefined
+
 export const modelLabel = (m: HarnessModel) => [m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id, m.note].filter(Boolean).join(' · ')
 
 /** A model's name as the model pickers show it: the name its list gives, else the id. */
@@ -722,15 +718,14 @@ export const cardModelName = (c: Pick<AgentCard, 'provider' | 'harness' | 'model
 
 /**
  * How each CLI takes a reasoning effort, as its --help gives it. Copilot: --reasoning-effort;
- * Claude Code and Antigravity: --effort; OpenCode: --variant (provider-specific); Codex exec:
- * -c model_reasoning_effort=. Gemini and Cursor have no such flag, so they are not listed.
+ * Claude Code and Antigravity: --effort; OpenCode: --variant (provider-specific).
+ * Gemini and Cursor have no such flag, so they are not listed.
  */
-const EFFORT_FLAGS: Partial<Record<HarnessParser, { flag: string; config?: string; levels: readonly string[] }>> = {
+const EFFORT_FLAGS: Partial<Record<HarnessParser, { flag: string; levels: readonly string[] }>> = {
   copilot: { flag: '--reasoning-effort', levels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
   claude: { flag: '--effort', levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   antigravity: { flag: '--effort', levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   opencode: { flag: '--variant', levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
-  codex: { flag: '-c', config: 'model_reasoning_effort', levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
 }
 
 /** The codex tool's efforts (its model_reasoning_effort). */
@@ -763,18 +758,12 @@ export const effortLabel = (level: string): string => EFFORT_LABELS[level] ?? (l
 const placeEffort = (args: string[], parser: HarnessParser, effort: string, prompt: string) => {
   const how = EFFORT_FLAGS[parser]
   if (!how) return
-  if (how.config) {
-    const key = `${how.config}=`
-    for (let i = args.length - 1; i >= 0; i--) {
-      if ((args[i] === '-c' || args[i] === '--config') && args[i + 1]?.startsWith(key)) args.splice(i, 2)
-      else if (args[i]?.startsWith(`--config=${key}`)) args.splice(i, 1)
-    }
-  } else removeArg(args, how.flag)
+  removeArg(args, how.flag)
   let at = args.findIndex(a => a.includes(prompt))
   // Go and other parsers stop at the first word that is not a flag, so the effort goes before the prompt.
   if (at < 0) at = args.length
   else if (at > 0 && args[at - 1]!.startsWith('-') && !args[at - 1]!.includes('=')) at--
-  args.splice(at, 0, how.flag, how.config ? `${how.config}=${effort}` : effort)
+  args.splice(at, 0, how.flag, effort)
 }
 
 // ---------- arguments ----------
@@ -1915,7 +1904,19 @@ export const DEFAULT_ROUTING: Routing = { isOn: false, routes: DEFAULT_TASKS.map
 export const DEFAULT_FALLBACK_AT = 90
 export const FALLBACK_AT_OPTIONS: readonly number[] = [80, 90, 95]
 
-export const taskHint = (task: string) => DEFAULT_TASKS.find(t => t.task === task)?.hint
+/** The longest description a task keeps. */
+export const TASK_HINT_MAX = 500
+
+/** What a task covers: the person's own description, else the built-in one for a default task. */
+export const taskHint = (task: string, hint?: string): string | undefined =>
+  hint?.trim() || DEFAULT_TASKS.find(t => t.task === task)?.hint
+
+/** A description as stored: one line of plain text, trimmed and capped; undefined when empty. */
+export const cleanTaskHint = (hint: unknown): string | undefined => {
+  if (typeof hint !== 'string') return undefined
+  const one = hint.replace(/\s+/g, ' ').trim().slice(0, TASK_HINT_MAX).trim()
+  return one || undefined
+}
 
 /** A task name as Claude passes it: lowercase words joined by dashes. */
 export const taskSlug = (name: string): string => slugId(name)
@@ -1968,8 +1969,10 @@ export const loadRouting = (stored: unknown): Routing => {
     const fallbacks = Array.isArray(r.fallbacks)
       ? r.fallbacks.map(item => cleanRouteFallback(item, usedFbIds)).filter((f): f is RouteFallback => !!f)
       : []
+    const hint = cleanTaskHint(r.hint)
     routes.push({
       task,
+      ...(hint ? { hint } : {}),
       target: typeof r.target === 'string' ? r.target : '',
       ...(str(r.model) ? { model: r.model as string } : {}),
       ...(str(r.effort) ? { effort: r.effort as string } : {}),
@@ -2008,6 +2011,8 @@ export type RoutedTask = (
   | { kind: 'codex'; task: string; model?: string; effort?: string }
   | { kind: 'claude'; task: string; model?: string; effort?: string }
 ) & {
+  /** The person's description of the task, when they wrote one. */
+  hint?: string
   fallbackFrom?: RouteFallbackFrom
   nearLimit?: RouteNearLimit
 }
@@ -2053,7 +2058,6 @@ export const routeMeterProvider = (
   const h = harnesses.find(x => x.id === target)
   if (!h) return undefined
   const hasByok = isByokHarness(h)
-  if (h.preset === 'codex-cli' || h.parser === 'codex') return { provider: 'codex' }
   if (h.preset === 'claude-cli' || h.parser === 'claude') return hasByok ? undefined : { provider: 'claude' }
   if (h.preset === 'copilot' || h.parser === 'copilot') return hasByok ? undefined : { provider: 'copilot' }
   if (h.preset === 'antigravity' || h.parser === 'antigravity') {
@@ -2184,7 +2188,7 @@ export const effectiveRoutes = (
   const out: RoutedTask[] = []
   for (const r of routing.routes) {
     const resolved = effectiveRouteFor(r, harnesses, isCodexOn, limits, now, threshold)
-    if (resolved) out.push(resolved)
+    if (resolved) out.push(r.hint ? { ...resolved, hint: r.hint } : resolved)
   }
   return out
 }
@@ -2195,7 +2199,8 @@ export const routedTasks = (routing: Routing, harnesses: readonly Harness[], isC
   const out: RoutedTask[] = []
   for (const r of routing.routes) {
     if (!r.target || routeProblem(r, harnesses, isCodexOn)) continue
-    out.push(toRoutedTask(r.task, r, harnesses))
+    const routed = toRoutedTask(r.task, r, harnesses)
+    out.push(r.hint ? { ...routed, hint: r.hint } : routed)
   }
   return out
 }
@@ -2217,7 +2222,7 @@ const fallbackNoteReason = (from: RouteFallbackFrom): string =>
       : `${from.name} is unavailable`
 
 const routeLine = (r: RoutedTask): string => {
-  const hint = taskHint(r.task)
+  const hint = taskHint(r.task, r.hint)
   const what = `${r.task}${hint ? ` (${hint})` : ''}`
   const picks = `${r.model ? `, model ${r.model}` : ''}${r.effort ? `, effort ${r.effort}` : ''}`
   const base =

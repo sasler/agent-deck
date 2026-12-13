@@ -24,7 +24,7 @@ import {
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
-import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
+import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
 
 test('builds codex exec arguments for new and resumed runs', async () => {
@@ -730,7 +730,8 @@ test('each harness has a way to list its models', () => {
   const of = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
   expect(modelQuery(of('copilot'))).toEqual({ query: { source: 'acp', command: 'copilot' } })
   expect(modelQuery(of('opencode'))).toEqual({ query: { source: 'lines', command: 'opencode', args: ['models'] } })
-  expect(modelQuery(of('codex-cli'))).toEqual({ query: { source: 'codex' } })
+  expect(PRESETS.some(p => p.id === 'codex-cli')).toBe(false)
+  expect(PARSERS.some(p => p.value === 'codex')).toBe(false)
   expect('models' in (modelQuery(of('claude-cli')) ?? {})).toBe(true)
   expect(modelQuery(of('antigravity'))).toEqual({ query: { source: 'lines', command: 'agy', args: ['models'] } })
   expect(modelQuery(of('gemini'))).toBeUndefined()
@@ -1144,7 +1145,7 @@ test('codex exec JSON events fill a card', () => {
   expect(final).toBe('All good.')
 })
 
-test('the built-in Codex switches off, or becomes a custom harness', async ($, on) => {
+test('the built-in Codex toggles on and off from the harness row and Codex settings view', async ($, on) => {
   mock.clock(on)
   mock.store(on, { harnesses: [] })
   on('session.id', () => ({ value: 'sid-1' }))
@@ -1158,31 +1159,105 @@ test('the built-in Codex switches off, or becomes a custom harness', async ($, o
   })
   await ui.press({ key: 'h-open' } as never)
   await ui.redraw()
+  // The "Add a harness" preset picker no longer offers Codex.
+  const addSelect = (await ui.find({ key: 'h-add' })) as { props?: { options?: { value: string; label: string }[] } } | undefined
+  expect(addSelect?.props?.options?.length).toBeGreaterThan(0)
+  expect(addSelect?.props?.options?.some(o => o.value === 'codex-cli' || o.label === 'Codex')).toBe(false)
   // The mount runs no session.start: the switch starts at its default, off.
   expect(await ui.find({ text: /^off$/ })).toBeDefined()
   await ui.press({ key: 'cx-toggle' } as never)
   await ui.redraw()
   expect(await ui.find({ text: /live view of every Codex run/ })).toBeDefined()
+  // Opening the Codex view shows a single On/Off toggle (no Custom harness mode).
   await ui.press({ key: 'cx-edit' } as never)
   await ui.redraw()
   expect(await ui.find({ text: /Edit ● Codex/ })).toBeDefined()
   expect(await ui.find({ key: 's-tab-harnesses' })).toBeUndefined()
+  expect(await ui.find({ key: 'cx-mode' })).toBeUndefined()
+  expect(await ui.find({ text: /Custom harness/ })).toBeUndefined()
   expect(await ui.find({ key: 'cx-find' })).toBeDefined()
   expect(await ui.find({ key: 'cx-update' })).toBeDefined()
-  await ui.select({ key: 'cx-mode', value: 'custom' })
+  expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'cx-toggle' && (b as { text?: string }).text === 'On')).toBe(true)
+  // Toggling Off inside the Codex view turns the built-in Codex off.
+  await ui.press({ key: 'cx-toggle' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /exec --json --skip-git-repo-check/ })).toBeDefined()
-  await ui.press({ key: 'h-save' } as never)
+  expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'cx-toggle' && (b as { text?: string }).text === 'Off')).toBe(true)
+  await ui.press({ key: 'cx-done' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /codex · Codex exec JSON/ })).toBeDefined()
+  expect(await ui.find({ text: /^off$/ })).toBeDefined()
+  // Toggling back On from inside the Codex view turns it back on.
   await ui.press({ key: 'cx-edit' } as never)
   await ui.redraw()
-  await ui.select({ key: 'cx-mode', value: 'builtin' })
+  await ui.press({ key: 'cx-toggle' } as never)
   await ui.redraw()
+  expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'cx-toggle' && (b as { text?: string }).text === 'On')).toBe(true)
   await ui.press({ key: 'cx-done' } as never)
   await ui.redraw()
   expect(await ui.find({ text: /live view of every Codex run/ })).toBeDefined()
-  expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string }).key === 'h-toggle-codex-cli' && (b as { text?: string }).text === 'Off')).toBe(true)
+  await ui.unmount()
+})
+
+test('stored codex-cli and codex-parser harnesses are dropped on load', async ($, on) => {
+  const copilot = fromPreset(PRESETS.find(p => p.id === 'copilot')!)
+  const legacyCodexCli = {
+    id: 'codex-cli',
+    name: 'Codex',
+    color: '#10A37F',
+    command: 'codex',
+    args: 'exec --json {prompt}',
+    parser: 'codex' as const,
+    isEnabled: true,
+    preset: 'codex-cli',
+  }
+  const legacyCodexParser = {
+    id: 'my-codex',
+    name: 'My Codex',
+    color: '#10A37F',
+    command: 'codex',
+    args: 'exec --json {prompt}',
+    parser: 'codex' as const,
+    isEnabled: true,
+  }
+  const cleaned = storedHarnesses([legacyCodexCli, legacyCodexParser, copilot])
+  expect(cleaned?.map(h => h.id)).toEqual(['copilot'])
+  // A route pointing at a dropped codex-cli harness reports a plain missing-harness reason.
+  expect(routeProblem({ target: 'codex-cli' }, cleaned ?? [], true)).toBe('there is no harness "codex-cli"')
+
+  mock.clock(on)
+  mock.store(on, { harnesses: [legacyCodexCli, legacyCodexParser, copilot], 'codex-enabled': false })
+  on('session.id', () => ({ value: 'sid-drop' }))
+  on('session.cwd', () => ({ value: 'project' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', () => ({ value: undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  const registered: { name: string; inputSchema?: { properties?: { harness?: { enum?: string[] } } } }[] = []
+  on('tool.register', (_$, e, next) => {
+    registered.push(e as { name: string; inputSchema?: { properties?: { harness?: { enum?: string[] } } } })
+    return next(e)
+  })
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+
+  // agent_run only lists surviving harnesses, not the dropped codex-cli entries.
+  const agentRun = [...registered].reverse().find(t => t.name === 'agent_run')
+  expect(agentRun?.inputSchema?.properties?.harness?.enum).toEqual(['copilot'])
+
+  const ui = await $.ui.mount({
+    plugin: 'agent-deck',
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: 'agent-deck',
+    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
+  })
+  await ui.press({ key: 'h-open' } as never)
+  await ui.redraw()
+  expect(await ui.find({ key: 'h-copilot' })).toBeDefined()
+  expect(await ui.find({ key: 'h-codex-cli' })).toBeUndefined()
+  expect(await ui.find({ key: 'h-my-codex' })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -2100,7 +2175,6 @@ test('each CLI gets its own effort flag in front of the prompt, and only one it 
   expect(harnessArgs(preset('copilot'), { prompt: 'go', effort: 'xhigh' }).slice(0, 4)).toEqual(['--reasoning-effort', 'xhigh', '-p', 'go'])
   expect(harnessArgs(preset('claude-cli'), { prompt: 'go', effort: 'max' })).toEqual(['--effort', 'max', '-p', 'go', '--output-format', 'stream-json', '--verbose'])
   expect(harnessArgs(preset('opencode'), { prompt: 'go', effort: 'high' })).toEqual(['run', '--format', 'json', '--variant', 'high', 'go'])
-  expect(harnessArgs(preset('codex-cli'), { prompt: 'go', effort: 'low' })).toEqual(['exec', '--json', '-c', 'model_reasoning_effort=low', '--skip-git-repo-check', 'go'])
   // Gemini's CLI has none, and a level a CLI doesn't list is left out.
   expect(harnessArgs(preset('gemini'), { prompt: 'go', effort: 'high' })).toEqual(['-p', 'go', '--output-format', 'stream-json', '--yolo'])
   expect(harnessArgs(preset('claude-cli'), { prompt: 'go', effort: 'none' })).not.toContain('--effort')
@@ -4582,15 +4656,14 @@ test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRou
   const copilotByok = { ...fromPreset(PRESETS.find(p => p.id === 'copilot-api')!), provider: { type: 'openai' as const, baseUrl: 'https://example.com/v1' } }
   const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), model: 'gemini-4-neon-high' }
   const oc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), model: 'github-copilot/gpt-6' }
-  const codexCli = fromPreset(PRESETS.find(p => p.id === 'codex-cli')!)
   const claudeCli = fromPreset(PRESETS.find(p => p.id === 'claude-cli')!)
   const custom = { ...fromPreset(PRESETS.find(p => p.id === 'custom')!), command: 'mycli' }
-  const hs = [copilot, copilotByok, agy, oc, codexCli, claudeCli, custom]
+  const hs = [copilot, copilotByok, agy, oc, claudeCli, custom]
 
   // Provider mapping
   expect(routeMeterProvider('codex', undefined, hs)).toEqual({ provider: 'codex' })
   expect(routeMeterProvider('claude', undefined, hs)).toEqual({ provider: 'claude' })
-  expect(routeMeterProvider('codex-cli', undefined, hs)).toEqual({ provider: 'codex' })
+  expect(routeMeterProvider('codex-cli', undefined, hs)).toBeUndefined()
   expect(routeMeterProvider('claude-cli', undefined, hs)).toEqual({ provider: 'claude' })
   expect(routeMeterProvider('copilot', undefined, hs)).toEqual({ provider: 'copilot' })
   expect(routeMeterProvider('copilot-api', undefined, hs)).toBeUndefined()
@@ -5094,5 +5167,146 @@ test('review #13: removing first fallback preserves stable id of second fallback
   const saved = store.get('routing') as { routes: { task: string; fallbacks?: { id?: string; target: string; model?: string }[] }[] }
   expect(saved.routes.find(r => r.task === 'review')?.fallbacks).toEqual([{ id: 'fb2', target: 'opencode', model: 'openai/gpt-6' }])
   expect(saved.routes.find(r => r.task === 'review-fb-0')?.target).toBe('copilot')
+  await settings.unmount()
+})
+
+test('Task routing: a new task takes a name and a "When to use it" description, and Claude is told it', async ($, on) => {
+  mock.clock(on)
+  const store = memStore(on, { harnesses: [routedCopilot()], 'codex-enabled': false })
+  quietSession(on, 'sid-task-hint')
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  const settings = await mountSettings($, 60)
+  await settings.press({ key: 's-tab-routing' } as never)
+  await settings.redraw()
+  const hintField = (await settings.find({ key: 'r-add-hint' })) as { props?: { rows?: number } } | undefined
+  expect(hintField?.props?.rows).toBe(3)
+  await settings.input({ key: 'r-add', text: '3D design and implementation', kind: 'change' })
+  await settings.input({ key: 'r-add-hint', text: '3D models, scenes and shaders:\nmodelling and texturing', kind: 'change' })
+  await settings.redraw()
+  expect(await settings.find({ text: 'Claude sees it as 3d-design-and-implementation.' })).toBeDefined()
+  await settings.press({ key: 'r-add-button' } as never)
+  await settings.redraw()
+  const saved = store.get('routing') as { routes: { task: string; hint?: string; target: string }[] }
+  expect(saved.routes.find(r => r.task === '3d-design-and-implementation')).toEqual({
+    task: '3d-design-and-implementation',
+    hint: '3D models, scenes and shaders: modelling and texturing',
+    target: '',
+  })
+  expect(await settings.find({ text: '3D models, scenes and shaders: modelling and texturing' })).toBeDefined()
+  expect(((await settings.find({ key: 'r-add' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('')
+  expect(((await settings.find({ key: 'r-add-hint' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('')
+
+  // A name already taken is refused, and says so.
+  await settings.input({ key: 'r-add', text: 'Review', kind: 'change' })
+  await settings.redraw()
+  expect(await settings.find({ text: 'There is already a task called review.' })).toBeDefined()
+  await settings.press({ key: 'r-add-button' } as never)
+  expect((store.get('routing') as { routes: unknown[] }).routes).toHaveLength(saved.routes.length)
+  await settings.unmount()
+
+  const note = routingNote(routedTasks({ isOn: true, routes: [{ task: '3d-design-and-implementation', hint: '3D models and shaders', target: 'copilot' }] }, [routedCopilot()], false))!
+  expect(note).toMatch(/- 3d-design-and-implementation \(3D models and shaders\): agent_run with task "3d-design-and-implementation"/)
+})
+
+test('Task routing: Edit renames a task and changes its description, keeping its agent, model and fallbacks', async ($, on) => {
+  mock.clock(on)
+  const store = memStore(on, {
+    harnesses: [routedCopilot()],
+    'codex-enabled': false,
+    routing: {
+      isOn: true,
+      routes: [
+        { task: 'tests', hint: 'writing tests', target: 'copilot', model: 'gpt-6-luna', effort: 'high', fallbacks: [{ id: 'fb1', target: 'claude' }] },
+        { task: 'docs', target: '' },
+      ],
+    },
+  })
+  quietSession(on, 'sid-task-edit')
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  const settings = await mountSettings($, 60)
+  await settings.press({ key: 's-tab-routing' } as never)
+  await settings.redraw()
+  expect(await settings.find({ text: 'writing tests' })).toBeDefined()
+  await settings.press({ key: 'r-edit-tests' } as never)
+  await settings.redraw()
+  const nameField = (await settings.find({ key: 'r-edit-name-tests' })) as { props?: { value?: string } } | undefined
+  const hintField = (await settings.find({ key: 'r-edit-hint-tests' })) as { props?: { value?: string; rows?: number } } | undefined
+  expect(nameField?.props?.value).toBe('tests')
+  expect(hintField?.props?.value).toBe('writing tests')
+  expect(hintField?.props?.rows).toBe(3)
+
+  // An empty or taken name can't be saved.
+  await settings.input({ key: 'r-edit-name-tests', text: 'docs', kind: 'change' })
+  await settings.redraw()
+  expect(await settings.find({ text: 'There is already a task called docs.' })).toBeDefined()
+  await settings.press({ key: 'r-edit-save-tests' } as never)
+  expect((store.get('routing') as { routes: { task: string }[] }).routes.map(r => r.task)).toEqual(['tests', 'docs'])
+  await settings.input({ key: 'r-edit-name-tests', text: '  ', kind: 'change' })
+  await settings.redraw()
+  expect(await settings.find({ text: 'Give the task a name.' })).toBeDefined()
+
+  await settings.input({ key: 'r-edit-name-tests', text: 'Unit Tests', kind: 'change' })
+  await settings.input({ key: 'r-edit-hint-tests', text: 'writing and fixing unit tests', kind: 'change' })
+  await settings.redraw()
+  await settings.press({ key: 'r-edit-save-tests' } as never)
+  await settings.redraw()
+  const saved = store.get('routing') as { routes: unknown[] }
+  expect(saved.routes[0]).toEqual({
+    task: 'unit-tests',
+    hint: 'writing and fixing unit tests',
+    target: 'copilot',
+    model: 'gpt-6-luna',
+    effort: 'high',
+    fallbacks: [{ id: 'fb1', target: 'claude' }],
+  })
+  expect(await settings.find({ key: 'r-edit-name-tests' })).toBeUndefined()
+  expect(await settings.find({ key: 'r-target-unit-tests' })).toBeDefined()
+  expect(await settings.find({ text: 'writing and fixing unit tests' })).toBeDefined()
+
+  // Cancel leaves the task as it was.
+  await settings.press({ key: 'r-edit-docs' } as never)
+  await settings.redraw()
+  await settings.input({ key: 'r-edit-name-docs', text: 'manuals', kind: 'change' })
+  await settings.press({ key: 'r-edit-cancel-docs' } as never)
+  await settings.redraw()
+  expect(await settings.find({ key: 'r-edit-name-docs' })).toBeUndefined()
+  expect((store.get('routing') as { routes: { task: string }[] }).routes.map(r => r.task)).toEqual(['unit-tests', 'docs'])
+  await settings.unmount()
+})
+
+test('Task routing: editing a built-in task starts from its built-in description, and keeping it stores none', async ($, on) => {
+  mock.clock(on)
+  const store = memStore(on, { harnesses: [routedCopilot()], 'codex-enabled': false, routing: { isOn: false, routes: [{ task: 'review', target: 'copilot' }] } })
+  quietSession(on, 'sid-task-builtin')
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  const settings = await mountSettings($, 60)
+  await settings.press({ key: 's-tab-routing' } as never)
+  await settings.redraw()
+  await settings.press({ key: 'r-edit-review' } as never)
+  await settings.redraw()
+  const builtIn = 'reviewing a diff, branch or pull request'
+  expect(((await settings.find({ key: 'r-edit-hint-review' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe(builtIn)
+  await settings.input({ key: 'r-edit-hint-review', text: `  ${builtIn} `, kind: 'submit' })
+  await settings.redraw()
+  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', target: 'copilot' }])
+
+  // A different text is kept; clearing it goes back to the built-in one.
+  await settings.press({ key: 'r-edit-review' } as never)
+  await settings.redraw()
+  await settings.input({ key: 'r-edit-hint-review', text: 'reviewing pull requests for security', kind: 'submit' })
+  await settings.redraw()
+  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', hint: 'reviewing pull requests for security', target: 'copilot' }])
+  await settings.press({ key: 'r-edit-review' } as never)
+  await settings.redraw()
+  await settings.input({ key: 'r-edit-hint-review', text: '', kind: 'submit' })
+  await settings.redraw()
+  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', target: 'copilot' }])
+  expect(await settings.find({ text: builtIn })).toBeDefined()
   await settings.unmount()
 })
