@@ -30,6 +30,7 @@ import {
   toLimitWindows,
 } from '../hooks/register'
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
+import { CODEX_FIND_PRUNE_MS, RUN_PRUNE_AFTER_MS, RUN_PRUNE_INTERVAL_MS, RUN_PRUNE_MAX_PER_PASS, RUN_PRUNE_UNDELIVERED_MS, isCodexFindFileName, isRunFolderName, missingRunResultMessage, planRunPrune, runIdTimestamp, shouldRunPrune, type PruneChildEntry, type PruneFolderCandidate } from '../hooks/harness'
 import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
@@ -5835,6 +5836,9 @@ const makeFakeEngine = (opts: {
         if (text === undefined) throw new Error('not found')
         return text
       },
+      remove: async (p: string) => {
+        files.delete(norm(p))
+      },
     },
     process: {
       run: async (argv: string[]) => {
@@ -6451,4 +6455,426 @@ test('Settings harness card Update renders on mobile and in a narrow pane withou
     expect(await s.find({ key: 'h-toggle-copilot' })).toBeDefined()
     await s.unmount()
   }
+})
+
+test('planRunPrune decides run folders and codex-find files across all eligibility and safety rules', async () => {
+  const DAY = 86_400_000
+  const HOUR = 60 * 60_000
+  const now = Date.UTC(2026, 11, 13, 21, 0, 0)
+  const makeId = (ts: number, suffix: string) => `${ts.toString(36)}-${suffix}`
+  const file = (name: string, mtimeMs: number, extra: Partial<PruneChildEntry> = {}): PruneChildEntry => ({
+    name,
+    kind: 'file',
+    mtimeMs,
+    isLink: false,
+    ...extra,
+  })
+  const makeFolder = (
+    name: string,
+    mtimeMs: number,
+    opts: {
+      root?: 'runs' | 'harness-runs'
+      hasExit?: boolean
+      deliveredText?: string
+      hasDelivered?: boolean
+      pidText?: string
+      isPidAlive?: boolean
+      isLink?: boolean
+      kind?: 'file' | 'dir' | 'other'
+      extraChildren?: PruneChildEntry[]
+    } = {},
+  ): PruneFolderCandidate => {
+    const children: PruneChildEntry[] = [file('meta.json', mtimeMs), file('events.jsonl', mtimeMs)]
+    if (opts.hasExit !== false) children.push(file('exit.txt', mtimeMs))
+    if (opts.hasDelivered ?? opts.deliveredText !== undefined) children.push(file('delivered.txt', mtimeMs))
+    if (opts.pidText !== undefined) children.push(file('pid.txt', mtimeMs))
+    if (opts.extraChildren) children.push(...opts.extraChildren)
+    return {
+      root: opts.root ?? 'runs',
+      name,
+      kind: opts.kind ?? 'dir',
+      isLink: opts.isLink ?? false,
+      children,
+      deliveredText: opts.deliveredText,
+      pidText: opts.pidText,
+      isPidAlive: opts.isPidAlive,
+    }
+  }
+
+  const idDeliveredOld = makeId(now - 10 * DAY, 'a001')
+  const idHarnessDeliveredOld = makeId(now - 9 * DAY, 'a002')
+  const idDeliveredRecent = makeId(now - 6 * DAY, 'a003')
+  const idDeliveredBoundary = makeId(now - 7 * DAY, 'a004')
+  const idNewestFileRecent = makeId(now - 12 * DAY, 'a005')
+  const idUndeliveredFresh = makeId(now - 15 * DAY, 'a006')
+  const idClaimedFresh = makeId(now - 20 * DAY, 'a007')
+  const idUndeliveredOver30d = makeId(now - 31 * DAY, 'a008')
+  const idClaimedOver30d = makeId(now - 35 * DAY, 'a009')
+  const idLivePidNoExit = makeId(now - 40 * DAY, 'a010')
+  const idLivePidWithExit = makeId(now - 40 * DAY, 'a011')
+  const idNoExitDeadFresh = makeId(now - 5 * DAY, 'a012')
+  const idNoExitDeadOldDelivered = makeId(now - 11 * DAY, 'a013')
+  const idNoExitDeadOldUndelivered = makeId(now - 11 * DAY, 'a014')
+  const idNoExitDeadOver30dUndelivered = makeId(now - 32 * DAY, 'a015')
+  const idNoExitNoPidOld = makeId(now - 45 * DAY, 'a016')
+  const idNoExitUnknownPid = makeId(now - 45 * DAY, 'a017')
+  const idLinkDir = makeId(now - 20 * DAY, 'a018')
+  const idLinkChild = makeId(now - 20 * DAY, 'a019')
+  const idSubdirChild = makeId(now - 20 * DAY, 'a020')
+  const idActiveSession = makeId(now - 14 * DAY, 'a021')
+
+  const folders: PruneFolderCandidate[] = [
+    // Qualifies: finished + delivered + > 7d
+    makeFolder(idDeliveredOld, now - 10 * DAY, { deliveredText: String(now - 10 * DAY) }),
+    makeFolder(idHarnessDeliveredOld, now - 9 * DAY, { root: 'harness-runs', deliveredText: String(now - 9 * DAY) }),
+    // Kept: delivered but <= 7d (6d, exact 7d, or old meta.json with a newer delivered.txt)
+    makeFolder(idDeliveredRecent, now - 6 * DAY, { deliveredText: String(now - 6 * DAY) }),
+    makeFolder(idDeliveredBoundary, now - 7 * DAY, { deliveredText: String(now - 7 * DAY) }),
+    makeFolder(idNewestFileRecent, now - 12 * DAY, {
+      deliveredText: String(now - 2 * DAY),
+      hasDelivered: false,
+      extraChildren: [file('delivered.txt', now - 2 * DAY)],
+    }),
+    // Undelivered: < 30d kept, > 30d pruned (both missing delivered.txt and active/stale claim)
+    makeFolder(idUndeliveredFresh, now - 15 * DAY, { hasDelivered: false }),
+    makeFolder(idClaimedFresh, now - 20 * DAY, { deliveredText: deliveryClaim('tok-1', now - 20 * DAY) }),
+    makeFolder(idUndeliveredOver30d, now - 31 * DAY, { hasDelivered: false }),
+    makeFolder(idClaimedOver30d, now - 35 * DAY, { deliveredText: deliveryClaim('tok-2', now - 35 * DAY) }),
+    // Live pid: NEVER deleted (even with exit.txt or > 30d)
+    makeFolder(idLivePidNoExit, now - 40 * DAY, { hasExit: false, pidText: '4242', isPidAlive: true, deliveredText: '1' }),
+    makeFolder(idLivePidWithExit, now - 40 * DAY, { hasExit: true, pidText: '4243', isPidAlive: true, deliveredText: '1' }),
+    // No exit marker: dead pid counts as finished only if > 7d (and delivered or > 30d); missing/unknown pid is kept
+    makeFolder(idNoExitDeadFresh, now - 5 * DAY, { hasExit: false, pidText: '5001', isPidAlive: false, deliveredText: '1' }),
+    makeFolder(idNoExitDeadOldDelivered, now - 11 * DAY, { root: 'harness-runs', hasExit: false, pidText: '5002', isPidAlive: false, deliveredText: '1' }),
+    makeFolder(idNoExitDeadOldUndelivered, now - 11 * DAY, { root: 'harness-runs', hasExit: false, pidText: '5003', isPidAlive: false, hasDelivered: false }),
+    makeFolder(idNoExitDeadOver30dUndelivered, now - 32 * DAY, { root: 'harness-runs', hasExit: false, pidText: '5004', isPidAlive: false, hasDelivered: false }),
+    makeFolder(idNoExitNoPidOld, now - 45 * DAY, { hasExit: false, deliveredText: '1' }),
+    makeFolder(idNoExitUnknownPid, now - 45 * DAY, { hasExit: false, pidText: '5005', isPidAlive: undefined, deliveredText: '1' }),
+    // Safety: symlinks, subdirectories, odd folder names, and current-session ids are skipped
+    makeFolder(idLinkDir, now - 20 * DAY, { isLink: true, kind: 'other', deliveredText: '1' }),
+    makeFolder(idLinkChild, now - 20 * DAY, { deliveredText: '1', extraChildren: [file('link.txt', now - 20 * DAY, { isLink: true, kind: 'other' })] }),
+    makeFolder(idSubdirChild, now - 20 * DAY, { deliveredText: '1', extraChildren: [{ name: 'nested', kind: 'dir', mtimeMs: 0, isLink: false }] }),
+    makeFolder('old-runs', now - 40 * DAY, { deliveredText: '1' }),
+    makeFolder('my-backup-dir', now - 40 * DAY, { deliveredText: '1' }),
+    makeFolder('../escape', now - 40 * DAY, { deliveredText: '1' }),
+    makeFolder(idActiveSession, now - 14 * DAY, { deliveredText: '1' }),
+  ]
+
+  const codexFindFiles = [
+    { name: `codex-find-${makeId(now - 2 * HOUR, 'f001')}.json`, kind: 'file' as const, mtimeMs: now - 2 * HOUR, isLink: false },
+    { name: `codex-find-${makeId(now - HOUR, 'f002')}.json`, kind: 'file' as const, mtimeMs: now - HOUR, isLink: false },
+    { name: `codex-find-${makeId(now - 30 * 60_000, 'f003')}.json`, kind: 'file' as const, mtimeMs: now - 30 * 60_000, isLink: false },
+    { name: `codex-find-${makeId(now - 3 * HOUR, 'f004')}.json`, kind: 'file' as const, mtimeMs: now - 3 * HOUR, isLink: true },
+    { name: 'notes.json', kind: 'file' as const, mtimeMs: now - 5 * HOUR, isLink: false },
+    { name: 'codex-find.json', kind: 'file' as const, mtimeMs: now - 5 * HOUR, isLink: false },
+  ]
+
+  const plan = planRunPrune({
+    now,
+    folders,
+    codexFindFiles,
+    activeIds: [idActiveSession],
+  })
+
+  // Ordered oldest lastActivityMs first:
+  expect(plan.folders.map(f => [f.root, f.name, f.reason])).toEqual([
+    ['runs', idClaimedOver30d, 'undelivered-expired'],
+    ['harness-runs', idNoExitDeadOver30dUndelivered, 'undelivered-expired'],
+    ['runs', idUndeliveredOver30d, 'undelivered-expired'],
+    ['harness-runs', idNoExitDeadOldDelivered, 'delivered'],
+    ['runs', idDeliveredOld, 'delivered'],
+    ['harness-runs', idHarnessDeliveredOld, 'delivered'],
+  ])
+  expect(plan.totalEligibleFolders).toBe(6)
+  expect(plan.codexFindFiles).toEqual([`codex-find-${makeId(now - 2 * HOUR, 'f001')}.json`])
+
+  // Per-pass cap keeps the oldest qualifying folders first and reports totalEligibleFolders.
+  const capped = planRunPrune({ now, folders, codexFindFiles, activeIds: [idActiveSession], maxFolders: 2 })
+  expect(capped.folders.map(f => f.name)).toEqual([idClaimedOver30d, idNoExitDeadOver30dUndelivered])
+  expect(capped.totalEligibleFolders).toBe(6)
+
+  // Store 24h gate helper and name/timestamp/result-message helpers.
+  expect(shouldRunPrune(undefined, now)).toBe(true)
+  expect(shouldRunPrune(now - RUN_PRUNE_INTERVAL_MS + 1, now)).toBe(false)
+  expect(shouldRunPrune(now - RUN_PRUNE_INTERVAL_MS, now)).toBe(true)
+  expect(RUN_PRUNE_AFTER_MS).toBe(7 * DAY)
+  expect(RUN_PRUNE_UNDELIVERED_MS).toBe(30 * DAY)
+  expect(CODEX_FIND_PRUNE_MS).toBe(HOUR)
+  expect(RUN_PRUNE_MAX_PER_PASS).toBe(200)
+  expect(isRunFolderName(idDeliveredOld)).toBe(true)
+  expect(isRunFolderName('old-runs')).toBe(false)
+  expect(isCodexFindFileName(`codex-find-${idDeliveredOld}.json`)).toBe(true)
+  expect(isCodexFindFileName('other.json')).toBe(false)
+  expect(runIdTimestamp(idDeliveredOld)).toBe(now - 10 * DAY)
+  expect(runIdTimestamp('odd-name')).toBeUndefined()
+
+  expect(missingRunResultMessage({ kind: 'codex', id: idDeliveredOld, now, dirExists: false })).toBe(
+    `Codex run ${idDeliveredOld} was older than 7 days and has been cleaned up.`,
+  )
+  expect(missingRunResultMessage({ kind: 'harness', id: idHarnessDeliveredOld, now, dirExists: false })).toBe(
+    `Run ${idHarnessDeliveredOld} was older than 7 days and has been cleaned up.`,
+  )
+  // Folder still on disk (not pruned) or recent / non-run-id keeps the normal message.
+  expect(missingRunResultMessage({ kind: 'codex', id: idDeliveredOld, now, dirExists: true })).toBe(
+    `No Codex run with id ${idDeliveredOld} in this session.`,
+  )
+  expect(missingRunResultMessage({ kind: 'harness', id: idDeliveredRecent, now, dirExists: false })).toBe(
+    `No agent_run with id ${idDeliveredRecent} in this session.`,
+  )
+  expect(missingRunResultMessage({ kind: 'codex', id: 'unknown-id', now, dirExists: false })).toBe(
+    'No Codex run with id unknown-id in this session.',
+  )
+})
+
+test('session start prunes only qualifying run folders and stale codex-find files, honours 24h store gate, removes codex-find after read, and result tools explain pruned ids', async ($, on) => {
+  const DAY = 86_400_000
+  const HOUR = 60 * 60_000
+  const start = Date.UTC(2026, 11, 13, 21, 0, 0)
+  const clock = mock.clock(on, { now: start })
+  const store = memStore(on, { harnesses: [], 'codex-enabled': true })
+  const norm = (p: string) => p.replace(/\\/g, '/')
+  const makeId = (ts: number, suffix: string) => `${ts.toString(36)}-${suffix}`
+
+  const home = 'C:/Users/me'
+  const runsRootDir = `${home}/.claude/agent-deck/runs`
+  const harnessRootDir = `${home}/.claude/agent-deck/harness-runs`
+
+  type VNode =
+    | { kind: 'file'; text: string; mtimeMs: number; isLink?: boolean }
+    | { kind: 'dir'; mtimeMs: number; isLink?: boolean }
+  const vfs = new Map<string, VNode>()
+  vfs.set(runsRootDir, { kind: 'dir', mtimeMs: start })
+  vfs.set(harnessRootDir, { kind: 'dir', mtimeMs: start })
+
+  const addRunDir = (
+    root: string,
+    id: string,
+    mtimeMs: number,
+    files: Record<string, string>,
+    opts: { isLink?: boolean } = {},
+  ) => {
+    const dir = `${root}/${id}`
+    vfs.set(dir, { kind: 'dir', mtimeMs, isLink: opts.isLink })
+    for (const [name, text] of Object.entries(files)) {
+      vfs.set(`${dir}/${name}`, { kind: 'file', text, mtimeMs })
+    }
+  }
+
+  const idCodexPrune = makeId(start - 10 * DAY, 'p001')
+  const idCodexRecent = makeId(start - 2 * DAY, 'p002')
+  const idCodexActive = makeId(start - 1 * DAY, 'p003')
+  const idCodexLink = makeId(start - 20 * DAY, 'p004')
+  const idHarnessPrune = makeId(start - 12 * DAY, 'p005')
+  const idHarnessDeadOld = makeId(start - 15 * DAY, 'p006')
+  const idHarnessLive = makeId(start - 40 * DAY, 'p007')
+  const idHarnessUndeliveredFresh = makeId(start - 14 * DAY, 'p008')
+  const idHarnessUndeliveredOld = makeId(start - 35 * DAY, 'p009')
+  const idBusyFolder = makeId(start - 18 * DAY, 'p010')
+
+  // Codex runs/
+  addRunDir(runsRootDir, idCodexPrune, start - 10 * DAY, {
+    'meta.json': JSON.stringify({ id: idCodexPrune, title: 'old', cwd: 'C:/p', sessionId: 'other', startedAt: start - 10 * DAY }),
+    'exit.txt': '0',
+    'delivered.txt': String(start - 10 * DAY),
+    'last.txt': 'done',
+  })
+  addRunDir(runsRootDir, idBusyFolder, start - 18 * DAY, {
+    'meta.json': JSON.stringify({ id: idBusyFolder, title: 'busy', cwd: 'C:/p', sessionId: 'other', startedAt: start - 18 * DAY }),
+    'exit.txt': '0',
+    'delivered.txt': String(start - 18 * DAY),
+  })
+  addRunDir(runsRootDir, idCodexRecent, start - 2 * DAY, {
+    'meta.json': JSON.stringify({ id: idCodexRecent, title: 'recent', cwd: 'C:/p', sessionId: 'other', startedAt: start - 2 * DAY }),
+    'exit.txt': '0',
+    'delivered.txt': String(start - 2 * DAY),
+  })
+  addRunDir(runsRootDir, idCodexActive, start - 1 * DAY, {
+    'meta.json': JSON.stringify({ id: idCodexActive, title: 'mine', cwd: 'C:/p', sessionId: 'sid-prune', startedAt: start - 1 * DAY }),
+    'exit.txt': '0',
+    'delivered.txt': String(start - 1 * DAY),
+  })
+  addRunDir(runsRootDir, idCodexLink, start - 20 * DAY, { 'exit.txt': '0', 'delivered.txt': '1' }, { isLink: true })
+  addRunDir(runsRootDir, 'keep-custom-notes', start - 40 * DAY, { 'exit.txt': '0', 'delivered.txt': '1' })
+
+  const staleFind = `codex-find-${makeId(start - 2 * HOUR, 'f001')}.json`
+  const freshFind = `codex-find-${makeId(start - 10 * 60_000, 'f002')}.json`
+  vfs.set(`${runsRootDir}/${staleFind}`, { kind: 'file', text: '{}', mtimeMs: start - 2 * HOUR })
+  vfs.set(`${runsRootDir}/${freshFind}`, { kind: 'file', text: '{}', mtimeMs: start - 10 * 60_000 })
+
+  // Harness runs/
+  addRunDir(harnessRootDir, idHarnessPrune, start - 12 * DAY, {
+    'meta.json': JSON.stringify({ id: idHarnessPrune, harness: 'copilot', name: 'Copilot', color: '#8957E5', parser: 'copilot', title: 'old', cwd: 'C:/p', sessionId: 'other', startedAt: start - 12 * DAY }),
+    'exit.txt': '0',
+    'delivered.txt': String(start - 12 * DAY),
+  })
+  addRunDir(harnessRootDir, idHarnessDeadOld, start - 15 * DAY, {
+    'meta.json': JSON.stringify({ id: idHarnessDeadOld, harness: 'copilot', name: 'Copilot', color: '#8957E5', parser: 'copilot', title: 'dead', cwd: 'C:/p', sessionId: 'other', startedAt: start - 15 * DAY }),
+    'pid.txt': '9001',
+    'delivered.txt': String(start - 15 * DAY),
+  })
+  addRunDir(harnessRootDir, idHarnessLive, start - 40 * DAY, {
+    'meta.json': JSON.stringify({ id: idHarnessLive, harness: 'copilot', name: 'Copilot', color: '#8957E5', parser: 'copilot', title: 'live', cwd: 'C:/p', sessionId: 'other', startedAt: start - 40 * DAY }),
+    'pid.txt': '9002',
+    'delivered.txt': String(start - 40 * DAY),
+  })
+  addRunDir(harnessRootDir, idHarnessUndeliveredFresh, start - 14 * DAY, {
+    'meta.json': JSON.stringify({ id: idHarnessUndeliveredFresh, harness: 'copilot', name: 'Copilot', color: '#8957E5', parser: 'copilot', title: 'undeliv', cwd: 'C:/p', sessionId: 'other', startedAt: start - 14 * DAY }),
+    'exit.txt': '0',
+  })
+  addRunDir(harnessRootDir, idHarnessUndeliveredOld, start - 35 * DAY, {
+    'meta.json': JSON.stringify({ id: idHarnessUndeliveredOld, harness: 'copilot', name: 'Copilot', color: '#8957E5', parser: 'copilot', title: 'ancient', cwd: 'C:/p', sessionId: 'other', startedAt: start - 35 * DAY }),
+    'exit.txt': '0',
+  })
+
+  on('session.id', () => ({ value: 'sid-prune' }))
+  on('session.cwd', () => ({ value: 'C:/p' }))
+  on('session.root', () => ({ value: 'C:/p' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: 'sid-prune' }) as never)
+  on('process.spawn', (async function* () {
+    yield { stream: 'stdout' as const, text: `${JSON.stringify({ t: 'hello' })}\n` }
+    return { value: { exitCode: 0 } }
+  }) as never)
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.toast', () => ({ value: undefined }))
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', (_$, e) => {
+    const dir = norm(e.path ?? '')
+    const entries: { name: string; kind: 'file' | 'dir' | 'other'; size: number; mtimeMs: number; isLink: boolean }[] = []
+    const prefix = `${dir}/`
+    for (const [k, node] of vfs) {
+      if (!k.startsWith(prefix)) continue
+      const rest = k.slice(prefix.length)
+      if (!rest || rest.includes('/')) continue
+      entries.push({
+        name: rest,
+        kind: node.isLink ? 'other' : node.kind,
+        size: node.kind === 'file' ? node.text.length : 0,
+        mtimeMs: node.kind === 'file' && !node.isLink ? node.mtimeMs : 0,
+        isLink: !!node.isLink,
+      })
+    }
+    return { value: entries }
+  })
+  on('fs.stat', (_$, e) => {
+    const p = norm(e.path)
+    const node = vfs.get(p)
+    if (!node) return { deny: 'ENOENT' }
+    return {
+      value: {
+        kind: node.kind,
+        size: node.kind === 'file' ? node.text.length : 0,
+        mtimeMs: node.mtimeMs,
+        isLink: !!node.isLink,
+      },
+    }
+  })
+  on('fs.exists', (_$, e) => ({ value: vfs.has(norm(e.path)) }))
+  on('fs.read', (_$, e) => {
+    const node = vfs.get(norm(e.path))
+    return node && node.kind === 'file' ? { value: node.text } : { deny: 'ENOENT' }
+  })
+  on('fs.write', (_$, e) => {
+    const p = norm(e.path)
+    vfs.set(p, { kind: 'file', text: String((e as { text?: string }).text ?? ''), mtimeMs: start })
+    return { value: undefined }
+  })
+  on('fs.remove', (_$, e) => {
+    const p = norm(e.path)
+    if (p === `${runsRootDir}/${idBusyFolder}/exit.txt`) return { deny: 'EBUSY' }
+    const node = vfs.get(p)
+    if (!node) return { deny: 'ENOENT' }
+    if (node.kind === 'dir') {
+      const prefix = `${p}/`
+      for (const k of vfs.keys()) {
+        if (k.startsWith(prefix)) return { deny: 'ENOTEMPTY' }
+      }
+    }
+    vfs.delete(p)
+    return { value: undefined }
+  })
+  on('process.run', (_$, e) => {
+    const argv = (e as { argv?: string[] }).argv ?? []
+    if (argv.some(a => a.endsWith('/bin/pid-alive.mjs'))) {
+      const pid = argv[2]
+      return {
+        value: {
+          exitCode: 0,
+          stdout: JSON.stringify({ alive: pid === '9002' }),
+          stderr: '',
+          isStdoutTruncated: false,
+          isStderrTruncated: false,
+        },
+      }
+    }
+    if (argv.some(a => a.endsWith('/bin/codex-find.mjs'))) {
+      const outFile = norm(argv[2] ?? '')
+      vfs.set(outFile, {
+        kind: 'file',
+        text: JSON.stringify({ candidates: [{ path: 'C:/codex.exe', version: '0.178.0' }] }),
+        mtimeMs: start,
+      })
+      return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  // First session start triggers background prune and stamps runs-pruned-at in store.
+  await $.session.start({ cwd: 'C:/p', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  expect(store.get('runs-pruned-at')).toBe(start)
+
+  // Qualifying folders and stale codex-find file are gone (an EBUSY error on one folder does not stop the rest):
+  expect(vfs.has(`${runsRootDir}/${idCodexPrune}`)).toBe(false)
+  expect(vfs.has(`${runsRootDir}/${staleFind}`)).toBe(false)
+  expect(vfs.has(`${harnessRootDir}/${idHarnessPrune}`)).toBe(false)
+  expect(vfs.has(`${harnessRootDir}/${idHarnessDeadOld}`)).toBe(false)
+  expect(vfs.has(`${harnessRootDir}/${idHarnessUndeliveredOld}`)).toBe(false)
+
+  // Non-qualifying entries stay untouched:
+  expect(vfs.has(`${runsRootDir}/${idCodexRecent}`)).toBe(true)
+  expect(vfs.has(`${runsRootDir}/${idCodexActive}`)).toBe(true)
+  expect(vfs.has(`${runsRootDir}/${idCodexLink}`)).toBe(true)
+  expect(vfs.has(`${runsRootDir}/keep-custom-notes`)).toBe(true)
+  expect(vfs.has(`${runsRootDir}/${freshFind}`)).toBe(true)
+  expect(vfs.has(`${harnessRootDir}/${idHarnessLive}`)).toBe(true)
+  expect(vfs.has(`${harnessRootDir}/${idHarnessUndeliveredFresh}`)).toBe(true)
+
+  // Result tools for pruned ids say plainly that they were older than 7 days and cleaned up.
+  const cxPruned = await $.tool.call({ tool: 'mcp__agent-deck__codex_result', tool_use_id: 'res-1', id: idCodexPrune })
+  expect(cxPruned.result).toBe(`Codex run ${idCodexPrune} was older than 7 days and has been cleaned up.`)
+  const hrPruned = await $.tool.call({ tool: 'mcp__agent-deck__agent_result', tool_use_id: 'res-2', id: idHarnessPrune })
+  expect(hrPruned.result).toBe(`Run ${idHarnessPrune} was older than 7 days and has been cleaned up.`)
+  // Non-pruned id (still on disk) keeps the normal message.
+  const hrKept = await $.tool.call({ tool: 'mcp__agent-deck__agent_result', tool_use_id: 'res-3', id: idHarnessUndeliveredFresh })
+  expect(hrKept.result).toBe(`No agent_run with id ${idHarnessUndeliveredFresh} in this session.`)
+
+  // findCodex deletes its own temporary codex-find-*.json file once read.
+  await refreshHarnessVersions($ as unknown as EngineInterface)
+  await clock.settle()
+  const leftoverFinds = [...vfs.keys()].filter(k => k.startsWith(`${runsRootDir}/codex-find-`))
+  expect(leftoverFinds).toEqual([`${runsRootDir}/${freshFind}`])
+
+  // 24h store gate: a new old folder added 12 hours later is NOT pruned yet on next session start.
+  const idLater = makeId(start - 20 * DAY, 'p099')
+  addRunDir(runsRootDir, idLater, start - 20 * DAY, { 'exit.txt': '0', 'delivered.txt': '1' })
+  await $.session.end({ reason: 'other' } as never)
+  await clock.advance(12 * HOUR)
+  await $.session.start({ cwd: 'C:/p', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(vfs.has(`${runsRootDir}/${idLater}`)).toBe(true)
+  expect(store.get('runs-pruned-at')).toBe(start)
+
+  // After 24h have passed, the next session start prunes it and updates the store timestamp.
+  await $.session.end({ reason: 'other' } as never)
+  await clock.advance(12 * HOUR)
+  await $.session.start({ cwd: 'C:/p', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(vfs.has(`${runsRootDir}/${idLater}`)).toBe(false)
+  expect(store.get('runs-pruned-at')).toBe(start + 24 * HOUR)
+  await $.session.end({ reason: 'other' } as never)
 })
