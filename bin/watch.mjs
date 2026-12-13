@@ -32,7 +32,7 @@ const initialOffsets = (() => {
 })()
 const TICK_MS = 1000
 const MAX_CHUNK = 8 * 1024 * 1024
-const THREAD_MISS_RETRY_MS = 5_000
+const THREAD_MISS_RETRY_MS = 30_000
 
 const norm = p => {
   let s = String(p ?? '')
@@ -148,8 +148,8 @@ const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n) + '…' : s)
 /** @type {Map<string, {offset: number, matched: boolean, thread: string, partial: Buffer, skipFirst: boolean, cwd: string, metaTs: number, activityTs: number, isExec: boolean, foreignEmitted: boolean}>} */
 const files = new Map()
 const runs = new Map() // run id -> thread id once known
-/** Cache for resolving older/arbitrary-date rollouts by thread id: threadId -> { file: string | null, at: number } */
-const threadFileCache = new Map()
+/** run id -> { at, wait }: when a run folder without a thread.started line was last read, and how long to wait before the next read. */
+const runMisses = new Map()
 
 const dayDirs = () => {
   const out = []
@@ -208,62 +208,70 @@ const readLastTimestamp = (file, size) => {
   return 0
 }
 
-/** Finds a rollout file anywhere under `sessionsDir` by thread id (newest date dirs first), cached per id. */
-const findThreadFile = threadId => {
-  for (const [file, st] of files) {
-    if (st.thread === threadId) return file
-  }
-  const cached = threadFileCache.get(threadId)
-  if (cached) {
-    if (cached.file) return cached.file
-    if (Date.now() - cached.at < THREAD_MISS_RETRY_MS) return null
-  }
-  const listDesc = dir => {
+/** threadId (lowercase) -> rollout file, from one walk of `sessionsDir` (see `rebuildThreadIndex`). */
+const threadIndex = new Map()
+/** rollout file -> thread id read from its first line, for names that carry no id. A rollout's first line never changes. */
+const headIds = new Map()
+let threadIndexAt = 0
+const ROLLOUT_ID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+
+/**
+ * Walks `sessionsDir` once and maps every rollout to its thread id. Ids come from the file name
+ * (`rollout-<time>-<id>.jsonl`); only a file whose name has no id is opened, and only once.
+ */
+const rebuildThreadIndex = () => {
+  threadIndexAt = Date.now()
+  threadIndex.clear()
+  const list = dir => {
     try {
-      return fs.readdirSync(dir).sort((a, b) => b.localeCompare(a))
+      return fs.readdirSync(dir)
     } catch {
       return []
     }
   }
-  let found = null
-  outer: for (const year of listDesc(sessionsDir)) {
+  for (const year of list(sessionsDir)) {
     if (!/^\d{4}$/.test(year)) continue
     const yDir = path.join(sessionsDir, year)
-    for (const month of listDesc(yDir)) {
+    for (const month of list(yDir)) {
       if (!/^\d{2}$/.test(month)) continue
       const mDir = path.join(yDir, month)
-      for (const day of listDesc(mDir)) {
+      for (const day of list(mDir)) {
         if (!/^\d{2}$/.test(day)) continue
         const dDir = path.join(mDir, day)
-        const names = listDesc(dDir).filter(n => n.endsWith('.jsonl'))
-        // Prefer filename match first before opening files.
-        for (const name of names) {
-          if (!name.includes(threadId)) continue
+        for (const name of list(dDir)) {
+          if (!name.endsWith('.jsonl')) continue
           const file = path.join(dDir, name)
-          try {
-            const meta = JSON.parse(readHead(file, 8192).split('\n')[0])
-            if (meta?.type === 'session_meta' && (meta.payload?.id ?? path.basename(file)) === threadId) {
-              found = file
-              break outer
+          let id = ROLLOUT_ID.exec(name)?.[1]
+          if (!id) {
+            id = headIds.get(file)
+            if (id === undefined) {
+              try {
+                const meta = JSON.parse(readHead(file).split('\n')[0])
+                id = meta?.type === 'session_meta' && typeof meta.payload?.id === 'string' ? meta.payload.id : ''
+                headIds.set(file, id)
+              } catch {
+                continue // first line not complete yet; look again next rebuild
+              }
             }
-          } catch {}
-        }
-        for (const name of names) {
-          if (name.includes(threadId)) continue
-          const file = path.join(dDir, name)
-          try {
-            const meta = JSON.parse(readHead(file, 8192).split('\n')[0])
-            if (meta?.type === 'session_meta' && meta.payload?.id === threadId) {
-              found = file
-              break outer
-            }
-          } catch {}
+          }
+          if (id) threadIndex.set(id.toLowerCase(), file)
         }
       }
     }
   }
-  threadFileCache.set(threadId, { file: found, at: Date.now() })
-  return found
+}
+
+/**
+ * Finds a rollout file anywhere under `sessionsDir` by thread id. Files already tailed are in the index;
+ * otherwise it is rebuilt at most every THREAD_MISS_RETRY_MS while some id is missing.
+ * Old runs whose rollout Codex has since removed stay missing, so this must stay cheap for them.
+ */
+const findThreadFile = threadId => {
+  const key = threadId.toLowerCase()
+  const known = threadIndex.get(key)
+  if (known) return known
+  if (Date.now() - threadIndexAt >= THREAD_MISS_RETRY_MS) rebuildThreadIndex()
+  return threadIndex.get(key) ?? null
 }
 
 const commandLabel = item => {
@@ -465,6 +473,7 @@ const tailFile = (file, stat) => {
     const offset = matched ? resumeAt : Math.max(0, stat.size - 262_144)
     state = { offset, matched, thread, partial: Buffer.alloc(0), skipFirst: !matched && offset > 0, cwd, metaTs, activityTs, isExec, foreignEmitted: false }
     files.set(file, state)
+    threadIndex.set(String(thread).toLowerCase(), file)
     if (matched && resumeAt === 0) {
       emit({ f: thread, ts: metaTs, t: 'meta', cwd, file })
     } else if (!matched && activityTs >= since) {
@@ -496,7 +505,10 @@ const scanRuns = () => {
   }
   for (const id of dirs) {
     if (runs.has(id)) continue
+    const miss = runMisses.get(id)
+    if (miss && Date.now() - miss.at < miss.wait) continue
     const eventsFile = path.join(runsDir, id, 'events.jsonl')
+    let found = false
     try {
       const first = readHead(eventsFile, 4096).split('\n')[0]
       const o = JSON.parse(first)
@@ -504,8 +516,13 @@ const scanRuns = () => {
         runs.set(id, o.thread_id)
         managedThreads.add(o.thread_id)
         events.push({ t: 'run', run: id, thread: o.thread_id })
+        runMisses.delete(id)
+        found = true
       }
     } catch {}
+    // A fresh run writes its first line within seconds; one that never does (failed, other harness) is read
+    // again less and less often, up to once a minute.
+    if (!found) runMisses.set(id, { at: Date.now(), wait: Math.min(60_000, (miss?.wait ?? 500) * 2) })
   }
   return events
 }
@@ -547,6 +564,8 @@ const tick = () => {
     visited.add(file)
     try {
       const stat = fs.statSync(file)
+      // Same rule as the day folders: a rollout untouched since \`since\` (an old run of any session) is not replayed.
+      if (stat.mtimeMs < since && !files.has(file)) continue
       tailFile(file, stat)
     } catch {}
   }
