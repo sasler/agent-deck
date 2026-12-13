@@ -9,12 +9,14 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { liveLimitsOf, newestLimits } from '../bin/codex-limits.mjs'
+import { npmPackageFromPath, parseCliVersion } from '../bin/cli-versions.mjs'
 import { launchEnv } from '../bin/launch.mjs'
 
 const runner = fileURLToPath(new URL('../bin/run.mjs', import.meta.url))
 const modelLister = fileURLToPath(new URL('../bin/models.mjs', import.meta.url))
 const watcher = fileURLToPath(new URL('../bin/watch.mjs', import.meta.url))
 const codexLimitsScript = fileURLToPath(new URL('../bin/codex-limits.mjs', import.meta.url))
+const cliVersionsScript = fileURLToPath(new URL('../bin/cli-versions.mjs', import.meta.url))
 const pluginVersion = JSON.parse(fs.readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version
 const fixture = `
 import fs from 'node:fs'
@@ -1097,4 +1099,92 @@ test('bin/control.mjs atomically merges updates, prunes expired claims, drops di
   assert.equal(c2.threads.length, 50)
   assert.equal(c2.threads.at(-1), 't-extra')
   assert.equal(c2.claims.length, 1)
+})
+
+test('bin/cli-versions.mjs runs CLIs via launchArgv, detects npm installs, deletes in.json, and handles errors', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-cli-versions-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  // Standalone fake CLI printing a Copilot-style --version output.
+  const standaloneDir = path.join(root, 'standalone')
+  fs.mkdirSync(standaloneDir, { recursive: true })
+  const standaloneCmd = makeFakeCodex(
+    standaloneDir,
+    `if (process.argv[2] !== '--version') process.exit(2)\nprocess.stdout.write("GitHub Copilot CLI 1.0.125.\\nRun 'copilot update' to check for updates.\\n")\n`,
+  )
+
+  // Fake npm-installed CLI under node_modules/@acme/fake-cli/bin/cli.mjs, invoked through a shim/symlink.
+  const npmBinDir = path.join(root, 'npm')
+  const pkgBinDir = path.join(npmBinDir, 'node_modules', '@acme', 'fake-cli', 'bin')
+  fs.mkdirSync(pkgBinDir, { recursive: true })
+  const npmScript = path.join(pkgBinDir, 'fake-cli.mjs')
+  fs.writeFileSync(npmScript, `process.stdout.write('opencode v2.3.2\\n')\n`)
+  let npmCmd
+  if (process.platform === 'win32') {
+    npmCmd = path.join(npmBinDir, 'fake-cli.cmd')
+    fs.writeFileSync(npmCmd, '@echo off\r\n"node" "%dp0%\\node_modules\\@acme\\fake-cli\\bin\\fake-cli.mjs" %*\r\n')
+  } else {
+    fs.chmodSync(npmScript, 0o755)
+    fs.writeFileSync(npmScript, `#!${process.execPath}\nprocess.stdout.write('opencode v2.3.2\\n')\n`)
+    npmCmd = path.join(npmBinDir, 'fake-cli')
+    fs.symlinkSync(npmScript, npmCmd)
+  }
+
+  const inFile = path.join(root, 'in.json')
+  const outFile = path.join(root, 'out.json')
+  fs.writeFileSync(
+    inFile,
+    JSON.stringify([
+      { id: 'copilot', command: standaloneCmd },
+      { id: 'opencode', command: npmCmd, package: 'opencode-ai' },
+      { id: 'missing', command: path.join(root, 'does-not-exist-cli') },
+    ]),
+  )
+
+  const res = spawnSync(process.execPath, [cliVersionsScript, outFile, inFile, '--no-latest'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  assert.ifError(res.error)
+  assert.equal(res.status, 0, res.stderr)
+  // in.json is deleted immediately after reading.
+  assert.equal(fs.existsSync(inFile), false)
+
+  const out = JSON.parse(fs.readFileSync(outFile, 'utf8'))
+  assert.equal(typeof out.at, 'number')
+  assert.equal(out.results.copilot.version, '1.0.125')
+  assert.equal(out.results.copilot.viaNpm, false)
+  assert.ok(out.results.copilot.path)
+  assert.equal(out.results.copilot.error, undefined)
+
+  // npm install overrides preset package with the detected node_modules package.
+  assert.equal(out.results.opencode.version, '2.3.2')
+  assert.equal(out.results.opencode.viaNpm, true)
+  assert.equal(out.results.opencode.package, '@acme/fake-cli')
+  assert.match(out.results.opencode.path.replace(/\\/g, '/'), /node_modules\/@acme\/fake-cli\//)
+
+  assert.equal(out.results.missing.version, undefined)
+  assert.ok(out.results.missing.error)
+
+  // Malformed in.json is still deleted and writes an error object.
+  const badIn = path.join(root, 'bad-in.json')
+  const badOut = path.join(root, 'bad-out.json')
+  fs.writeFileSync(badIn, '{not-json')
+  const badRes = spawnSync(process.execPath, [cliVersionsScript, badOut, badIn, '--no-latest'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.ifError(badRes.error)
+  assert.equal(badRes.status, 0, badRes.stderr)
+  assert.equal(fs.existsSync(badIn), false)
+  assert.match(JSON.parse(fs.readFileSync(badOut, 'utf8')).error, /valid JSON/)
+
+  // Pure helpers: scoped, unscoped, pnpm, and version formats.
+  assert.equal(npmPackageFromPath('C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe'), '@opencode/cli')
+  assert.equal(npmPackageFromPath('/usr/local/lib/node_modules/opencode-ai/bin/opencode'), 'opencode-ai')
+  assert.equal(npmPackageFromPath('/home/u/.pnpm/node_modules/.pnpm/opencode-ai@2.0.0/node_modules/opencode-ai/bin/opencode'), 'opencode-ai')
+  assert.equal(npmPackageFromPath('C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Links\\copilot.exe'), undefined)
+  assert.equal(parseCliVersion('2.1.346 (Claude Code)'), '2.1.346')
+  assert.equal(parseCliVersion('1.5.30'), '1.5.30')
+  assert.equal(parseCliVersion('tool 2.4'), '2.4')
 })

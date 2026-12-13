@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput, ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteFallback, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteFallback, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
 import {
   AGENT_RESULT_SPEC,
   AGY_VIEWS,
@@ -74,16 +74,24 @@ import {
   applyHarnessEvent,
   codexFailure,
   codexModelProblem,
+  codexShortUpdateNote,
   codexUpdateNote,
+  cliVersionLabel,
   copilotOptionsError,
+  harnessIdHint,
+  harnessTitle,
   harnessArgs,
   harnessCommand,
   fromPreset,
   harnessError,
   harnessFailure,
+  harnessNpmPackage,
+  harnessUpdateNote,
+  harnessVendor,
   modelQuery,
   parseLine,
   parseModels,
+  productName,
   providerEnv,
   providerTypesFor,
   redactSecrets,
@@ -148,6 +156,7 @@ const modelPickerAtom = atom({ plugin: 'agent-deck', key: 'modelPicker' } as con
 const foundAtom = atom({ plugin: 'agent-deck', key: 'found' } as const, {} as Record<string, boolean>)
 const codexAtom = atom({ plugin: 'agent-deck', key: 'codexEnabled' } as const, false)
 const codexBinAtom = atom({ plugin: 'agent-deck', key: 'codexBin' } as const, {} as CodexBin)
+export const harnessVersionsAtom = atom({ plugin: 'agent-deck', key: 'harnessVersions' } as const, { results: {} } as HarnessVersions)
 const DEFAULT_METERS: MeterChoice = { mode: 'all', selected: METER_PROVIDERS.map(m => m.id) }
 const AGY_ACCENT = '#3186FF'
 const metersAtom = atom({ plugin: 'agent-deck', key: 'meters' } as const, DEFAULT_METERS)
@@ -1578,6 +1587,106 @@ const detectHarnesses = async ($: $T, list: readonly Harness[]) => {
   return found
 }
 
+const HARNESS_VERSIONS_TTL_MS = 10 * 60_000
+let harnessVersionsCheckedAt: number | undefined
+let harnessVersionsSig = ''
+let harnessVersionsGen = 0
+let harnessVersionsChecking: Promise<HarnessVersions> | undefined
+
+/**
+ * Checks installed and latest published CLI versions for enabled harnesses via bin/cli-versions.mjs.
+ * Cached for ten minutes (or until the enabled harnesses or their commands change); `force` re-checks now.
+ */
+export const checkHarnessVersions = async ($: $T, opts: { force?: boolean } = {}): Promise<HarnessVersions> => {
+  const now = await $.clock.now()
+  const list = harnessList.length ? harnessList : await read($, harnessesAtom)
+  const enabled = list.filter(h => h.isEnabled && h.command.trim())
+  const entries = enabled.map(h => {
+    const pkg = harnessNpmPackage(h)
+    return pkg ? { id: h.id, command: h.command, package: pkg } : { id: h.id, command: h.command }
+  })
+  const sig = entries.map(e => `${e.id}\0${e.command}\0${e.package ?? ''}`).join('\n')
+  const current = await read($, harnessVersionsAtom)
+  if (
+    !opts.force &&
+    current.at !== undefined &&
+    harnessVersionsCheckedAt === current.at &&
+    now - current.at < HARNESS_VERSIONS_TTL_MS &&
+    sig === harnessVersionsSig
+  ) {
+    return current
+  }
+  if (!opts.force && harnessVersionsChecking && sig === harnessVersionsSig) return harnessVersionsChecking
+  if (!entries.length) {
+    harnessVersionsCheckedAt = now
+    harnessVersionsSig = ''
+    const empty: HarnessVersions = { at: now, isChecking: false, results: {} }
+    await update($, harnessVersionsAtom, () => empty)
+    return empty
+  }
+
+  const gen = ++harnessVersionsGen
+  harnessVersionsSig = sig
+  await update($, harnessVersionsAtom, cur => ({ ...cur, isChecking: true }))
+  const checking = (async (): Promise<HarnessVersions> => {
+    const root = await harnessRunsRoot($)
+    if (!root) {
+      const done: HarnessVersions = { ...current, at: await $.clock.now(), isChecking: false }
+      if (gen === harnessVersionsGen) {
+        harnessVersionsCheckedAt = done.at
+        await update($, harnessVersionsAtom, () => done)
+      }
+      return done
+    }
+    const runId = await newRunId($)
+    const inFile = `${root}/cli-versions-in-${runId}.json`
+    const outFile = `${root}/cli-versions.json`
+    await $.fs.write(inFile, JSON.stringify(entries))
+    await $.fs.write(outFile, '')
+    await $.process.run(['node', `${$.plugin.root}/bin/cli-versions.mjs`, outFile, inFile], { timeoutMs: 45_000 }).catch(() => undefined)
+    type RawResult = { version?: string; path?: string; viaNpm?: boolean; package?: string; latest?: string; error?: string }
+    let raw: { at?: number; results?: Record<string, RawResult> } = {}
+    try {
+      raw = JSON.parse((await readText($, outFile)) ?? '') as typeof raw
+    } catch {}
+    const results: Record<string, HarnessVersion> = {}
+    for (const h of enabled) {
+      const r = raw.results?.[h.id]
+      if (!r) continue
+      const updateNote = harnessUpdateNote(h, r)
+      results[h.id] = {
+        ...(r.version ? { version: r.version } : {}),
+        ...(r.latest ? { latest: r.latest } : {}),
+        ...(r.viaNpm !== undefined ? { viaNpm: r.viaNpm } : {}),
+        ...(r.path ? { path: r.path } : {}),
+        ...(r.error ? { error: r.error } : {}),
+        ...(updateNote ? { updateNote } : {}),
+      }
+    }
+    const at = await $.clock.now()
+    const next: HarnessVersions = { at, isChecking: false, results }
+    if (gen === harnessVersionsGen) {
+      harnessVersionsCheckedAt = at
+      await update($, harnessVersionsAtom, () => next)
+    }
+    return next
+  })()
+  harnessVersionsChecking = checking
+  try {
+    return await checking
+  } finally {
+    if (harnessVersionsChecking === checking) harnessVersionsChecking = undefined
+    if (gen === harnessVersionsGen) await update($, harnessVersionsAtom, cur => ({ ...cur, isChecking: false })).catch(() => undefined)
+  }
+}
+
+/** Re-checks installed and latest CLI versions for enabled harnesses and built-in Codex. */
+export const refreshHarnessVersions = ($: $T) =>
+  Promise.all([
+    checkHarnessVersions($, { force: true }).catch(() => undefined),
+    findCodex($, { force: true }).catch(() => undefined),
+  ])
+
 const registerAgentTools = async ($: $T, routes?: readonly RoutedTask[]) => {
   const effective = routes ?? (await currentEffectiveRoutes($).catch(() => routedTasks(routing, harnessList, codexOn)))
   const configuredTasks = harnessTaskNames(routing, harnessList)
@@ -1594,6 +1703,7 @@ async function saveHarnesses($: $T, list: Harness[]) {
   await update($, harnessesAtom, () => list)
   await syncFallbacks($, undefined, { forceRegister: true })
   void detectHarnesses($, list)
+  void checkHarnessVersions($).catch(() => undefined)
   if (!!agyHarness() !== !!agyPoller) startAgyLimits($)
 }
 
@@ -2932,6 +3042,8 @@ const openSettings = async ($: $T) => {
   if (!isPlaced) await $.ui.close({ id: SETTINGS_PANE }).catch(() => undefined)
   await update($, settingsInlineAtom, () => !isPlaced)
   void refreshRoutedModels($)
+  void checkHarnessVersions($).catch(() => undefined)
+  void findCodex($).catch(() => undefined)
 }
 
 /** Done: back to the deck, closing the settings pane when they have one. */
@@ -2996,6 +3108,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const hs = await read($, harnessesAtom)
   const found = await read($, foundAtom)
   const codexBin = await read($, codexBinAtom)
+  const harnessVersions = await read($, harnessVersionsAtom)
   const isCodexOn = await read($, codexAtom)
   const meters = await read($, metersAtom)
   const routingState = await read($, routingAtom)
@@ -3015,6 +3128,8 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     await setView({ mode: 'list' })
   }
   const backToHarnesses = () => showSection('harnesses')
+  /** Re-checks installed and latest CLI versions for enabled harnesses and built-in Codex (for a "Check versions" button). */
+  const refreshVersions = () => void refreshHarnessVersions($).catch(() => undefined)
 
   /** A section's title, a short line on what it is for, and a control at the right of the title. */
   const sectionHead = (title: string, help: string, right?: RenderElement | false) => (
@@ -3069,52 +3184,77 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
 
   const patchDraft = (fn: (d: Harness) => Harness) =>
     update($, viewAtom, cur => (cur.mode === 'edit' ? { ...cur, draft: fn(cur.draft), error: undefined } : cur))
-  const parserLabel = (p: HarnessParser) => PARSERS.find(x => x.value === p)?.label ?? p
   const showArgs = (words: string[]) => words.map(w => (/\s/.test(w) || !w ? `"${w}"` : w)).join(' ')
 
-  const harnessRow = (hr: Harness) => (
-    <Box key={`h-${hr.id}`} {...CARD}>
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-        <Box flexDirection="column" flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end">
-            <Text bold color={hr.color}>
-              ● {hr.name}
-            </Text>
-            <Text dimColor> {hr.id}</Text>
-          </Text>
-          <Text dimColor wrap="truncate-end">
-            {[hr.command, parserLabel(hr.parser), hr.model ?? '', hr.provider ? `API ${hr.provider.baseUrl}` : ''].filter(Boolean).join(' · ')}
-          </Text>
-          {found[hr.id] === false && <Text color="warning">{hr.command} is not on PATH</Text>}
-        </Box>
-        <Box flexDirection="row" gap={1} flexShrink={0}>
-          <Button
-            key={`h-toggle-${hr.id}`}
-            label={hr.isEnabled ? 'On' : 'Off'}
-            variant={hr.isEnabled ? 'primary' : undefined}
-            onPress={() => void saveHarnesses($, hs.map(x => (x.id === hr.id ? { ...x, isEnabled: !x.isEnabled } : x)))}
-          />
-          {Input && <Button key={`h-edit-${hr.id}`} label="Edit" onPress={() => void openEdit({ ...hr }, hr.id)} />}
-        </Box>
-      </Box>
+  /**
+   * One harness card, the same for Codex and the rest: the name in its colour (a dim tag beside it),
+   * then the CLI's version and the model, then a note when a newer version is out.
+   */
+  const rowBody = (o: { title: string; color: string; tag?: string; details: string; updateNote?: string; warning?: string }) => (
+    <Box flexDirection="column" flexShrink={1} minWidth={0}>
+      <Text wrap="truncate-end">
+        <Text bold color={o.color}>
+          ● {o.title}
+        </Text>
+        {o.tag && <Text dimColor> {o.tag}</Text>}
+      </Text>
+      {o.details && (
+        <Text dimColor wrap="truncate-end">
+          {o.details}
+        </Text>
+      )}
+      {o.updateNote && (
+        <Text color="warning" wrap="wrap">
+          {o.updateNote}
+        </Text>
+      )}
+      {o.warning && <Text color="warning">{o.warning}</Text>}
     </Box>
   )
+
+  const harnessRow = (hr: Harness) => {
+    const { title, product } = harnessTitle(hr)
+    const idHint = harnessIdHint(hr)
+    const v = harnessVersions.results[hr.id]
+    const version = cliVersionLabel(hr.command, v?.version, hr.isEnabled && harnessVersions.isChecking)
+    return (
+      <Box key={`h-${hr.id}`} {...CARD}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+          {rowBody({
+            title,
+            color: hr.color,
+            tag: [product, idHint && `(id ${idHint})`].filter(Boolean).join(' '),
+            details: [version, hr.model ?? '', hr.provider ? `API ${hr.provider.baseUrl}` : '', hr.isEnabled ? '' : 'off'].filter(Boolean).join(' · '),
+            updateNote: hr.isEnabled ? v?.updateNote : undefined,
+            warning: found[hr.id] === false ? `${hr.command} is not on PATH` : undefined,
+          })}
+          <Box flexDirection="row" gap={1} flexShrink={0}>
+            <Button
+              key={`h-toggle-${hr.id}`}
+              label={hr.isEnabled ? 'On' : 'Off'}
+              variant={hr.isEnabled ? 'primary' : undefined}
+              onPress={() => void saveHarnesses($, hs.map(x => (x.id === hr.id ? { ...x, isEnabled: !x.isEnabled } : x)))}
+            />
+            {Input && <Button key={`h-edit-${hr.id}`} label="Edit" onPress={() => void openEdit({ ...hr }, hr.id)} />}
+          </Box>
+        </Box>
+      </Box>
+    )
+  }
 
   const codexRow = (
     <Box key="h-codex" {...CARD}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-        <Box flexDirection="column" flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end">
-            <Text bold color={CODEX_ACCENT}>
-              ● Codex
-            </Text>
-            <Text dimColor> built in</Text>
-          </Text>
-          <Text dimColor wrap="truncate-end">
-            {isCodexOn ? 'the codex tool · live view of every Codex run · usage meters' : 'off'}
-          </Text>
-          {found.codex === false && <Text color="warning">codex is not on PATH</Text>}
-        </Box>
+        {rowBody({
+          title: productName({ preset: 'codex-builtin' }),
+          color: CODEX_ACCENT,
+          tag: 'built in',
+          details: [cliVersionLabel('codex', codexBin.chosen?.version, codexBin.isChecking), codexDefaults.model ?? '', isCodexOn ? '' : 'off']
+            .filter(Boolean)
+            .join(' · '),
+          updateNote: codexShortUpdateNote(codexBin.chosen, codexBin.latest),
+          warning: found.codex === false ? 'codex is not on PATH' : undefined,
+        })}
         <Box flexDirection="row" gap={1} flexShrink={0}>
           <Button
             key="cx-toggle"
@@ -3128,9 +3268,21 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     </Box>
   )
 
+  const isCheckingVersions = !!(harnessVersions.isChecking || codexBin.isChecking)
+  const checkVersionsButton = (
+    <Button
+      key="h-check-versions"
+      label={isCheckingVersions ? 'Checking…' : 'Check versions'}
+      dimColor
+      onPress={() => {
+        if (!isCheckingVersions) refreshVersions()
+      }}
+    />
+  )
+
   const harnessesSection = () => (
     <Box flexDirection="column" gap={1}>
-      {sectionHead('Harnesses', 'Coding agents Claude can start in the background with agent_run. Each run gets a live card in the deck.')}
+      {sectionHead('Harnesses', 'Coding agents Claude can start in the background with agent_run. Each run gets a live card in the deck.', checkVersionsButton)}
       {codexRow}
       {hs.map(harnessRow)}
       {hs.length === 0 && <Text dimColor>No other harness yet.</Text>}
@@ -4279,6 +4431,10 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   if (view.mode === 'codex') {
     if (codexBin.at === undefined && !codexBin.isChecking) void findCodex($).catch(() => undefined)
     return orBack(() => frame(codexEditView(), false))
+  }
+  if (section === 'harnesses') {
+    if (codexBin.at === undefined && !codexBin.isChecking) void findCodex($).catch(() => undefined)
+    if (harnessVersions.at === undefined && !harnessVersions.isChecking) void checkHarnessVersions($).catch(() => undefined)
   }
   return orBack(() =>
     frame(section === 'routing' ? routingSection() : section === 'meters' ? metersSection() : harnessesSection(), true),

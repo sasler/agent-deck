@@ -4,9 +4,11 @@ import {
   applyStrataRecord,
   applyToCard,
   barSvg,
+  checkHarnessVersions,
   claudeLimits,
   copilotLimits,
   fmtCredits,
+  harnessVersionsAtom,
   isMeterShown,
   cacheHitPercent,
   clip,
@@ -16,6 +18,7 @@ import {
   newCodexCard,
   newStrataCard,
   parseCodexConfig,
+  refreshHarnessVersions,
   shortCommand,
   staleFor,
   strataTitle,
@@ -24,7 +27,7 @@ import {
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
-import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexUpdateNote, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, isFusionModel, modelQuery, parseLine, parseModels, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
+import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateNote, harnessVendor, isFusionModel, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
 
 test('builds codex exec arguments for new and resumed runs', async () => {
@@ -637,7 +640,7 @@ test('the edit form sets up a Copilot on its own API', async ($, on) => {
   expect(await ui.find({ text: /against http:\/\/127\.0\.0\.1:11434/ })).toBeDefined()
   await ui.press({ key: 'h-save' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /copilot · Copilot JSON · qwen3-coder · API http:\/\/127\.0\.0\.1:11434\/v1$/ })).toBeDefined()
+  expect(await ui.find({ text: /^copilot · qwen3-coder · API http:\/\/127\.0\.0\.1:11434\/v1$/ })).toBeDefined()
   await ui.press({ key: 'h-edit-copilot-api' } as never)
   await ui.redraw()
   expect((await ui.find({ key: 'h-provider-model-id' }))?.props.value).toBe('gpt-5.4')
@@ -809,7 +812,7 @@ test('the edit form lists a harness\'s models and picks one', async ($, on) => {
   expect(await ui.find({ text: /--model claude-next/ })).toBeDefined()
   await ui.press({ key: 'h-save' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /claude · Claude stream-json · claude-next/ })).toBeDefined()
+  expect(await ui.find({ text: /^claude · claude-next$/ })).toBeDefined()
   // Editing it again keeps the typed model in Other…'s field.
   await ui.press({ key: 'h-edit-claude-cli' } as never)
   await ui.redraw()
@@ -1087,7 +1090,7 @@ test('the Harnesses view adds, edits and switches off a harness', async ($, on) 
   expect(await ui.find({ text: /--model gpt-6\.1/ })).toBeDefined()
   await ui.press({ key: 'h-save' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /copilot · Copilot JSON · gpt-6\.1/ })).toBeDefined()
+  expect(await ui.find({ text: /^copilot · gpt-6\.1$/ })).toBeDefined()
   await ui.press({ key: 'h-toggle-copilot' } as never)
   await ui.redraw()
   expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'h-toggle-copilot' && (b as { text?: string }).text === 'Off')).toBe(true)
@@ -1164,10 +1167,10 @@ test('the built-in Codex toggles on and off from the harness row and Codex setti
   expect(addSelect?.props?.options?.length).toBeGreaterThan(0)
   expect(addSelect?.props?.options?.some(o => o.value === 'codex-cli' || o.label === 'Codex')).toBe(false)
   // The mount runs no session.start: the switch starts at its default, off.
-  expect(await ui.find({ text: /^off$/ })).toBeDefined()
+  expect(await ui.find({ text: /^codex.* · off$/ })).toBeDefined()
   await ui.press({ key: 'cx-toggle' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /live view of every Codex run/ })).toBeDefined()
+  expect(await ui.find({ text: /^codex.* · off$/ })).toBeUndefined()
   // Opening the Codex view shows a single On/Off toggle (no Custom harness mode).
   await ui.press({ key: 'cx-edit' } as never)
   await ui.redraw()
@@ -1184,7 +1187,7 @@ test('the built-in Codex toggles on and off from the harness row and Codex setti
   expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'cx-toggle' && (b as { text?: string }).text === 'Off')).toBe(true)
   await ui.press({ key: 'cx-done' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /^off$/ })).toBeDefined()
+  expect(await ui.find({ text: /^codex.* · off$/ })).toBeDefined()
   // Toggling back On from inside the Codex view turns it back on.
   await ui.press({ key: 'cx-edit' } as never)
   await ui.redraw()
@@ -1193,7 +1196,7 @@ test('the built-in Codex toggles on and off from the harness row and Codex setti
   expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'cx-toggle' && (b as { text?: string }).text === 'On')).toBe(true)
   await ui.press({ key: 'cx-done' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: /live view of every Codex run/ })).toBeDefined()
+  expect(await ui.find({ text: /^codex.* · off$/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -5308,5 +5311,318 @@ test('Task routing: editing a built-in task starts from its built-in description
   await settings.redraw()
   expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', target: 'copilot' }])
   expect(await settings.find({ text: builtIn })).toBeDefined()
+  await settings.unmount()
+})
+
+// ---------- CLI versions, vendors, product names & update notes ----------
+
+test('harnessVendor, productName and harnessNpmPackage map every preset and custom harness', () => {
+  const preset = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
+  expect(harnessVendor({ preset: 'codex-builtin' })).toBe('OpenAI')
+  expect(harnessVendor(preset('copilot'))).toBe('GitHub')
+  expect(harnessVendor(preset('copilot-api'))).toBe('GitHub')
+  expect(harnessVendor(preset('opencode'))).toBe('open source')
+  expect(harnessVendor(preset('gemini'))).toBe('Google')
+  expect(harnessVendor(preset('antigravity'))).toBe('Google')
+  expect(harnessVendor(preset('cursor'))).toBe('Cursor')
+  expect(harnessVendor(preset('claude-cli'))).toBe('Anthropic')
+  expect(harnessVendor(preset('custom'))).toBeUndefined()
+  expect(harnessVendor({ preset: undefined })).toBeUndefined()
+
+  expect(productName({ preset: 'codex-builtin' })).toBe('OpenAI Codex')
+  expect(productName(preset('copilot'))).toBe('GitHub Copilot')
+  expect(productName(preset('copilot-api'))).toBe('GitHub Copilot')
+  expect(productName(preset('opencode'))).toBe('OpenCode')
+  expect(productName(preset('gemini'))).toBe('Google Gemini')
+  expect(productName(preset('antigravity'))).toBe('Google Antigravity')
+  expect(productName(preset('cursor'))).toBe('Cursor Agent')
+  expect(productName(preset('claude-cli'))).toBe('Anthropic Claude Code')
+  expect(productName({ ...preset('custom'), name: 'My CLI' })).toBe('My CLI')
+
+  expect(harnessNpmPackage(preset('copilot'))).toBe('@github/copilot')
+  expect(harnessNpmPackage(preset('copilot-api'))).toBe('@github/copilot')
+  expect(harnessNpmPackage(preset('opencode'))).toBe('opencode-ai')
+  expect(harnessNpmPackage(preset('gemini'))).toBe('@google/gemini-cli')
+  expect(harnessNpmPackage(preset('claude-cli'))).toBe('@anthropic-ai/claude-code')
+  expect(harnessNpmPackage(preset('antigravity'))).toBeUndefined()
+  expect(harnessNpmPackage(preset('cursor'))).toBeUndefined()
+  expect(harnessNpmPackage(preset('custom'))).toBeUndefined()
+})
+
+test('parseCliVersion reads real CLI outputs, x.y versions, pre-releases and ANSI text', () => {
+  expect(parseCliVersion("GitHub Copilot CLI 1.0.125.\nRun 'copilot update' to check for updates.")).toBe('1.0.125')
+  expect(parseCliVersion('opencode v2.3.2')).toBe('2.3.2')
+  expect(parseCliVersion('1.5.30')).toBe('1.5.30')
+  expect(parseCliVersion('codex-cli 0.177.4')).toBe('0.177.4')
+  expect(parseCliVersion('2.1.346 (Claude Code)')).toBe('2.1.346')
+  expect(parseCliVersion('mycli v2.4')).toBe('2.4')
+  expect(parseCliVersion('tool 1.2.3-beta.1.')).toBe('1.2.3-beta.1')
+  expect(parseCliVersion('\x1b[32mopencode v2.3.2\x1b[0m')).toBe('2.3.2')
+  expect(parseCliVersion('no version printed')).toBeUndefined()
+})
+
+test('harnessUpdateNote picks npm, own updater or plain fallback only when latest > installed', () => {
+  const preset = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
+  // npm install uses the detected (or preset) npm package.
+  expect(
+    harnessUpdateNote(preset('opencode'), { version: '2.3.2', latest: '2.4.0', viaNpm: true, package: '@opencode/cli' }),
+  ).toBe('2.4.0 is out — update with: npm i -g @opencode/cli@latest')
+  expect(
+    harnessUpdateNote(preset('gemini'), { version: '0.1.0', latest: '0.2.0', viaNpm: true }),
+  ).toBe('0.2.0 is out — update with: npm i -g @google/gemini-cli@latest')
+
+  // Standalone installs use the CLI's own updater where known.
+  expect(
+    harnessUpdateNote(preset('copilot'), { version: '1.0.125', latest: '1.0.130', viaNpm: false, package: '@github/copilot' }),
+  ).toBe('1.0.130 is out — update with: copilot update')
+  expect(
+    harnessUpdateNote(preset('claude-cli'), { version: '2.1.346', latest: '2.1.400', viaNpm: false }),
+  ).toBe('2.1.400 is out — update with: claude update')
+  expect(
+    harnessUpdateNote(preset('opencode'), { version: '2.3.2', latest: '2.4.0', viaNpm: false }),
+  ).toBe('2.4.0 is out — update with: opencode upgrade')
+
+  // Otherwise falls back to plain instruction.
+  expect(
+    harnessUpdateNote(preset('gemini'), { version: '0.1.0', latest: '0.2.0', viaNpm: false }),
+  ).toBe('0.2.0 is out — update it the way you installed it')
+  expect(
+    harnessUpdateNote(preset('custom'), { version: '1.0.0', latest: '1.1.0', viaNpm: false }),
+  ).toBe('1.1.0 is out — update it the way you installed it')
+
+  // Up to date, ahead, or incomplete -> undefined.
+  expect(harnessUpdateNote(preset('copilot'), { version: '1.0.125', latest: '1.0.125', viaNpm: false })).toBeUndefined()
+  expect(harnessUpdateNote(preset('copilot'), { version: '1.0.130', latest: '1.0.125', viaNpm: false })).toBeUndefined()
+  expect(harnessUpdateNote(preset('antigravity'), { version: '1.5.30', viaNpm: false })).toBeUndefined()
+  expect(harnessUpdateNote(preset('copilot'), { latest: '1.0.130', viaNpm: false })).toBeUndefined()
+})
+
+test('checkHarnessVersions caches for 10 minutes, refreshes on saveHarnesses and TTL expiry, and opening Settings kicks off both cli-versions and findCodex', async ($, on) => {
+  const start = Date.UTC(2026, 11, 13, 9)
+  const clock = mock.clock(on, { now: start })
+  const copilot = fromPreset(PRESETS.find(p => p.id === 'copilot')!)
+  const disabledOc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), isEnabled: false }
+  memStore(on, { harnesses: [copilot, disabledOc], 'codex-enabled': false })
+  on('session.id', () => ({ value: 'sid-versions' }))
+  on('session.root', () => ({ value: 'C:\\src\\proj' }))
+  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('ui.close', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+
+  const states = new Map<string, unknown>()
+  on('state.set', (_$, e, next) => {
+    states.set(e.key, e.value)
+    return next(e)
+  })
+
+  const files = new Map<string, string>()
+  const norm = (p: string) => p.replace(/\\/g, '/')
+  on('fs.write', (_$, e) => {
+    files.set(norm(e.path), e.text)
+    return { value: undefined }
+  })
+  on('fs.read', (_$, e) => {
+    const text = files.get(norm(e.path))
+    return text === undefined ? { deny: 'not found' } : { value: text }
+  })
+
+  let cliVersionCalls = 0
+  let codexFindCalls = 0
+  let lastEntries: unknown[] = []
+  on('process.run', (_$, e) => {
+    const argv = (e as { argv?: string[] }).argv ?? []
+    if (argv.some(a => a.endsWith('/bin/cli-versions.mjs'))) {
+      cliVersionCalls++
+      const outFile = norm(argv[2] ?? '')
+      const inFile = norm(argv[3] ?? '')
+      lastEntries = JSON.parse(files.get(inFile) ?? '[]') as unknown[]
+      files.set(
+        outFile,
+        JSON.stringify({
+          at: start,
+          results: {
+            copilot: {
+              version: '1.0.125',
+              latest: '1.0.130',
+              viaNpm: false,
+              package: '@github/copilot',
+              path: 'C:\\WinGet\\copilot.exe',
+            },
+            opencode: {
+              version: '2.3.2',
+              latest: '2.5.1',
+              viaNpm: true,
+              package: '@opencode/cli',
+              path: 'C:\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe',
+            },
+          },
+        }),
+      )
+      return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (argv.some(a => a.endsWith('/bin/codex-find.mjs'))) {
+      codexFindCalls++
+      const outFile = norm(argv[2] ?? '')
+      files.set(
+        outFile,
+        JSON.stringify({
+          candidates: [{ path: 'C:\\Codex\\codex.exe', version: '0.177.4' }],
+          latest: '0.178.0',
+        }),
+      )
+      return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
+
+  // Opening Settings via the deck button kicks off both cli-versions (enabled harnesses only) and findCodex.
+  const deck = await mountPane($, 80)
+  await deck.press({ key: 'h-open' } as never)
+  await clock.settle()
+  expect(cliVersionCalls).toBe(1)
+  expect(codexFindCalls).toBe(1)
+  expect(lastEntries).toEqual([{ id: 'copilot', command: 'copilot', package: '@github/copilot' }])
+
+  expect(states.get('harnessVersions')).toEqual({
+    at: start,
+    isChecking: false,
+    results: {
+      copilot: {
+        version: '1.0.125',
+        latest: '1.0.130',
+        viaNpm: false,
+        path: 'C:\\WinGet\\copilot.exe',
+        updateNote: '1.0.130 is out — update with: copilot update',
+      },
+    },
+  })
+  const cx = states.get('codexBin') as { chosen?: { version?: string }; latest?: string } | undefined
+  expect(cx?.chosen?.version).toBe('0.177.4')
+  expect(cx?.latest).toBe('0.178.0')
+
+  // Within 10 minutes, reopening Settings uses the cached result without re-running.
+  await clock.advance(5 * 60_000)
+  await deck.press({ key: 'h-open' } as never)
+  await clock.settle()
+  expect(cliVersionCalls).toBe(1)
+  expect(codexFindCalls).toBe(1)
+
+  // Toggling OpenCode on calls saveHarnesses and triggers a fresh check for both enabled harnesses.
+  const settings = await mountSettings($, 80)
+  await settings.press({ key: 'h-toggle-opencode' } as never)
+  await clock.settle()
+  expect(cliVersionCalls).toBe(2)
+  expect(lastEntries).toEqual([
+    { id: 'copilot', command: 'copilot', package: '@github/copilot' },
+    { id: 'opencode', command: 'opencode', package: 'opencode-ai' },
+  ])
+  expect((states.get('harnessVersions') as { results: Record<string, { updateNote?: string }> }).results.opencode?.updateNote).toBe(
+    '2.5.1 is out — update with: npm i -g @opencode/cli@latest',
+  )
+
+  // After 10 minutes, reopening Settings expires both caches and re-checks.
+  await clock.advance(11 * 60_000)
+  await deck.press({ key: 'h-open' } as never)
+  await clock.settle()
+  expect(cliVersionCalls).toBe(3)
+  expect(codexFindCalls).toBe(2)
+
+  expect(typeof checkHarnessVersions).toBe('function')
+  expect(typeof refreshHarnessVersions).toBe('function')
+  expect(harnessVersionsAtom).toBeDefined()
+  await settings.unmount()
+  await deck.unmount()
+})
+
+test('harnessTitle, harnessIdHint, cliVersionLabel and codexShortUpdateNote word the Settings cards', () => {
+  const preset = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
+  // A harness that keeps its preset's name shows the product; a renamed one keeps its name, the product beside it.
+  expect(harnessTitle(preset('copilot'))).toEqual({ title: 'GitHub Copilot' })
+  expect(harnessTitle(preset('copilot-api'))).toEqual({ title: 'GitHub Copilot (own API)' })
+  expect(harnessTitle(preset('antigravity'))).toEqual({ title: 'Google Antigravity' })
+  expect(harnessTitle({ ...preset('copilot'), name: 'Copilot fast' })).toEqual({ title: 'Copilot fast', product: 'GitHub Copilot' })
+  expect(harnessTitle({ ...preset('opencode'), name: 'OpenCode on Ollama' })).toEqual({ title: 'OpenCode on Ollama' })
+  expect(harnessTitle({ ...preset('custom'), name: 'My CLI' })).toEqual({ title: 'My CLI' })
+
+  // The id shows only where agent_run needs one the card does not already make plain.
+  expect(harnessIdHint(preset('copilot'))).toBeUndefined()
+  expect(harnessIdHint(fromPreset(PRESETS.find(p => p.id === 'copilot')!, ['copilot']))).toBe('copilot-2')
+  expect(harnessIdHint(preset('custom'))).toBeUndefined()
+  expect(harnessIdHint({ ...preset('custom'), id: 'mycli', name: 'My CLI' })).toBe('mycli')
+
+  expect(cliVersionLabel('copilot', '1.0.125')).toBe('copilot 1.0.125')
+  expect(cliVersionLabel('agy', undefined, true)).toBe('agy checking…')
+  expect(cliVersionLabel('agy', undefined)).toBe('agy')
+  expect(cliVersionLabel('codex', '0.177.4', true)).toBe('codex 0.177.4')
+
+  expect(codexShortUpdateNote({ version: '0.177.4' }, '0.178.0')).toBe('0.178.0 is out — update with: npm i -g @openai/codex@latest')
+  expect(codexShortUpdateNote({ version: '0.177.4' }, '0.177.4')).toBeUndefined()
+  expect(codexShortUpdateNote(undefined, '0.178.0')).toBeUndefined()
+})
+
+test('Settings harness cards show the product, the CLI version and an update note, Codex the same way', async ($, on) => {
+  mock.clock(on)
+  const preset = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
+  const copilot = { ...preset('copilot'), model: 'mai-code-2' }
+  const copilotFast = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!, ['copilot']), name: 'Copilot fast' }
+  const opencode = { ...preset('opencode'), model: 'litellm/gpt-6-luna' }
+  const agy = preset('antigravity')
+  memStore(on, { harnesses: [copilot, copilotFast, opencode, agy], 'codex-enabled': false })
+  quietSession(on, 'sid-harness-cards')
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  let isChecking = false
+  const seeded: Record<string, () => unknown> = {
+    harnessVersions: () => ({
+      at: 1,
+      isChecking,
+      results: {
+        copilot: { version: '1.0.125', latest: '1.0.125', viaNpm: false },
+        opencode: { version: '2.3.2', latest: '2.5.1', viaNpm: true, updateNote: '2.5.1 is out — update with: npm i -g opencode-ai@latest' },
+        antigravity: { version: '1.5.30' },
+      },
+    }),
+    codexBin: () => ({ chosen: { path: 'C:\\npm\\codex.cmd', version: '0.177.4' }, latest: '0.178.0' }),
+  }
+  on('state.get', (_$, e, next) => (seeded[e.key] ? ({ value: { value: seeded[e.key]!(), version: 1 } } as never) : next(e)))
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  const settings = await mountSettings($, 80)
+  // The product's name, not the harness id repeated after it.
+  expect(await settings.find({ type: 'Text', text: /^● GitHub Copilot$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^● OpenCode$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^● Google Antigravity$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^● OpenAI Codex$/ })).toBeDefined()
+  for (const id of ['copilot', 'opencode', 'antigravity']) expect(await settings.find({ type: 'Text', text: new RegExp(`^ ${id}$|^● .* ${id}$`) })).toBeUndefined()
+  expect(await settings.find({ type: 'Text', text: /Copilot JSON/ })).toBeUndefined()
+  // A renamed second copy keeps its name, with the product and the id agent_run takes.
+  expect(await settings.find({ type: 'Text', text: /^● Copilot fast$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^ GitHub Copilot \(id copilot-2\)$/ })).toBeDefined()
+
+  // The CLI's version, then the model.
+  expect(await settings.find({ type: 'Text', text: /^copilot 1\.0\.125 · mai-code-2$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^opencode 2\.3\.2 · litellm\/gpt-6-luna$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^agy 1\.5\.30$/ })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: /^codex 0\.177\.4.* · off$/ })).toBeDefined()
+
+  // An update note only where a newer version is out.
+  expect(await settings.find({ type: 'Text', text: '2.5.1 is out — update with: npm i -g opencode-ai@latest' })).toBeDefined()
+  expect(await settings.find({ type: 'Text', text: '0.178.0 is out — update with: npm i -g @openai/codex@latest' })).toBeDefined()
+  expect((await settings.findAll({ type: 'Text', text: /is out — update/ })).length).toBe(2)
+
+  // Check versions, and Checking… while a check runs.
+  expect((await settings.find({ key: 'h-check-versions' }))?.text).toBe('Check versions')
+  await settings.press({ key: 'h-check-versions' } as never)
+  isChecking = true
+  await settings.redraw()
+  expect((await settings.find({ key: 'h-check-versions' }))?.text).toBe('Checking…')
   await settings.unmount()
 })

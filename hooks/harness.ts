@@ -4,13 +4,14 @@ import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage,
 
 // ---------- presets ----------
 
-export type Preset = Omit<Harness, 'isEnabled' | 'preset'> & { note: string }
+export type Preset = Omit<Harness, 'isEnabled' | 'preset'> & { note: string; vendor?: string }
 
 /** CLIs agent-deck knows how to read. Each one's args run it headless, printing JSON events. */
 export const PRESETS: Preset[] = [
   {
     id: 'copilot',
     name: 'Copilot',
+    vendor: 'GitHub',
     color: '#8957E5',
     command: 'copilot',
     args: '-p {prompt} --output-format json --allow-all-tools --model {model} --resume {session}',
@@ -20,6 +21,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'copilot-api',
     name: 'Copilot (own API)',
+    vendor: 'GitHub',
     color: '#6E40C9',
     command: 'copilot',
     args: '-p {prompt} --output-format json --allow-all-tools --model {model} --resume {session}',
@@ -32,6 +34,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'opencode',
     name: 'OpenCode',
+    vendor: 'open source',
     color: '#F59E0B',
     command: 'opencode',
     args: 'run --format json --model {model} --session {session} {prompt}',
@@ -41,6 +44,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'gemini',
     name: 'Gemini',
+    vendor: 'Google',
     color: '#4285F4',
     command: 'gemini',
     args: '-p {prompt} --output-format stream-json --yolo --model {model} --resume {session}',
@@ -50,6 +54,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'antigravity',
     name: 'Antigravity',
+    vendor: 'Google',
     color: '#3186FF',
     command: 'agy',
     args: '--output-format stream-json --disable-slash-commands --dangerously-skip-permissions --model {model} --conversation {session} -p {prompt}',
@@ -61,6 +66,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'cursor',
     name: 'Cursor',
+    vendor: 'Cursor',
     color: '#9CA3AF',
     command: 'cursor-agent',
     args: '-p {prompt} --output-format stream-json --force --model {model} --resume {session}',
@@ -70,6 +76,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'claude-cli',
     name: 'Claude Code',
+    vendor: 'Anthropic',
     color: 'claude',
     command: 'claude',
     args: '-p {prompt} --output-format stream-json --verbose --model {model} --resume {session}',
@@ -100,9 +107,76 @@ export const PARSERS: { value: HarnessParser; label: string }[] = [
 export const fromPreset = (p: Preset, taken: readonly string[] = []): Harness => {
   let id = p.id === 'custom' ? 'custom' : p.id
   for (let i = 2; taken.includes(id); i++) id = `${p.id}-${i}`
-  const { note: _note, ...rest } = p
+  const { note: _note, vendor: _vendor, ...rest } = p
   return { ...rest, id, isEnabled: true, preset: p.id }
 }
+
+/** Vendor per preset id (including built-in Codex); absent for custom harnesses. */
+export const PRESET_VENDORS: Readonly<Record<string, string>> = {
+  'codex-builtin': 'OpenAI',
+  ...Object.fromEntries(PRESETS.filter(p => p.vendor).map(p => [p.id, p.vendor!])),
+}
+
+/** Full product name per preset id (including built-in Codex). */
+export const PRESET_PRODUCTS: Readonly<Record<string, string>> = {
+  'codex-builtin': 'OpenAI Codex',
+  copilot: 'GitHub Copilot',
+  'copilot-api': 'GitHub Copilot',
+  opencode: 'OpenCode',
+  gemini: 'Google Gemini',
+  antigravity: 'Google Antigravity',
+  cursor: 'Cursor Agent',
+  'claude-cli': 'Anthropic Claude Code',
+}
+
+/** Known npm package per preset for latest-version lookups; absent where no npm package applies. */
+export const PRESET_NPM_PACKAGES: Readonly<Record<string, string>> = {
+  copilot: '@github/copilot',
+  'copilot-api': '@github/copilot',
+  opencode: 'opencode-ai',
+  gemini: '@google/gemini-cli',
+  'claude-cli': '@anthropic-ai/claude-code',
+}
+
+/** The vendor behind a harness's preset (e.g. "GitHub", "Google", "open source"); undefined for custom harnesses. */
+export const harnessVendor = (h: Pick<Harness, 'preset'>): string | undefined =>
+  h.preset ? PRESET_VENDORS[h.preset] : undefined
+
+/** Full product name for a harness (e.g. "GitHub Copilot", "OpenAI Codex"); falls back to the harness's own name. */
+export const productName = (h: Pick<Harness, 'preset'> & { name?: string }): string =>
+  (h.preset && PRESET_PRODUCTS[h.preset]) || h.name || ''
+
+/**
+ * The name a harness's Settings card shows. A harness that keeps its preset's name shows the full
+ * product name ("GitHub Copilot"); a renamed one shows its own name, with the product beside it
+ * unless the name already says it.
+ */
+export const harnessTitle = (h: Pick<Harness, 'preset' | 'name'>): { title: string; product?: string } => {
+  const name = h.name.trim()
+  const product = h.preset ? PRESET_PRODUCTS[h.preset] : undefined
+  if (!product) return { title: name || h.preset || '' }
+  const presetName = PRESETS.find(p => p.id === h.preset)?.name
+  // "Copilot (own API)" keeps its "(own API)": it tells the two Copilot presets apart.
+  if (!name || name === presetName) return { title: product + (presetName?.match(/\s*\([^)]*\)$/)?.[0] ?? '') }
+  return name.toLowerCase().includes(product.toLowerCase()) ? { title: name } : { title: name, product }
+}
+
+/**
+ * The harness id a Settings card shows, only where the card does not already make it plain:
+ * a second copy of a preset ("copilot-2"), or a custom harness whose id is not its name.
+ */
+export const harnessIdHint = (h: Pick<Harness, 'id' | 'preset' | 'name'>): string | undefined => {
+  if (h.preset && h.preset !== 'custom') return h.id === h.preset ? undefined : h.id
+  return h.id === h.name.trim().toLowerCase() ? undefined : h.id
+}
+
+/** "copilot 1.0.125": a CLI's command and installed version; "checking…" while a check runs and none is known yet. */
+export const cliVersionLabel = (command: string, version: string | undefined, isChecking?: boolean): string =>
+  [command.trim(), version ?? (isChecking ? 'checking…' : '')].filter(Boolean).join(' ')
+
+/** Known npm package for a harness's preset, used to check for updates when not installed via npm. */
+export const harnessNpmPackage = (h: Pick<Harness, 'preset'>): string | undefined =>
+  h.preset ? PRESET_NPM_PACKAGES[h.preset] : undefined
 
 // ---------- your own API (BYOK) ----------
 
@@ -2592,6 +2666,44 @@ export const codexUpdateNote = (chosen: CodexCandidate | undefined, latest: stri
   chosen?.version && latest && compareVersions(latest, chosen.version) > 0
     ? `Codex ${latest} is out; agent-deck starts ${chosen.version}. Update with: ${CODEX_UPDATE_COMMAND}`
     : undefined
+
+/** Extracts the first x.y or x.y.z (with optional pre-release) version from a CLI's `--version` output. */
+export const parseCliVersion = (text: string): string | undefined =>
+  stripAnsi(text).match(/(?:^|[^\w.])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/)?.[1]
+
+const OWN_UPDATER_BY_PRESET: Readonly<Record<string, string>> = {
+  copilot: 'copilot update',
+  'copilot-api': 'copilot update',
+  'claude-cli': 'claude update',
+  opencode: 'opencode upgrade',
+}
+
+const OWN_UPDATER_BY_PARSER: Partial<Record<HarnessParser, string>> = {
+  copilot: 'copilot update',
+  claude: 'claude update',
+  opencode: 'opencode upgrade',
+}
+
+/**
+ * Plain-English update note when a newer version of a harness's CLI is out:
+ * `npm i -g <pkg>@latest` for npm installs, the CLI's own updater where known,
+ * or "update it the way you installed it". Undefined when up to date or unknown.
+ */
+export const harnessUpdateNote = (
+  h: Pick<Harness, 'preset' | 'parser'> | undefined,
+  info: { version?: string; latest?: string; viaNpm?: boolean; package?: string } | undefined,
+): string | undefined => {
+  if (!info?.version || !info.latest || compareVersions(info.latest, info.version) <= 0) return undefined
+  const pkg = info.package || (h ? harnessNpmPackage(h) : undefined)
+  if (info.viaNpm && pkg) return `${info.latest} is out — update with: npm i -g ${pkg}@latest`
+  const own = (h?.preset && OWN_UPDATER_BY_PRESET[h.preset]) || (h?.parser && OWN_UPDATER_BY_PARSER[h.parser])
+  if (own) return `${info.latest} is out — update with: ${own}`
+  return `${info.latest} is out — update it the way you installed it`
+}
+
+/** The short update note for the built-in Codex, worded like a harness's: "0.178.0 is out — update with: npm i -g @openai/codex@latest". */
+export const codexShortUpdateNote = (chosen: Pick<CodexCandidate, 'version'> | undefined, latest: string | undefined): string | undefined =>
+  chosen?.version && latest && compareVersions(latest, chosen.version) > 0 ? `${latest} is out — update with: ${CODEX_UPDATE_COMMAND}` : undefined
 
 /**
  * Why `model` can't run on the chosen Codex, or undefined when it can (or can't be told:

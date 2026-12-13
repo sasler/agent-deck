@@ -170,6 +170,23 @@ export type CodexBin = {
   isUpdating?: boolean
 }
 
+/** Installed and latest CLI version info for one harness, from bin/cli-versions.mjs. */
+export type HarnessVersion = {
+  version?: string
+  latest?: string
+  viaNpm?: boolean
+  path?: string
+  error?: string
+  updateNote?: string
+}
+
+/** Installed and latest CLI versions for the enabled harnesses. */
+export type HarnessVersions = {
+  at?: number
+  isChecking?: boolean
+  results: Record<string, HarnessVersion>
+}
+
 export type LimitWindow = {
   /** Short tag for the one-line meter: 5h, 7d, mo. */
   label: string
@@ -296,6 +313,8 @@ declare module 'claude-code' {
       codexEnabled: boolean
       /** The Codex CLIs found and the one runs start with. */
       codexBin: CodexBin
+      /** Installed and latest CLI versions for the enabled harnesses. */
+      harnessVersions: HarnessVersions
       meters: MeterChoice
       /** Task routing: who does each kind of task, and whether Claude is told. */
       routing: Routing

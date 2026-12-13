@@ -38,7 +38,7 @@ Open the **Agent Deck** pane (`/agent-deck`, or the **Agents** button above the 
 
 A row of tabs at the top switches between the sections:
 
-- **Harnesses**: Codex and the other coding-agent CLIs, each on a card with its **On/Off** switch and **Edit** (Codex's **Edit** opens how Codex runs and which Codex CLI it starts, just like the other harnesses);
+- **Harnesses**: Codex and the other coding-agent CLIs, each on a card with its **On/Off** switch and **Edit** (Codex's **Edit** turns the built-in Codex on or off and picks which Codex CLI it starts). Each card names the product (for example **GitHub Copilot** or **Google Antigravity**), then the CLI with its installed version and the model (`copilot 1.0.125 · mai-code-2`). When a newer version is out, a line under it says so and gives the command that updates it: `npm i -g <package>@latest` for an npm install, else the CLI's own updater (`copilot update`, `claude update`, `opencode upgrade`). Antigravity and Cursor show their version only, since there is nowhere to look up their latest one. agent-deck checks the versions when you open the settings, at most every ten minutes; **Check versions** next to the heading checks again right away;
 - **Task routing**: who does each kind of work (see [Task routing](#task-routing-who-does-which-kind-of-task));
 - **Usage meters**: which providers' limits show, and the Antigravity view.
 
