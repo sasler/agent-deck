@@ -64,7 +64,8 @@ export type RouteFallback = RouteTarget & { id?: string }
  * `fallbacks` are tried in order when the primary's usage limit is at or above `fallbackAt`
  * or the primary is unavailable.
  */
-export type TaskRoute = RouteTarget & { task: string; fallbacks?: RouteFallback[] }
+/** One kind of task: its name, what it covers (told to Claude so it knows when to use it), its agent and its fallbacks. */
+export type TaskRoute = RouteTarget & { task: string; hint?: string; fallbacks?: RouteFallback[] }
 
 /** Task routing: the table, whether Claude is told to follow it, and the usage-limit threshold for fallbacks. */
 export type Routing = { isOn: boolean; routes: TaskRoute[]; fallbackAt?: number }
@@ -157,8 +158,8 @@ export type AgentCard = {
 
 /** The Codex CLIs agent-deck found and the one runs start with. */
 export type CodexBin = {
-  candidates?: { path: string; version?: string; models?: string[]; error?: string }[]
-  chosen?: { path: string; version?: string; models?: string[] }
+  candidates?: { path: string; version?: string; models?: string[]; viaNpm?: boolean; isGlobalNpm?: boolean; package?: string; error?: string }[]
+  chosen?: { path: string; version?: string; models?: string[]; viaNpm?: boolean; isGlobalNpm?: boolean; package?: string }
   latest?: string
   override?: string
   /** The override came from CODEX_PATH, not the settings. */
@@ -167,6 +168,35 @@ export type CodexBin = {
   at?: number
   isChecking?: boolean
   isUpdating?: boolean
+}
+
+/** Installed and latest CLI version info for one harness, from bin/cli-versions.mjs. */
+export type HarnessVersion = {
+  version?: string
+  latest?: string
+  viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
+  path?: string
+  error?: string
+  updateNote?: string
+}
+
+/** Installed and latest CLI versions for the enabled harnesses. */
+export type HarnessVersions = {
+  at?: number
+  isChecking?: boolean
+  results: Record<string, HarnessVersion>
+}
+
+export type HarnessUpdatePhase = 'confirm' | 'updating' | 'checking' | 'failed'
+
+/** Per-card CLI update confirmation, progress and error state (keyed by harness id or 'codex'). */
+export type HarnessUpdateState = {
+  phase: HarnessUpdatePhase
+  display: string
+  error?: string
+  target?: string
 }
 
 export type LimitWindow = {
@@ -281,6 +311,10 @@ declare module 'claude-code' {
       settingsInline: boolean
       /** What is typed in Task routing's Add a task field. */
       taskDraft: string
+      /** What is typed in Task routing's "When to use it" field for a new task. */
+      taskHintDraft: string
+      /** The task card being edited (`task` empty when none), with its name and description as typed. */
+      taskEdit: { task: string; name: string; hint: string }
       /** Task names whose routing Model field is typing a custom id via Other…. */
       routeTyping: string[]
       /** Model picker group path and search text, keyed `h` for the edit view and `r-<task>` for routing cards. */
@@ -291,6 +325,10 @@ declare module 'claude-code' {
       codexEnabled: boolean
       /** The Codex CLIs found and the one runs start with. */
       codexBin: CodexBin
+      /** Installed and latest CLI versions for the enabled harnesses. */
+      harnessVersions: HarnessVersions
+      /** Per-card CLI update confirmation, progress and error state (keyed by harness id or 'codex'). */
+      harnessUpdates: Record<string, HarnessUpdateState>
       meters: MeterChoice
       /** Task routing: who does each kind of task, and whether Claude is told. */
       routing: Routing

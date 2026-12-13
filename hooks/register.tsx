@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput, ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteFallback, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessUpdateState, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteFallback, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
 import {
   AGENT_RESULT_SPEC,
   AGY_VIEWS,
@@ -42,6 +42,7 @@ import {
   CODEX_UPDATE_COMMAND,
   DEFAULT_ROUTING,
   DEFAULT_TASKS,
+  withDefaultTasks,
   DELIVERY_CLAIM_TTL_MS,
   deliveryClaim,
   deliveryRunKey,
@@ -64,6 +65,7 @@ import {
   routingContext,
   routingNote,
   taskHint,
+  cleanTaskHint,
   taskSlug,
   PARSERS,
   PRESETS,
@@ -73,16 +75,28 @@ import {
   applyHarnessEvent,
   codexFailure,
   codexModelProblem,
+  codexUpdateAction,
   codexUpdateNote,
+  compareVersions,
+  cliVersionLabel,
   copilotOptionsError,
+  harnessIdHint,
+  harnessTitle,
   harnessArgs,
   harnessCommand,
   fromPreset,
   harnessError,
   harnessFailure,
+  harnessNpmPackage,
+  harnessUpdateAction,
+  harnessUpdateNote,
+  harnessVendor,
+  type HarnessUpdateAction,
+  updateTargetKey,
   modelQuery,
   parseLine,
   parseModels,
+  productName,
   providerEnv,
   providerTypesFor,
   redactSecrets,
@@ -91,6 +105,7 @@ import {
   type CopilotRunOptions,
   pickCodex,
   slugId,
+  storedHarnesses,
   type CodexCandidate,
   type CodexFind,
   withFusion,
@@ -137,11 +152,20 @@ const viewAtom = atom({ plugin: 'agent-deck', key: 'harnessView' } as const, { m
 const settingsSectionAtom = atom({ plugin: 'agent-deck', key: 'settingsSection' } as const, 'harnesses' as SettingsSection)
 const settingsInlineAtom = atom({ plugin: 'agent-deck', key: 'settingsInline' } as const, false)
 const taskDraftAtom = atom({ plugin: 'agent-deck', key: 'taskDraft' } as const, '')
+const taskHintDraftAtom = atom({ plugin: 'agent-deck', key: 'taskHintDraft' } as const, '')
+/** The task card open for editing (`task` empty when none), with its name and description as typed. */
+const NO_TASK_EDIT = { task: '', name: '', hint: '' }
+const taskEditAtom = atom({ plugin: 'agent-deck', key: 'taskEdit' } as const, NO_TASK_EDIT)
 const routeTypingAtom = atom({ plugin: 'agent-deck', key: 'routeTyping' } as const, [] as string[])
 const modelPickerAtom = atom({ plugin: 'agent-deck', key: 'modelPicker' } as const, {} as Record<string, { group?: string[]; filter?: string }>)
 const foundAtom = atom({ plugin: 'agent-deck', key: 'found' } as const, {} as Record<string, boolean>)
 const codexAtom = atom({ plugin: 'agent-deck', key: 'codexEnabled' } as const, false)
 const codexBinAtom = atom({ plugin: 'agent-deck', key: 'codexBin' } as const, {} as CodexBin)
+export const harnessVersionsAtom = atom({ plugin: 'agent-deck', key: 'harnessVersions' } as const, { results: {} } as HarnessVersions)
+export const harnessUpdatesAtom = atom(
+  { plugin: 'agent-deck', key: 'harnessUpdates' } as const,
+  {} as Record<string, HarnessUpdateState>,
+)
 const DEFAULT_METERS: MeterChoice = { mode: 'all', selected: METER_PROVIDERS.map(m => m.id) }
 const AGY_ACCENT = '#3186FF'
 const metersAtom = atom({ plugin: 'agent-deck', key: 'meters' } as const, DEFAULT_METERS)
@@ -1037,6 +1061,7 @@ const CODEX_FIND_TTL_MS = 10 * 60_000
 type CodexFound = { at: number; find: CodexFind; chosen?: CodexCandidate }
 let codexFound: CodexFound | undefined
 let codexFinding: Promise<CodexFound> | undefined
+let codexFindGen = 0
 let codexNoteShown = ''
 
 /** The Codex path set by hand: CODEX_PATH, else the one saved in the Codex settings. */
@@ -1049,38 +1074,53 @@ const codexOverride = async ($: $T): Promise<string | undefined> => {
 
 /**
  * Finds every Codex CLI (bin/codex-find.mjs) and picks the newest, or the override.
- * Kept for ten minutes; `force` looks again, `update` first runs npm's update.
+ * Kept for ten minutes; `force` looks again. Overlapping checks never let a stale
+ * result overwrite a newer one.
  */
-const findCodex = async ($: $T, opts: { force?: boolean; update?: boolean } = {}): Promise<CodexFound> => {
+const findCodex = async ($: $T, opts: { force?: boolean } = {}): Promise<CodexFound> => {
   const now = await $.clock.now()
-  if (!opts.force && !opts.update && codexFound && now - codexFound.at < CODEX_FIND_TTL_MS) return codexFound
-  if (codexFinding && !opts.update) return codexFinding
-  await update($, codexBinAtom, cur => ({ ...cur, isChecking: true, isUpdating: !!opts.update }))
+  const curBin = await read($, codexBinAtom)
+  if (!opts.force && codexFound && curBin.at === codexFound.at && now - codexFound.at < CODEX_FIND_TTL_MS) return codexFound
+  if (!opts.force && codexFinding) return codexFinding
+  const gen = ++codexFindGen
+  await update($, codexBinAtom, cur => ({ ...cur, isChecking: true }))
   const finding = (async () => {
     const root = await runsRoot($)
     if (!root) throw new Error('no home directory (USERPROFILE/HOME)')
-    const file = `${root}/codex-find.json`
+    const runId = await newRunId($)
+    const file = `${root}/codex-find-${runId}.json`
     const override = await codexOverride($)
     const args = ['node', `${$.plugin.root}/bin/codex-find.mjs`, file]
     if (override) args.push('--override', override)
-    if (opts.update) args.push('--update')
     await $.fs.write(file, '')
-    await $.process.run(args, { timeoutMs: opts.update ? 360_000 : 60_000 }).catch(() => undefined)
+    await $.process.run(args, { timeoutMs: 60_000 }).catch(() => undefined)
     let find: CodexFind = { candidates: [], error: 'the Codex finder wrote nothing (it needs Node.js on PATH)' }
     try {
       find = JSON.parse((await readText($, file)) ?? '') as CodexFind
     } catch {}
-    codexFound = { at: await $.clock.now(), find, chosen: pickCodex(find) }
+    const result: CodexFound = { at: await $.clock.now(), find, chosen: pickCodex(find) }
     const isEnvOverride = !!(await $.env.get('CODEX_PATH'))?.trim()
-    await update($, codexBinAtom, () => ({ ...find, chosen: codexFound!.chosen, at: codexFound!.at, override, isEnvOverride }))
-    return codexFound
+    if (gen === codexFindGen) {
+      codexFound = result
+      await update($, codexBinAtom, cur => ({
+        ...find,
+        chosen: result.chosen,
+        at: result.at,
+        override,
+        isEnvOverride,
+        ...(cur.isUpdating ? { isUpdating: true } : {}),
+        ...(cur.updateError && !find.updateError ? { updateError: cur.updateError } : {}),
+      }))
+      await reconcileCodexUpdate($, result.chosen, result.find.latest)
+    }
+    return result
   })()
   codexFinding = finding
   try {
     return await finding
   } finally {
     if (codexFinding === finding) codexFinding = undefined
-    await update($, codexBinAtom, cur => ({ ...cur, isChecking: false, isUpdating: false }))
+    if (gen === codexFindGen) await update($, codexBinAtom, cur => ({ ...cur, isChecking: false })).catch(() => undefined)
   }
 }
 
@@ -1572,6 +1612,545 @@ const detectHarnesses = async ($: $T, list: readonly Harness[]) => {
   return found
 }
 
+const HARNESS_VERSIONS_TTL_MS = 10 * 60_000
+let harnessVersionsCheckedAt: number | undefined
+let harnessVersionsSig = ''
+let harnessVersionsGen = 0
+let harnessVersionsChecking: Promise<HarnessVersions> | undefined
+
+const currentHarnesses = async ($: $T): Promise<Harness[]> => {
+  const fromAtom = await read($, harnessesAtom)
+  return fromAtom.length ? fromAtom : harnessList
+}
+
+/**
+ * Drops pending update confirmations whose action or target version changed after a version recheck,
+ * and clears stale failures once the CLI has reached the target version. Never touches in-flight updates.
+ */
+const reconcileHarnessUpdates = async ($: $T, list: readonly Harness[], results: Record<string, HarnessVersion>) => {
+  const snapshot = await read($, harnessUpdatesAtom)
+  if (!Object.keys(snapshot).some(k => k !== 'codex')) return
+  await update($, harnessUpdatesAtom, cur => {
+    let changed = false
+    const next: Record<string, HarnessUpdateState> = { ...cur }
+    for (const [id, entry] of Object.entries(cur)) {
+      if (id === 'codex' || entry.phase === 'updating' || entry.phase === 'checking') continue
+      const h = list.find(x => x.id === id)
+      const info = h && h.isEnabled ? results[id] : undefined
+      const action = h && h.isEnabled ? harnessUpdateAction(h, info) : undefined
+      if (entry.phase === 'confirm') {
+        const stillValid =
+          !!action &&
+          action.kind !== 'manual' &&
+          action.display === entry.display &&
+          (entry.target === undefined || info?.latest === entry.target)
+        if (!stillValid) {
+          delete next[id]
+          changed = true
+        }
+      } else if (entry.phase === 'failed') {
+        if (info?.version && entry.target && compareVersions(info.version, entry.target) >= 0) {
+          delete next[id]
+          changed = true
+        }
+      }
+    }
+    return changed ? next : cur
+  })
+}
+
+const reconcileCodexUpdate = async ($: $T, chosen: CodexCandidate | undefined, latest: string | undefined) => {
+  const snapshot = await read($, harnessUpdatesAtom)
+  if (!snapshot.codex) return
+  await update($, harnessUpdatesAtom, cur => {
+    const entry = cur.codex
+    if (!entry || entry.phase === 'updating' || entry.phase === 'checking') return cur
+    const action = codexUpdateAction(chosen, latest)
+    if (entry.phase === 'confirm') {
+      const stillValid =
+        !!action &&
+        action.kind !== 'manual' &&
+        action.display === entry.display &&
+        (entry.target === undefined || latest === entry.target)
+      if (!stillValid) {
+        const next = { ...cur }
+        delete next.codex
+        return next
+      }
+    } else if (entry.phase === 'failed') {
+      if (chosen?.version && entry.target && compareVersions(chosen.version, entry.target) >= 0) {
+        const next = { ...cur }
+        delete next.codex
+        return next
+      }
+    }
+    return cur
+  })
+}
+
+/**
+ * Checks installed and latest published CLI versions for enabled harnesses via bin/cli-versions.mjs.
+ * Cached for ten minutes (or until the enabled harnesses or their commands change); `force` re-checks now.
+ * Overlapping checks never let a stale result overwrite a newer one.
+ */
+export const checkHarnessVersions = async ($: $T, opts: { force?: boolean } = {}): Promise<HarnessVersions> => {
+  const now = await $.clock.now()
+  const list = await currentHarnesses($)
+  const enabled = list.filter(h => h.isEnabled && h.command.trim())
+  const entries = enabled.map(h => {
+    const pkg = harnessNpmPackage(h)
+    return pkg ? { id: h.id, command: h.command, package: pkg } : { id: h.id, command: h.command }
+  })
+  const sig = entries.map(e => `${e.id}\0${e.command}\0${e.package ?? ''}`).join('\n')
+  const current = await read($, harnessVersionsAtom)
+  if (
+    !opts.force &&
+    current.at !== undefined &&
+    harnessVersionsCheckedAt === current.at &&
+    now - current.at < HARNESS_VERSIONS_TTL_MS &&
+    sig === harnessVersionsSig
+  ) {
+    return current
+  }
+  if (!opts.force && harnessVersionsChecking && sig === harnessVersionsSig) return harnessVersionsChecking
+  if (!entries.length) {
+    harnessVersionsGen++
+    harnessVersionsCheckedAt = now
+    harnessVersionsSig = ''
+    const empty: HarnessVersions = { at: now, isChecking: false, results: {} }
+    await update($, harnessVersionsAtom, () => empty)
+    await reconcileHarnessUpdates($, list, {})
+    return empty
+  }
+
+  const gen = ++harnessVersionsGen
+  harnessVersionsSig = sig
+  await update($, harnessVersionsAtom, cur => ({ ...cur, isChecking: true }))
+  const checking = (async (): Promise<HarnessVersions> => {
+    const root = await harnessRunsRoot($)
+    if (!root) {
+      const done: HarnessVersions = { ...current, at: await $.clock.now(), isChecking: false }
+      if (gen === harnessVersionsGen) {
+        harnessVersionsCheckedAt = done.at
+        await update($, harnessVersionsAtom, () => done)
+      }
+      return done
+    }
+    const runId = await newRunId($)
+    const inFile = `${root}/cli-versions-in-${runId}.json`
+    const outFile = `${root}/cli-versions-out-${runId}.json`
+    await $.fs.write(inFile, JSON.stringify(entries))
+    await $.fs.write(outFile, '')
+    await $.process.run(['node', `${$.plugin.root}/bin/cli-versions.mjs`, outFile, inFile], { timeoutMs: 45_000 }).catch(() => undefined)
+    type RawResult = {
+      version?: string
+      path?: string
+      viaNpm?: boolean
+      isGlobalNpm?: boolean
+      package?: string
+      latest?: string
+      error?: string
+    }
+    let raw: { at?: number; results?: Record<string, RawResult> } = {}
+    try {
+      raw = JSON.parse((await readText($, outFile)) ?? '') as typeof raw
+    } catch {}
+    const results: Record<string, HarnessVersion> = {}
+    for (const h of enabled) {
+      const r = raw.results?.[h.id]
+      if (!r) continue
+      const detectedPkg = (r.viaNpm || r.isGlobalNpm) && r.package ? r.package : undefined
+      const info: HarnessVersion = {
+        ...(r.version ? { version: r.version } : {}),
+        ...(r.latest ? { latest: r.latest } : {}),
+        ...(r.viaNpm !== undefined ? { viaNpm: r.viaNpm } : {}),
+        ...(r.isGlobalNpm !== undefined ? { isGlobalNpm: r.isGlobalNpm } : {}),
+        ...(detectedPkg ? { package: detectedPkg } : {}),
+        ...(r.path ? { path: r.path } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      }
+      const updateNote = harnessUpdateNote(h, info)
+      results[h.id] = updateNote ? { ...info, updateNote } : info
+    }
+    const at = await $.clock.now()
+    const next: HarnessVersions = { at, isChecking: false, results }
+    if (gen === harnessVersionsGen) {
+      harnessVersionsCheckedAt = at
+      await update($, harnessVersionsAtom, () => next)
+      await reconcileHarnessUpdates($, list, results)
+    }
+    return next
+  })()
+  harnessVersionsChecking = checking
+  try {
+    return await checking
+  } finally {
+    if (harnessVersionsChecking === checking) harnessVersionsChecking = undefined
+    if (gen === harnessVersionsGen) await update($, harnessVersionsAtom, cur => ({ ...cur, isChecking: false })).catch(() => undefined)
+  }
+}
+
+/** Re-checks installed and latest CLI versions for enabled harnesses and built-in Codex. */
+export const refreshHarnessVersions = ($: $T) =>
+  Promise.all([
+    checkHarnessVersions($, { force: true }).catch(() => undefined),
+    findCodex($, { force: true }).catch(() => undefined),
+  ])
+
+// ---------- CLI updates (confirm -> bin/cli-update.mjs -> forced version verification) ----------
+
+type RunnableUpdateAction = Extract<HarnessUpdateAction, { kind: 'npm' | 'self' }>
+type TrackedUpdateCard = {
+  id: string
+  product: string
+  target?: string
+  isCodex: boolean
+  requireTarget: boolean
+}
+type InFlightUpdate = {
+  targetKey: string
+  display: string
+  phase: 'updating' | 'checking'
+  cards: Map<string, TrackedUpdateCard>
+  promise: Promise<void>
+}
+const inFlightUpdates = new Map<string, InFlightUpdate>()
+
+type ResolvedCardUpdate = {
+  id: string
+  action: RunnableUpdateAction
+  targetKey: string
+  product: string
+  target?: string
+  isCodex: boolean
+}
+
+const resolveCardUpdate = (
+  id: string,
+  list: readonly Harness[],
+  versions: HarnessVersions,
+  codexBin: CodexBin,
+): ResolvedCardUpdate | undefined => {
+  if (id === 'codex') {
+    const action = codexUpdateAction(codexBin.chosen, codexBin.latest)
+    if (!action || action.kind === 'manual') return undefined
+    return {
+      id: 'codex',
+      action,
+      targetKey: updateTargetKey(action, codexBin.chosen?.path),
+      product: productName({ preset: 'codex-builtin' }),
+      target: codexBin.latest,
+      isCodex: true,
+    }
+  }
+  const h = list.find(x => x.id === id)
+  if (!h || !h.isEnabled) return undefined
+  const info = versions.results[id]
+  const action = harnessUpdateAction(h, info)
+  if (!action || action.kind === 'manual') return undefined
+  return {
+    id,
+    action,
+    targetKey: updateTargetKey(action, info?.path),
+    product: productName(h) || h.name || h.id,
+    target: info?.latest,
+    isCodex: false,
+  }
+}
+
+/** All cards currently eligible for the same install target (shared CLI path or global npm package). */
+const cardsSharingTarget = (
+  primary: ResolvedCardUpdate,
+  list: readonly Harness[],
+  versions: HarnessVersions,
+  codexBin: CodexBin,
+): Map<string, TrackedUpdateCard> => {
+  const shared = new Map<string, TrackedUpdateCard>()
+  const add = (r: ResolvedCardUpdate) => {
+    shared.set(r.id, {
+      id: r.id,
+      product: r.product,
+      target: r.target,
+      isCodex: r.isCodex,
+      requireTarget: true,
+    })
+  }
+  add(primary)
+  const codexResolved = resolveCardUpdate('codex', list, versions, codexBin)
+  if (codexResolved && codexResolved.targetKey === primary.targetKey) add(codexResolved)
+  for (const h of list) {
+    if (!h.isEnabled || h.id === primary.id) continue
+    const r = resolveCardUpdate(h.id, list, versions, codexBin)
+    if (r && r.targetKey === primary.targetKey) add(r)
+  }
+  return shared
+}
+
+/**
+ * Starts (or joins) one validated CLI update per install target via bin/cli-update.mjs,
+ * then forces a version recheck and verifies the installed CLI reached the target version.
+ */
+const executeCliUpdate = (
+  $: $T,
+  targetKey: string,
+  action: RunnableUpdateAction,
+  initialCards: Map<string, TrackedUpdateCard>,
+): Promise<void> => {
+  const existing = inFlightUpdates.get(targetKey)
+  if (existing) {
+    const added: TrackedUpdateCard[] = []
+    for (const [cid, card] of initialCards) {
+      if (!existing.cards.has(cid)) {
+        existing.cards.set(cid, card)
+        added.push(card)
+      }
+    }
+    if (added.length) {
+      void update($, harnessUpdatesAtom, cur => {
+        const next = { ...cur }
+        for (const c of added) {
+          next[c.id] = { phase: existing.phase, display: existing.display, ...(c.target ? { target: c.target } : {}) }
+        }
+        return next
+      })
+    }
+    return existing.promise
+  }
+
+  const entry: InFlightUpdate = {
+    targetKey,
+    display: action.display,
+    phase: 'updating',
+    cards: new Map(initialCards),
+    promise: Promise.resolve(),
+  }
+  inFlightUpdates.set(targetKey, entry)
+
+  const run = (async () => {
+    const setCardsPhase = async (phase: 'updating' | 'checking') => {
+      entry.phase = phase
+      await update($, harnessUpdatesAtom, cur => {
+        const next = { ...cur }
+        for (const c of entry.cards.values()) {
+          next[c.id] = { phase, display: entry.display, ...(c.target ? { target: c.target } : {}) }
+        }
+        return next
+      })
+    }
+
+    try {
+      await setCardsPhase('updating')
+      if (entry.cards.has('codex')) {
+        await update($, codexBinAtom, cur => ({ ...cur, isUpdating: true, updateError: undefined }))
+      }
+
+      const request =
+        action.kind === 'npm'
+          ? { kind: 'npm' as const, package: (action.args[2] ?? '').replace(/@latest$/, '') }
+          : { kind: 'self' as const, command: action.command, arg: action.args[0] as 'update' | 'upgrade' }
+
+      const root = (await harnessRunsRoot($)) ?? (await runsRoot($))
+      let res: { ok?: boolean; error?: string }
+      if (!root) {
+        res = { ok: false, error: 'No home directory (USERPROFILE/HOME) to run the updater.' }
+      } else {
+        const runId = await newRunId($)
+        const inFile = `${root}/cli-update-in-${runId}.json`
+        const outFile = `${root}/cli-update-out-${runId}.json`
+        await $.fs.write(inFile, JSON.stringify(request))
+        await $.fs.write(outFile, '')
+        await $.process
+          .run(['node', `${$.plugin.root}/bin/cli-update.mjs`, outFile, inFile], { timeoutMs: 360_000 })
+          .catch(() => undefined)
+        try {
+          res = JSON.parse((await readText($, outFile)) ?? '') as { ok?: boolean; error?: string }
+        } catch {
+          res = { ok: false, error: 'The updater wrote no result (it needs Node.js on PATH).' }
+        }
+      }
+
+      if (!res.ok) {
+        const errMsg = res.error?.trim() || 'The update failed.'
+        await update($, harnessUpdatesAtom, cur => {
+          const next = { ...cur }
+          for (const c of entry.cards.values()) {
+            next[c.id] = {
+              phase: 'failed',
+              display: entry.display,
+              error: errMsg,
+              ...(c.target ? { target: c.target } : {}),
+            }
+          }
+          return next
+        })
+        if (entry.cards.has('codex')) {
+          await update($, codexBinAtom, cur => ({ ...cur, isUpdating: false, updateError: errMsg }))
+        }
+        return
+      }
+
+      await setCardsPhase('checking')
+      const needsHarnesses = [...entry.cards.values()].some(c => !c.isCodex)
+      const needsCodex = entry.cards.has('codex')
+      const [freshVersions, freshCodex] = await Promise.all([
+        needsHarnesses ? checkHarnessVersions($, { force: true }).catch(() => undefined) : Promise.resolve(undefined),
+        needsCodex ? findCodex($, { force: true }).catch(() => undefined) : Promise.resolve(undefined),
+      ])
+
+      const toClear: string[] = []
+      const toFail: { card: TrackedUpdateCard; error: string }[] = []
+      const toasts = new Set<string>()
+      let codexFailedError: string | undefined
+
+      for (const c of entry.cards.values()) {
+        const newVersion = c.isCodex ? freshCodex?.chosen?.version : freshVersions?.results[c.id]?.version
+        const checkError = c.isCodex
+          ? freshCodex?.find.error ?? freshCodex?.find.candidates?.[0]?.error
+          : freshVersions?.results[c.id]?.error
+        const verified =
+          c.target && c.requireTarget ? !!newVersion && compareVersions(newVersion, c.target) >= 0 : !!newVersion
+        if (verified && newVersion) {
+          toClear.push(c.id)
+          toasts.add(`${c.product} updated to ${newVersion}`)
+        } else {
+          const errMsg = newVersion
+            ? `Still on ${newVersion} after the update.`
+            : checkError
+              ? `Could not verify the new version: ${checkError}`
+              : 'Could not verify the new version after the update.'
+          toFail.push({ card: c, error: errMsg })
+          if (c.isCodex) codexFailedError = errMsg
+        }
+      }
+
+      await update($, harnessUpdatesAtom, cur => {
+        const next = { ...cur }
+        for (const cid of toClear) delete next[cid]
+        for (const { card, error } of toFail) {
+          next[card.id] = {
+            phase: 'failed',
+            display: entry.display,
+            error,
+            ...(card.target ? { target: card.target } : {}),
+          }
+        }
+        return next
+      })
+      if (needsCodex) {
+        await update($, codexBinAtom, cur => ({ ...cur, isUpdating: false, updateError: codexFailedError }))
+      }
+      for (const message of toasts) {
+        try {
+          $.ui.toast(message)
+        } catch {}
+      }
+    } finally {
+      if (inFlightUpdates.get(targetKey) === entry) inFlightUpdates.delete(targetKey)
+      if (entry.cards.has('codex')) {
+        await update($, codexBinAtom, cur => (cur.isUpdating ? { ...cur, isUpdating: false } : cur)).catch(() => undefined)
+      }
+    }
+  })()
+
+  entry.promise = run
+  return run
+}
+
+/** Opens the confirmation step for a card (`id`: harness id or `'codex'`); no-op when no npm/self update applies. */
+export const askHarnessUpdate = async ($: $T, id: string): Promise<void> => {
+  const [list, versions, codexBin, updates] = await Promise.all([
+    currentHarnesses($),
+    read($, harnessVersionsAtom),
+    read($, codexBinAtom),
+    read($, harnessUpdatesAtom),
+  ])
+  const resolved = resolveCardUpdate(id, list, versions, codexBin)
+  if (!resolved) return
+  const cur = updates[id]
+  if (cur?.phase === 'updating' || cur?.phase === 'checking') return
+  const existing = inFlightUpdates.get(resolved.targetKey)
+  if (existing) {
+    if (!existing.cards.has(id)) {
+      existing.cards.set(id, {
+        id,
+        product: resolved.product,
+        target: resolved.target,
+        isCodex: resolved.isCodex,
+        requireTarget: true,
+      })
+    }
+    await update($, harnessUpdatesAtom, m => ({
+      ...m,
+      [id]: { phase: existing.phase, display: existing.display, ...(resolved.target ? { target: resolved.target } : {}) },
+    }))
+    return
+  }
+  await update($, harnessUpdatesAtom, m => ({
+    ...m,
+    [id]: { phase: 'confirm' as const, display: resolved.action.display, ...(resolved.target ? { target: resolved.target } : {}) },
+  }))
+}
+
+/** Cancels a pending confirmation (or dismisses a failed notice) for `id`; no-op while an update is running. */
+export const cancelHarnessUpdate = async ($: $T, id: string): Promise<void> => {
+  await update($, harnessUpdatesAtom, cur => {
+    const entry = cur[id]
+    if (!entry || entry.phase === 'updating' || entry.phase === 'checking') return cur
+    const next = { ...cur }
+    delete next[id]
+    return next
+  })
+}
+
+/** Confirms (or retries from failed) the CLI update for `id`, running bin/cli-update.mjs and verifying the version. */
+export const confirmHarnessUpdate = async ($: $T, id: string): Promise<void> => {
+  const [list, versions, codexBin] = await Promise.all([
+    currentHarnesses($),
+    read($, harnessVersionsAtom),
+    read($, codexBinAtom),
+  ])
+  const resolved = resolveCardUpdate(id, list, versions, codexBin)
+  if (!resolved) {
+    await update($, harnessUpdatesAtom, cur => {
+      if (cur[id]?.phase !== 'confirm') return cur
+      const next = { ...cur }
+      delete next[id]
+      return next
+    })
+    return
+  }
+  const shared = cardsSharingTarget(resolved, list, versions, codexBin)
+  return executeCliUpdate($, resolved.targetKey, resolved.action, shared)
+}
+
+/** Shared update path for the existing `cx-update` button in Codex's Edit view. */
+const updateCodexViaNpm = async ($: $T): Promise<void> => {
+  const codexBin = await read($, codexBinAtom)
+  const action = codexUpdateAction(codexBin.chosen, codexBin.latest)
+  if (action && action.kind === 'npm') return confirmHarnessUpdate($, 'codex')
+  const npmAction: RunnableUpdateAction = {
+    kind: 'npm',
+    command: 'npm',
+    args: ['i', '-g', '@openai/codex@latest'],
+    display: CODEX_UPDATE_COMMAND,
+  }
+  const targetKey = updateTargetKey(npmAction)
+  const requireTarget = !!(codexBin.chosen?.version && codexBin.latest && compareVersions(codexBin.latest, codexBin.chosen.version) > 0)
+  const cards = new Map<string, TrackedUpdateCard>([
+    [
+      'codex',
+      {
+        id: 'codex',
+        product: productName({ preset: 'codex-builtin' }),
+        target: codexBin.latest,
+        isCodex: true,
+        requireTarget,
+      },
+    ],
+  ])
+  return executeCliUpdate($, targetKey, npmAction, cards)
+}
+
 const registerAgentTools = async ($: $T, routes?: readonly RoutedTask[]) => {
   const effective = routes ?? (await currentEffectiveRoutes($).catch(() => routedTasks(routing, harnessList, codexOn)))
   const configuredTasks = harnessTaskNames(routing, harnessList)
@@ -1588,21 +2167,24 @@ async function saveHarnesses($: $T, list: Harness[]) {
   await update($, harnessesAtom, () => list)
   await syncFallbacks($, undefined, { forceRegister: true })
   void detectHarnesses($, list)
+  void checkHarnessVersions($).catch(() => undefined)
   if (!!agyHarness() !== !!agyPoller) startAgyLimits($)
 }
 
 /** The stored harnesses; on first use, the presets whose CLI is installed. */
 async function loadHarnesses($: $T) {
-  const stored = storedHarnesses(await $.store.get(KEY_HARNESSES))
+  const raw = await $.store.get(KEY_HARNESSES)
+  const stored = storedHarnesses(raw)
   if (stored) {
     harnessList = stored
+    if (Array.isArray(raw) && stored.length !== raw.length) await $.store.set(KEY_HARNESSES, stored)
     await update($, harnessesAtom, () => harnessList)
     await registerAgentTools($)
     void detectHarnesses($, harnessList)
     return
   }
-  // Codex has its own built-in mode; Claude Code, Custom and the own-API Copilot are added by hand.
-  const candidates = PRESETS.filter(p => !['custom', 'claude-cli', 'codex-cli', 'copilot-api'].includes(p.id)).map(p => fromPreset(p))
+  // Claude Code, Custom and the own-API Copilot are added by hand.
+  const candidates = PRESETS.filter(p => !['custom', 'claude-cli', 'copilot-api'].includes(p.id)).map(p => fromPreset(p))
   const found = await detectHarnesses($, candidates)
   await saveHarnesses($, candidates.filter(h => found[h.id]))
 }
@@ -1813,9 +2395,7 @@ const launchHarnessRun = async ($: $T, h: Harness, input: AgentRunInput): Promis
   }
   const dir = `${root}/${id}`
   const command = harnessCommand(h, { ...input, session: input.resume, cwd, usageFile: `${dir}/usage.json` })
-  // A Codex harness left at the bare `codex` command starts the newest Codex found, like the codex tool.
-  const program = h.preset === 'codex-cli' && h.command === 'codex' ? ((await findCodex($).catch(() => undefined))?.chosen?.path ?? h.command) : h.command
-  const argv = [program, ...command.args]
+  const argv = [h.command, ...command.args]
   await $.fs.write(`${dir}/prompt.txt`, input.prompt)
   await $.fs.write(`${dir}/meta.json`, JSON.stringify(meta, null, 2))
   const isolateProvider = h.parser === 'copilot' && !!h.provider?.baseUrl.trim()
@@ -1920,9 +2500,6 @@ async function loadRoutingSetting($: $T) {
   routing = loadRouting(await $.store.get(KEY_ROUTING))
   await update($, routingAtom, () => routing)
 }
-
-const storedHarnesses = (stored: unknown): Harness[] | undefined =>
-  Array.isArray(stored) ? (stored as Harness[]).map(h => (h.models ? { ...h, models: withFusion(h, h.models) } : h)) : undefined
 
 /**
  * Reads task routing, the harnesses and the Codex switch again from the store, where every
@@ -2929,6 +3506,8 @@ const openSettings = async ($: $T) => {
   if (!isPlaced) await $.ui.close({ id: SETTINGS_PANE }).catch(() => undefined)
   await update($, settingsInlineAtom, () => !isPlaced)
   void refreshRoutedModels($)
+  void checkHarnessVersions($).catch(() => undefined)
+  void findCodex($).catch(() => undefined)
 }
 
 /** Done: back to the deck, closing the settings pane when they have one. */
@@ -2945,7 +3524,7 @@ const meterReadings = (list: readonly AgentCard[], hs: readonly Harness[], lim: 
   const used = new Set<MeterProvider>(['claude'])
   for (const c of list) {
     const h = hs.find(x => x.id === c.harness)
-    if (c.provider === 'codex' || h?.preset === 'codex-cli') used.add('codex')
+    if (c.provider === 'codex') used.add('codex')
     if (h && (h.preset === 'copilot' || h.parser === 'copilot') && !isByokHarness(h)) used.add('copilot')
     if (h?.parser === 'antigravity') used.add('antigravity')
   }
@@ -2993,10 +3572,14 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const hs = await read($, harnessesAtom)
   const found = await read($, foundAtom)
   const codexBin = await read($, codexBinAtom)
+  const harnessVersions = await read($, harnessVersionsAtom)
+  const harnessUpdates = await read($, harnessUpdatesAtom)
   const isCodexOn = await read($, codexAtom)
   const meters = await read($, metersAtom)
   const routingState = await read($, routingAtom)
   const taskDraft = await read($, taskDraftAtom)
+  const taskHintDraft = await read($, taskHintDraftAtom)
+  const taskEdit = await read($, taskEditAtom)
   const routeTyping = await read($, routeTypingAtom)
   const modelPicker = await read($, modelPickerAtom)
   const { hasReading } = meterReadings(list, hs, lim, isCodexOn)
@@ -3010,6 +3593,8 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     await setView({ mode: 'list' })
   }
   const backToHarnesses = () => showSection('harnesses')
+  /** Re-checks installed and latest CLI versions for enabled harnesses and built-in Codex (for a "Check versions" button). */
+  const refreshVersions = () => void refreshHarnessVersions($).catch(() => undefined)
 
   /** A section's title, a short line on what it is for, and a control at the right of the title. */
   const sectionHead = (title: string, help: string, right?: RenderElement | false) => (
@@ -3064,52 +3649,135 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
 
   const patchDraft = (fn: (d: Harness) => Harness) =>
     update($, viewAtom, cur => (cur.mode === 'edit' ? { ...cur, draft: fn(cur.draft), error: undefined } : cur))
-  const parserLabel = (p: HarnessParser) => PARSERS.find(x => x.value === p)?.label ?? p
   const showArgs = (words: string[]) => words.map(w => (/\s/.test(w) || !w ? `"${w}"` : w)).join(' ')
 
-  const harnessRow = (hr: Harness) => (
-    <Box key={`h-${hr.id}`} {...CARD}>
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-        <Box flexDirection="column" flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end">
-            <Text bold color={hr.color}>
-              ● {hr.name}
-            </Text>
-            <Text dimColor> {hr.id}</Text>
-          </Text>
-          <Text dimColor wrap="truncate-end">
-            {[hr.command, parserLabel(hr.parser), hr.model ?? '', hr.provider ? `API ${hr.provider.baseUrl}` : ''].filter(Boolean).join(' · ')}
-          </Text>
-          {found[hr.id] === false && <Text color="warning">{hr.command} is not on PATH</Text>}
-        </Box>
-        <Box flexDirection="row" gap={1} flexShrink={0}>
-          <Button
-            key={`h-toggle-${hr.id}`}
-            label={hr.isEnabled ? 'On' : 'Off'}
-            variant={hr.isEnabled ? 'primary' : undefined}
-            onPress={() => void saveHarnesses($, hs.map(x => (x.id === hr.id ? { ...x, isEnabled: !x.isEnabled } : x)))}
-          />
-          {Input && <Button key={`h-edit-${hr.id}`} label="Edit" onPress={() => void openEdit({ ...hr }, hr.id)} />}
-        </Box>
-      </Box>
+  /**
+   * One harness card, the same for Codex and the rest: the name in its colour (a dim tag beside it),
+   * then the CLI's version and the model, then a note when a newer version is out.
+   */
+  const rowBody = (o: { title: string; color: string; tag?: string; details: string; updateNote?: string; warning?: string }) => (
+    <Box flexDirection="column" flexShrink={1} minWidth={0}>
+      <Text wrap="truncate-end">
+        <Text bold color={o.color}>
+          ● {o.title}
+        </Text>
+        {o.tag && <Text dimColor> {o.tag}</Text>}
+      </Text>
+      {o.details && (
+        <Text dimColor wrap="truncate-end">
+          {o.details}
+        </Text>
+      )}
+      {o.updateNote && (
+        <Text color="warning" wrap="wrap">
+          {o.updateNote}
+        </Text>
+      )}
+      {o.warning && <Text color="warning">{o.warning}</Text>}
     </Box>
   )
 
+  /**
+   * The update line under a card, the same for Codex and the rest (`id`: harness id or 'codex').
+   * A newer version with a command we can run: "<latest> is out" and Update. Update shows the exact
+   * command with Confirm and Cancel; Confirm runs it (Updating…, then Checking the version…).
+   * A failure stays, with Retry and Dismiss. A manual install keeps its note in rowBody, with no button.
+   */
+  const updateArea = (o: { id: string; keyFor: (part?: string) => string; action: HarnessUpdateAction | undefined; latest?: string }) => {
+    const entry = harnessUpdates[o.id]
+    const runnable = o.action && o.action.kind !== 'manual' ? o.action : undefined
+    const buttons = (children: RenderElement[]) => (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={0}>
+        {children}
+      </Box>
+    )
+    if (!entry) {
+      if (!runnable || !o.latest) return undefined
+      return (
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={0}>
+          <Text color="warning">{o.latest} is out</Text>
+          <Button key={o.keyFor()} label="Update" onPress={() => void askHarnessUpdate($, o.id)} />
+        </Box>
+      )
+    }
+    if (entry.phase === 'updating') return <Text color="warning">Updating…</Text>
+    if (entry.phase === 'checking') return <Text color="warning">Checking the version…</Text>
+    if (entry.phase === 'confirm') {
+      return (
+        <Box flexDirection="column">
+          <Text dimColor wrap="wrap">
+            {entry.target ? `Update to ${entry.target}: this runs on your computer` : 'This runs on your computer'}
+          </Text>
+          <Text mono wrap="wrap">
+            {entry.display}
+          </Text>
+          {buttons([
+            <Button key={o.keyFor('confirm')} label="Confirm" variant="primary" onPress={() => void confirmHarnessUpdate($, o.id)} />,
+            <Button key={o.keyFor('cancel')} label="Cancel" onPress={() => void cancelHarnessUpdate($, o.id)} />,
+          ])}
+        </Box>
+      )
+    }
+    return (
+      <Box flexDirection="column">
+        <Text color="warning" wrap="wrap">
+          Update failed: {entry.error || 'no reason given.'}
+        </Text>
+        {buttons([
+          ...(runnable ? [<Button key={o.keyFor('retry')} label="Retry" onPress={() => void confirmHarnessUpdate($, o.id)} />] : []),
+          <Button key={o.keyFor('dismiss')} label="Dismiss" dimColor onPress={() => void cancelHarnessUpdate($, o.id)} />,
+        ])}
+      </Box>
+    )
+  }
+
+  const harnessRow = (hr: Harness) => {
+    const { title, product } = harnessTitle(hr)
+    const idHint = harnessIdHint(hr)
+    const v = harnessVersions.results[hr.id]
+    const version = cliVersionLabel(hr.command, v?.version, hr.isEnabled && harnessVersions.isChecking)
+    const action = hr.isEnabled ? harnessUpdateAction(hr, v) : undefined
+    const keyFor = (part?: string) => (part ? `h-update-${part}-${hr.id}` : `h-update-${hr.id}`)
+    return (
+      <Box key={`h-${hr.id}`} {...CARD}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+          {rowBody({
+            title,
+            color: hr.color,
+            tag: [product, idHint && `(id ${idHint})`].filter(Boolean).join(' '),
+            details: [version, hr.model ?? '', hr.provider ? `API ${hr.provider.baseUrl}` : '', hr.isEnabled ? '' : 'off'].filter(Boolean).join(' · '),
+            updateNote: action?.kind === 'manual' && !harnessUpdates[hr.id] ? action.note : undefined,
+            warning: found[hr.id] === false ? `${hr.command} is not on PATH` : undefined,
+          })}
+          <Box flexDirection="row" gap={1} flexShrink={0}>
+            <Button
+              key={`h-toggle-${hr.id}`}
+              label={hr.isEnabled ? 'On' : 'Off'}
+              variant={hr.isEnabled ? 'primary' : undefined}
+              onPress={() => void saveHarnesses($, hs.map(x => (x.id === hr.id ? { ...x, isEnabled: !x.isEnabled } : x)))}
+            />
+            {Input && <Button key={`h-edit-${hr.id}`} label="Edit" onPress={() => void openEdit({ ...hr }, hr.id)} />}
+          </Box>
+        </Box>
+        {updateArea({ id: hr.id, keyFor, action, latest: v?.latest })}
+      </Box>
+    )
+  }
+
+  const codexAction = codexUpdateAction(codexBin.chosen, codexBin.latest)
   const codexRow = (
     <Box key="h-codex" {...CARD}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-        <Box flexDirection="column" flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end">
-            <Text bold color={CODEX_ACCENT}>
-              ● Codex
-            </Text>
-            <Text dimColor> built in</Text>
-          </Text>
-          <Text dimColor wrap="truncate-end">
-            {isCodexOn ? 'the codex tool · live view of every Codex run · usage meters' : 'off'}
-          </Text>
-          {found.codex === false && <Text color="warning">codex is not on PATH</Text>}
-        </Box>
+        {rowBody({
+          title: productName({ preset: 'codex-builtin' }),
+          color: CODEX_ACCENT,
+          tag: 'built in',
+          details: [cliVersionLabel('codex', codexBin.chosen?.version, codexBin.isChecking), codexDefaults.model ?? '', isCodexOn ? '' : 'off']
+            .filter(Boolean)
+            .join(' · '),
+          updateNote: codexAction?.kind === 'manual' && !harnessUpdates.codex ? codexAction.note : undefined,
+          warning: found.codex === false ? 'codex is not on PATH' : undefined,
+        })}
         <Box flexDirection="row" gap={1} flexShrink={0}>
           <Button
             key="cx-toggle"
@@ -3120,12 +3788,30 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           <Button key="cx-edit" label="Edit" onPress={() => void setView({ mode: 'codex' })} />
         </Box>
       </Box>
+      {updateArea({
+        id: 'codex',
+        keyFor: part => (part ? `cx-card-update-${part}` : 'cx-card-update'),
+        action: codexAction,
+        latest: codexBin.latest,
+      })}
     </Box>
+  )
+
+  const isCheckingVersions = !!(harnessVersions.isChecking || codexBin.isChecking)
+  const checkVersionsButton = (
+    <Button
+      key="h-check-versions"
+      label={isCheckingVersions ? 'Checking…' : 'Check versions'}
+      dimColor
+      onPress={() => {
+        if (!isCheckingVersions) refreshVersions()
+      }}
+    />
   )
 
   const harnessesSection = () => (
     <Box flexDirection="column" gap={1}>
-      {sectionHead('Harnesses', 'Coding agents Claude can start in the background with agent_run. Each run gets a live card in the deck.')}
+      {sectionHead('Harnesses', 'Coding agents Claude can start in the background with agent_run. Each run gets a live card in the deck.', checkVersionsButton)}
       {codexRow}
       {hs.map(harnessRow)}
       {hs.length === 0 && <Text dimColor>No other harness yet.</Text>}
@@ -3563,12 +4249,104 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       routes: routingState.routes.map(r => {
         if (r.task !== task) return r
         const next = fn([...(r.fallbacks ?? [])])
-        return next.length ? { ...r, fallbacks: next } : { task: r.task, target: r.target, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) }
+        if (next.length) return { ...r, fallbacks: next }
+        const { fallbacks: _drop, ...rest } = r
+        return rest
       }),
     })
 
   const setRouteTyping = (typingKey: string, on: boolean) =>
     update($, routeTypingAtom, cur => (on ? (cur.includes(typingKey) ? cur : [...cur, typingKey]) : cur.filter(t => t !== typingKey)))
+
+  /** A description as stored for `task`: none when empty or the same as the built-in one, so the default keeps applying. */
+  const hintToStore = (task: string, text: string) => {
+    const clean = cleanTaskHint(text)
+    return clean && clean !== DEFAULT_TASKS.find(t => t.task === task)?.hint ? clean : undefined
+  }
+
+  /** Why a typed task name can't be saved: empty, or taken by another task (`current` is the task being renamed). */
+  const taskNameProblem = (name: string, current?: string) => {
+    const task = taskSlug(name)
+    if (!task) return name.trim() ? 'Use letters or numbers in the name.' : 'Give the task a name.'
+    if (task !== current && routingState.routes.some(r => r.task === task)) return `There is already a task called ${task}.`
+    return undefined
+  }
+
+  /** How Claude will see a typed name, when that differs from what was typed. */
+  const taskSlugNote = (name: string) => {
+    const task = taskSlug(name)
+    return task && task !== name.trim() ? `Claude sees it as ${task}.` : undefined
+  }
+
+  const startTaskEdit = (r: TaskRoute) => update($, taskEditAtom, () => ({ task: r.task, name: r.task, hint: taskHint(r.task, r.hint) ?? '' }))
+  const cancelTaskEdit = () => update($, taskEditAtom, () => NO_TASK_EDIT)
+
+  /** Saves a card's new name and description, keeping its agent, model, effort and fallbacks. */
+  const saveTaskEdit = async (r: TaskRoute, draft: { name: string; hint: string }) => {
+    if (taskNameProblem(draft.name, r.task)) return
+    const task = taskSlug(draft.name)
+    const hint = hintToStore(task, draft.hint)
+    const { task: _task, hint: _hint, ...rest } = r
+    const next: TaskRoute = { task, ...(hint ? { hint } : {}), ...rest }
+    if (task !== r.task) {
+      // The card's UI state is keyed by its old name: let it go.
+      const pickers = new Set([`r-${r.task}`, ...(r.fallbacks ?? []).map((fb, i) => `rf-${r.task}-${fb.id ?? `i${i}`}`)])
+      await update($, routeTypingAtom, cur => cur.filter(k => k !== r.task && !k.startsWith(`rf:${r.task}:`)))
+      await update($, modelPickerAtom, cur => Object.fromEntries(Object.entries(cur).filter(([k]) => !pickers.has(k))))
+    }
+    await saveRouting($, { ...routingState, routes: routingState.routes.map(x => (x.task === r.task ? next : x)) })
+    await cancelTaskEdit()
+  }
+
+  /** A task's Name and "When to use it" fields, for adding a task and for editing one. */
+  const taskFields = (opts: {
+    nameKey: string
+    hintKey: string
+    name: string
+    hint: string
+    submitLabel: string
+    nameNote?: string
+    problem?: string
+    onName: (v: string) => void
+    onHint: (v: string) => void
+    onSubmit: (draft: { name: string; hint: string }) => void
+  }) =>
+    Input && (
+      <Box flexDirection="column">
+        <Text dimColor>Name</Text>
+        <Input
+          key={opts.nameKey}
+          value={opts.name}
+          placeholder="e.g. 3D design and implementation"
+          submitLabel={opts.submitLabel}
+          onInput={v => opts.onName(v)}
+          onSubmit={v => opts.onSubmit({ name: v, hint: opts.hint })}
+        />
+        {opts.problem ? (
+          <Text color="warning" wrap="wrap">
+            {opts.problem}
+          </Text>
+        ) : (
+          opts.nameNote && (
+            <Text dimColor wrap="wrap">
+              {opts.nameNote}
+            </Text>
+          )
+        )}
+        <Box marginTop={1}>
+          <Text dimColor>When to use it</Text>
+        </Box>
+        <Input
+          key={opts.hintKey}
+          rows={3}
+          value={opts.hint}
+          placeholder="e.g. 3D models, scenes and shaders: modelling, texturing and the code that uses them"
+          submitLabel={opts.submitLabel}
+          onInput={v => opts.onHint(v)}
+          onSubmit={v => opts.onSubmit({ name: opts.name, hint: v })}
+        />
+      </Box>
+    )
 
   const targetOptionsFor = (selectedTarget: string) => [
     { value: '', label: 'Not set' },
@@ -3710,32 +4488,62 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
 
   const routeCard = (r: TaskRoute) => {
     const problem = routeProblem(r, hs, isCodexOn)
-    const hint = taskHint(r.task)
+    const hint = taskHint(r.task, r.hint)
+    const isEditing = !!Input && taskEdit.task === r.task
     const targets = targetOptionsFor(r.target)
     const fallbacks = r.fallbacks ?? []
     const formatPick = (p: RouteTarget) =>
       `${targetName(p.target)}${p.model ? ` · ${p.model}` : ''}${p.effort ? ` · effort ${effortLabel(p.effort)}` : ''}`
     return (
       <Box key={`r-${r.task}`} {...CARD}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-          <Box flexDirection="row" columnGap={1} flexShrink={1} minWidth={0} overflow="hidden">
-            <Text bold>{r.task}</Text>
-            {hint && (
-              <Text dimColor wrap="truncate-end">
-                {hint}
-              </Text>
-            )}
+        {isEditing ? (
+          <Box key={`r-edit-form-${r.task}`} flexDirection="column">
+            {taskFields({
+              nameKey: `r-edit-name-${r.task}`,
+              hintKey: `r-edit-hint-${r.task}`,
+              name: taskEdit.name,
+              hint: taskEdit.hint,
+              submitLabel: 'save',
+              problem: taskNameProblem(taskEdit.name, r.task),
+              nameNote: taskSlugNote(taskEdit.name),
+              onName: v => void update($, taskEditAtom, cur => ({ ...cur, name: v })),
+              onHint: v => void update($, taskEditAtom, cur => ({ ...cur, hint: v })),
+              onSubmit: draft => void saveTaskEdit(r, draft),
+            })}
+            <Text dimColor wrap="wrap">
+              Claude reads this to decide which work goes here. Clear it to use the built-in description, where there is one.
+            </Text>
+            <Box flexDirection="row" justifyContent="flex-end" columnGap={1}>
+              <Button key={`r-edit-cancel-${r.task}`} label="Cancel" plain dimColor onPress={() => void cancelTaskEdit()} />
+              <Button key={`r-edit-save-${r.task}`} label="Save" variant="primary" onPress={() => void saveTaskEdit(r, taskEdit)} />
+            </Box>
           </Box>
-          {Select && (
-            <Button
-              key={`r-remove-${r.task}`}
-              label="Remove"
-              plain
-              dimColor
-              onPress={() => void saveRouting($, { ...routingState, routes: routingState.routes.filter(x => x.task !== r.task) })}
-            />
-          )}
-        </Box>
+        ) : (
+          <Box flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+              <Box flexShrink={1} minWidth={0}>
+                <Text bold wrap="truncate-end">
+                  {r.task}
+                </Text>
+              </Box>
+              <Box flexDirection="row" columnGap={1} flexShrink={0}>
+                {Input && <Button key={`r-edit-${r.task}`} label="Edit" plain dimColor onPress={() => void startTaskEdit(r)} />}
+                {Select && (
+                  <Button
+                    key={`r-remove-${r.task}`}
+                    label="Remove"
+                    plain
+                    dimColor
+                    onPress={() => void saveRouting($, { ...routingState, routes: routingState.routes.filter(x => x.task !== r.task) })}
+                  />
+                )}
+              </Box>
+            </Box>
+            <Text dimColor wrap="wrap">
+              {hint ?? 'No description yet: press Edit and say when to use it, so Claude knows which work goes here.'}
+            </Text>
+          </Box>
+        )}
         {Select ? (
           <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={0}>
             {fieldBox(
@@ -3885,10 +4693,13 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     )
   }
 
-  const addTask = (text: string) => {
-    const task = taskSlug(text)
-    if (!task || routingState.routes.some(r => r.task === task)) return
-    void saveRouting($, { ...routingState, routes: [...routingState.routes, { task, target: '' }] }).then(() => update($, taskDraftAtom, () => ''))
+  const addTask = (draft: { name: string; hint: string }) => {
+    if (taskNameProblem(draft.name)) return
+    const task = taskSlug(draft.name)
+    const hint = hintToStore(task, draft.hint)
+    void saveRouting($, { ...routingState, routes: [...routingState.routes, { task, ...(hint ? { hint } : {}), target: '' }] })
+      .then(() => update($, taskDraftAtom, () => ''))
+      .then(() => update($, taskHintDraftAtom, () => ''))
   }
 
   const routingSection = () => {
@@ -3927,27 +4738,35 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         {routingState.routes.map(routeCard)}
         {routingState.routes.length === 0 && <Text dimColor>No tasks yet.</Text>}
         {Input && (
-          <Box flexDirection="row" columnGap={1} alignItems="center">
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Input
-                key="r-add"
-                value={taskDraft}
-                placeholder="Add a task, for example tests or docs"
-                submitLabel="add"
-                onInput={v => void update($, taskDraftAtom, () => v)}
-                onSubmit={v => addTask(v)}
-              />
+          <Box key="r-add-form" {...CARD}>
+            <Text bold>Add a task</Text>
+            <Text dimColor wrap="wrap">
+              Name a kind of work and say when to use it. Claude reads the description to decide which work goes to this task.
+            </Text>
+            {taskFields({
+              nameKey: 'r-add',
+              hintKey: 'r-add-hint',
+              name: taskDraft,
+              hint: taskHintDraft,
+              submitLabel: 'add',
+              problem: taskDraft.trim() ? taskNameProblem(taskDraft) : undefined,
+              nameNote: taskSlugNote(taskDraft),
+              onName: v => void update($, taskDraftAtom, () => v),
+              onHint: v => void update($, taskHintDraftAtom, () => v),
+              onSubmit: draft => addTask(draft),
+            })}
+            <Box flexDirection="row" justifyContent="flex-end">
+              <Button key="r-add-button" label="Add" onPress={() => addTask({ name: taskDraft, hint: taskHintDraft })} />
             </Box>
-            <Button key="r-add-button" label="Add" onPress={() => addTask(taskDraft)} />
           </Box>
         )}
         {Select && missing.length > 0 && (
           <Button
             key="r-defaults"
-            label={`Add back ${missing.map(t => t.task).join(', ')}`}
+            label={`Add the built-in ${missing.length === 1 ? 'task' : 'tasks'}: ${missing.map(t => t.task).join(', ')}`}
             plain
             dimColor
-            onPress={() => void saveRouting($, { ...routingState, routes: [...routingState.routes, ...missing.map(t => ({ task: t.task, target: '' }))] })}
+            onPress={() => void saveRouting($, { ...routingState, routes: withDefaultTasks(routingState.routes) })}
           />
         )}
       </Box>
@@ -4027,32 +4846,14 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     </Box>
   )
 
-  // ---- Codex: built in, a custom harness, or off; and which CLI runs start with ----
-
-  const codexHarnesses = hs.filter(x => x.preset === 'codex-cli')
-  const codexMode = isCodexOn ? 'builtin' : codexHarnesses.some(x => x.isEnabled) ? 'custom' : 'off'
-
-  const pickCodexMode = async (mode: string) => {
-    if (mode === 'builtin' || mode === 'off') {
-      if (codexHarnesses.some(x => x.isEnabled)) {
-        await saveHarnesses($, hs.map(x => (x.preset === 'codex-cli' ? { ...x, isEnabled: false } : x)))
-      }
-      await setCodexEnabled($, mode === 'builtin')
-      return
-    }
-    await setCodexEnabled($, false)
-    const existing = codexHarnesses[0]
-    if (existing) {
-      await saveHarnesses($, hs.map(x => (x.id === existing.id ? { ...x, isEnabled: true } : x)))
-      return openEdit({ ...existing, isEnabled: true }, existing.id)
-    }
-    const preset = PRESETS.find(x => x.id === 'codex-cli')
-    if (preset) return openEdit(fromPreset(preset, hs.map(x => x.id)))
-  }
+  // ---- Codex: on or off, and which CLI runs start with ----
 
   /** Which Codex CLI runs start with: the newest found, or a path set here or in CODEX_PATH. */
   const codexBinSection = () => {
     const b = codexBin
+    const cxUpdate = harnessUpdates.codex
+    const isCodexUpdating = !!(b.isUpdating || cxUpdate?.phase === 'updating' || cxUpdate?.phase === 'checking')
+    const updateErr = cxUpdate?.phase === 'failed' ? cxUpdate.error : b.updateError
     const note = codexUpdateNote(b.chosen, b.latest)
     const others = (b.candidates ?? []).filter(c => c.path !== b.chosen?.path)
     return (
@@ -4078,9 +4879,9 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           </Text>
         )}
         {b.latest && !note && b.chosen && <Text dimColor>That is the newest published version.</Text>}
-        {b.updateError && (
+        {updateErr && (
           <Text color="error" wrap="wrap">
-            The update failed: {b.updateError}
+            The update failed: {updateErr}
           </Text>
         )}
         {others.map(c => (
@@ -4103,12 +4904,12 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           />
         )}
         <Box flexDirection="row" gap={1}>
-          <Button key="cx-find" label={b.isChecking && !b.isUpdating ? 'Looking…' : 'Look again'} onPress={() => void findCodex($, { force: true })} />
+          <Button key="cx-find" label={b.isChecking && !isCodexUpdating ? 'Looking…' : 'Look again'} onPress={() => void findCodex($, { force: true })} />
           <Button
             key="cx-update"
-            label={b.isUpdating ? 'Updating…' : 'Update Codex (npm)'}
+            label={isCodexUpdating ? 'Updating…' : 'Update Codex (npm)'}
             variant={note ? 'primary' : undefined}
-            onPress={() => void findCodex($, { update: true })}
+            onPress={() => void updateCodexViaNpm($)}
           />
         </Box>
       </Box>
@@ -4121,29 +4922,21 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         Edit <Text color={CODEX_ACCENT}>● Codex</Text>
       </Text>
       <Text dimColor wrap="wrap">
-        How Codex runs, and which Codex CLI it starts.
+        Turn the built-in Codex on or off, and pick which Codex CLI it starts.
       </Text>
       <Box {...CARD}>
-        {Select && (
-          <Select
-            key="cx-mode"
-            label="Runs as"
-            options={[
-              { value: 'builtin', label: 'Built in' },
-              { value: 'custom', label: 'Custom harness' },
-              { value: 'off', label: 'Off' },
-            ]}
-            value={codexMode}
-            onSelect={v => void pickCodexMode(v)}
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+          <Text bold>Built-in Codex</Text>
+          <Button
+            key="cx-toggle"
+            label={isCodexOn ? 'On' : 'Off'}
+            variant={isCodexOn ? 'primary' : undefined}
+            onPress={() => void setCodexEnabled($, !isCodexOn)}
           />
-        )}
+        </Box>
         <Text dimColor wrap="wrap">
-          Built in: the codex tool (model, effort, sandbox, resume), a live card for every Codex run, also ones started in a
+          On: the codex tool (model, effort, sandbox, resume), a live card for every Codex run including ones started in a
           terminal or the Codex app, and Codex usage meters.
-        </Text>
-        <Text dimColor wrap="wrap">
-          Custom harness: Codex runs through agent_run like the other harnesses, with a command and arguments you edit.
-          Only its own runs get cards, and there are no usage meters.
         </Text>
       </Box>
       <Box {...CARD}>{codexBinSection()}</Box>
@@ -4170,6 +4963,10 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   if (view.mode === 'codex') {
     if (codexBin.at === undefined && !codexBin.isChecking) void findCodex($).catch(() => undefined)
     return orBack(() => frame(codexEditView(), false))
+  }
+  if (section === 'harnesses') {
+    if (codexBin.at === undefined && !codexBin.isChecking) void findCodex($).catch(() => undefined)
+    if (harnessVersions.at === undefined && !harnessVersions.isChecking) void checkHarnessVersions($).catch(() => undefined)
   }
   return orBack(() =>
     frame(section === 'routing' ? routingSection() : section === 'meters' ? metersSection() : harnessesSection(), true),
@@ -4268,8 +5065,15 @@ export const register: Register = on => {
     if (!isSameProcess) await update($, foreignCodexAtom, () => [])
     lastFallbackState.clear()
     await syncFallbacks($, undefined, { silent: true }).catch(() => undefined)
-    // A reload can cut a refresh short: the limits outlive it, the refresh doesn't.
+    // A reload can cut a refresh or update short: the limits outlive it, in-flight runs don't.
     await update($, limits, l => (l.isRefreshing ? { ...l, isRefreshing: false } : l))
+    if (inFlightUpdates.size === 0) {
+      await update($, harnessUpdatesAtom, cur => {
+        const entries = Object.entries(cur)
+        if (!entries.some(([, v]) => v.phase === 'updating' || v.phase === 'checking')) return cur
+        return Object.fromEntries(entries.filter(([, v]) => v.phase !== 'updating' && v.phase !== 'checking'))
+      })
+    }
     void refreshClaudeLimits($)
     poller = $.clock.every(60_000, () => void refreshClaudeLimits($))
     await loadMeters($).catch(() => undefined)

@@ -4,22 +4,14 @@ import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage,
 
 // ---------- presets ----------
 
-export type Preset = Omit<Harness, 'isEnabled' | 'preset'> & { note: string }
+export type Preset = Omit<Harness, 'isEnabled' | 'preset'> & { note: string; vendor?: string }
 
 /** CLIs agent-deck knows how to read. Each one's args run it headless, printing JSON events. */
 export const PRESETS: Preset[] = [
   {
-    id: 'codex-cli',
-    name: 'Codex',
-    color: '#10A37F',
-    command: 'codex',
-    args: 'exec --json --skip-git-repo-check --model {model} {prompt}',
-    parser: 'codex',
-    note: 'OpenAI Codex CLI as a plain harness. Resuming a conversation and the usage meters need the built-in Codex.',
-  },
-  {
     id: 'copilot',
     name: 'Copilot',
+    vendor: 'GitHub',
     color: '#8957E5',
     command: 'copilot',
     args: '-p {prompt} --output-format json --allow-all-tools --model {model} --resume {session}',
@@ -29,6 +21,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'copilot-api',
     name: 'Copilot (own API)',
+    vendor: 'GitHub',
     color: '#6E40C9',
     command: 'copilot',
     args: '-p {prompt} --output-format json --allow-all-tools --model {model} --resume {session}',
@@ -41,6 +34,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'opencode',
     name: 'OpenCode',
+    vendor: 'open source',
     color: '#F59E0B',
     command: 'opencode',
     args: 'run --format json --model {model} --session {session} {prompt}',
@@ -50,6 +44,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'gemini',
     name: 'Gemini',
+    vendor: 'Google',
     color: '#4285F4',
     command: 'gemini',
     args: '-p {prompt} --output-format stream-json --yolo --model {model} --resume {session}',
@@ -59,6 +54,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'antigravity',
     name: 'Antigravity',
+    vendor: 'Google',
     color: '#3186FF',
     command: 'agy',
     args: '--output-format stream-json --disable-slash-commands --dangerously-skip-permissions --model {model} --conversation {session} -p {prompt}',
@@ -70,6 +66,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'cursor',
     name: 'Cursor',
+    vendor: 'Cursor',
     color: '#9CA3AF',
     command: 'cursor-agent',
     args: '-p {prompt} --output-format stream-json --force --model {model} --resume {session}',
@@ -79,6 +76,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'claude-cli',
     name: 'Claude Code',
+    vendor: 'Anthropic',
     color: 'claude',
     command: 'claude',
     args: '-p {prompt} --output-format stream-json --verbose --model {model} --resume {session}',
@@ -97,7 +95,6 @@ export const PRESETS: Preset[] = [
 ]
 
 export const PARSERS: { value: HarnessParser; label: string }[] = [
-  { value: 'codex', label: 'Codex exec JSON' },
   { value: 'copilot', label: 'Copilot JSON' },
   { value: 'opencode', label: 'OpenCode JSON' },
   { value: 'gemini', label: 'Gemini stream-json' },
@@ -110,9 +107,76 @@ export const PARSERS: { value: HarnessParser; label: string }[] = [
 export const fromPreset = (p: Preset, taken: readonly string[] = []): Harness => {
   let id = p.id === 'custom' ? 'custom' : p.id
   for (let i = 2; taken.includes(id); i++) id = `${p.id}-${i}`
-  const { note: _note, ...rest } = p
+  const { note: _note, vendor: _vendor, ...rest } = p
   return { ...rest, id, isEnabled: true, preset: p.id }
 }
+
+/** Vendor per preset id (including built-in Codex); absent for custom harnesses. */
+export const PRESET_VENDORS: Readonly<Record<string, string>> = {
+  'codex-builtin': 'OpenAI',
+  ...Object.fromEntries(PRESETS.filter(p => p.vendor).map(p => [p.id, p.vendor!])),
+}
+
+/** Full product name per preset id (including built-in Codex). */
+export const PRESET_PRODUCTS: Readonly<Record<string, string>> = {
+  'codex-builtin': 'OpenAI Codex',
+  copilot: 'GitHub Copilot',
+  'copilot-api': 'GitHub Copilot',
+  opencode: 'OpenCode',
+  gemini: 'Google Gemini',
+  antigravity: 'Google Antigravity',
+  cursor: 'Cursor Agent',
+  'claude-cli': 'Anthropic Claude Code',
+}
+
+/** Known npm package per preset for latest-version lookups; absent where no npm package applies. */
+export const PRESET_NPM_PACKAGES: Readonly<Record<string, string>> = {
+  copilot: '@github/copilot',
+  'copilot-api': '@github/copilot',
+  opencode: 'opencode-ai',
+  gemini: '@google/gemini-cli',
+  'claude-cli': '@anthropic-ai/claude-code',
+}
+
+/** The vendor behind a harness's preset (e.g. "GitHub", "Google", "open source"); undefined for custom harnesses. */
+export const harnessVendor = (h: Pick<Harness, 'preset'>): string | undefined =>
+  h.preset ? PRESET_VENDORS[h.preset] : undefined
+
+/** Full product name for a harness (e.g. "GitHub Copilot", "OpenAI Codex"); falls back to the harness's own name. */
+export const productName = (h: Pick<Harness, 'preset'> & { name?: string }): string =>
+  (h.preset && PRESET_PRODUCTS[h.preset]) || h.name || ''
+
+/**
+ * The name a harness's Settings card shows. A harness that keeps its preset's name shows the full
+ * product name ("GitHub Copilot"); a renamed one shows its own name, with the product beside it
+ * unless the name already says it.
+ */
+export const harnessTitle = (h: Pick<Harness, 'preset' | 'name'>): { title: string; product?: string } => {
+  const name = h.name.trim()
+  const product = h.preset ? PRESET_PRODUCTS[h.preset] : undefined
+  if (!product) return { title: name || h.preset || '' }
+  const presetName = PRESETS.find(p => p.id === h.preset)?.name
+  // "Copilot (own API)" keeps its "(own API)": it tells the two Copilot presets apart.
+  if (!name || name === presetName) return { title: product + (presetName?.match(/\s*\([^)]*\)$/)?.[0] ?? '') }
+  return name.toLowerCase().includes(product.toLowerCase()) ? { title: name } : { title: name, product }
+}
+
+/**
+ * The harness id a Settings card shows, only where the card does not already make it plain:
+ * a second copy of a preset ("copilot-2"), or a custom harness whose id is not its name.
+ */
+export const harnessIdHint = (h: Pick<Harness, 'id' | 'preset' | 'name'>): string | undefined => {
+  if (h.preset && h.preset !== 'custom') return h.id === h.preset ? undefined : h.id
+  return h.id === h.name.trim().toLowerCase() ? undefined : h.id
+}
+
+/** "copilot 1.0.125": a CLI's command and installed version; "checking…" while a check runs and none is known yet. */
+export const cliVersionLabel = (command: string, version: string | undefined, isChecking?: boolean): string =>
+  [command.trim(), version ?? (isChecking ? 'checking…' : '')].filter(Boolean).join(' ')
+
+/** Known npm package for a harness's preset, used to check for updates when not installed via npm. */
+export const harnessNpmPackage = (h: Pick<Harness, 'preset'>): string | undefined =>
+  h.preset ? PRESET_NPM_PACKAGES[h.preset] : undefined
 
 // ---------- your own API (BYOK) ----------
 
@@ -653,7 +717,7 @@ const routeChoice = (m: HarnessModel): RouteModelChoice => {
 
 /** What bin/models.mjs is asked to do; the env and provider can hold a key, so it goes through a file it deletes. */
 export type ModelQuery = {
-  source: 'acp' | 'lines' | 'codex' | 'api'
+  source: 'acp' | 'lines' | 'api'
   command?: string
   args?: string[]
   env?: Record<string, string>
@@ -669,8 +733,6 @@ export const modelQuery = (h: Harness): { models: HarnessModel[] } | { query: Mo
     case 'opencode':
     case 'antigravity':
       return { query: { source: 'lines', command: h.command, args: ['models'] } }
-    case 'codex':
-      return { query: { source: 'codex' } }
     case 'claude':
       return { models: CLAUDE_MODELS }
     default:
@@ -703,6 +765,14 @@ export const withFusion = (h: Pick<Harness, 'parser' | 'provider'>, models: Harn
     ? [{ id: 'auto', name: 'Auto', note: 'picks a model per prompt' }, ...COPILOT_FUSION, ...models.filter(m => m.id !== 'auto' && !COPILOT_FUSION.some(f => f.id === m.id))]
     : models
 
+/** Reads stored harnesses, dropping removed codex-cli / Codex exec JSON entries and refreshing Copilot Fusion choices. */
+export const storedHarnesses = (stored: unknown): Harness[] | undefined =>
+  Array.isArray(stored)
+    ? (stored as Harness[])
+        .filter(h => h && h.preset !== 'codex-cli' && h.parser !== 'codex')
+        .map(h => (h.models ? { ...h, models: withFusion(h, h.models) } : h))
+    : undefined
+
 export const modelLabel = (m: HarnessModel) => [m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id, m.note].filter(Boolean).join(' · ')
 
 /** A model's name as the model pickers show it: the name its list gives, else the id. */
@@ -722,15 +792,14 @@ export const cardModelName = (c: Pick<AgentCard, 'provider' | 'harness' | 'model
 
 /**
  * How each CLI takes a reasoning effort, as its --help gives it. Copilot: --reasoning-effort;
- * Claude Code and Antigravity: --effort; OpenCode: --variant (provider-specific); Codex exec:
- * -c model_reasoning_effort=. Gemini and Cursor have no such flag, so they are not listed.
+ * Claude Code and Antigravity: --effort; OpenCode: --variant (provider-specific).
+ * Gemini and Cursor have no such flag, so they are not listed.
  */
-const EFFORT_FLAGS: Partial<Record<HarnessParser, { flag: string; config?: string; levels: readonly string[] }>> = {
+const EFFORT_FLAGS: Partial<Record<HarnessParser, { flag: string; levels: readonly string[] }>> = {
   copilot: { flag: '--reasoning-effort', levels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
   claude: { flag: '--effort', levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   antigravity: { flag: '--effort', levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   opencode: { flag: '--variant', levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
-  codex: { flag: '-c', config: 'model_reasoning_effort', levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
 }
 
 /** The codex tool's efforts (its model_reasoning_effort). */
@@ -763,18 +832,12 @@ export const effortLabel = (level: string): string => EFFORT_LABELS[level] ?? (l
 const placeEffort = (args: string[], parser: HarnessParser, effort: string, prompt: string) => {
   const how = EFFORT_FLAGS[parser]
   if (!how) return
-  if (how.config) {
-    const key = `${how.config}=`
-    for (let i = args.length - 1; i >= 0; i--) {
-      if ((args[i] === '-c' || args[i] === '--config') && args[i + 1]?.startsWith(key)) args.splice(i, 2)
-      else if (args[i]?.startsWith(`--config=${key}`)) args.splice(i, 1)
-    }
-  } else removeArg(args, how.flag)
+  removeArg(args, how.flag)
   let at = args.findIndex(a => a.includes(prompt))
   // Go and other parsers stop at the first word that is not a flag, so the effort goes before the prompt.
   if (at < 0) at = args.length
   else if (at > 0 && args[at - 1]!.startsWith('-') && !args[at - 1]!.includes('=')) at--
-  args.splice(at, 0, how.flag, how.config ? `${how.config}=${effort}` : effort)
+  args.splice(at, 0, how.flag, effort)
 }
 
 // ---------- arguments ----------
@@ -1903,6 +1966,7 @@ export const agentRunSpec = (
 
 /** The kinds of task offered at first, with what each covers; the person can add more. */
 export const DEFAULT_TASKS: { task: string; hint: string }[] = [
+  { task: 'planning', hint: 'planning a change before it is built: the approach, the steps and the open questions' },
   { task: 'implement', hint: 'writing or changing code' },
   { task: 'review', hint: 'reviewing a diff, branch or pull request' },
   { task: 'research', hint: 'finding things out from docs, the web or a codebase' },
@@ -1915,7 +1979,35 @@ export const DEFAULT_ROUTING: Routing = { isOn: false, routes: DEFAULT_TASKS.map
 export const DEFAULT_FALLBACK_AT = 90
 export const FALLBACK_AT_OPTIONS: readonly number[] = [80, 90, 95]
 
-export const taskHint = (task: string) => DEFAULT_TASKS.find(t => t.task === task)?.hint
+/** The longest description a task keeps. */
+export const TASK_HINT_MAX = 500
+
+/** What a task covers: the person's own description, else the built-in one for a default task. */
+export const taskHint = (task: string, hint?: string): string | undefined =>
+  hint?.trim() || DEFAULT_TASKS.find(t => t.task === task)?.hint
+
+/** A description as stored: one line of plain text, trimmed and capped; undefined when empty. */
+export const cleanTaskHint = (hint: unknown): string | undefined => {
+  if (typeof hint !== 'string') return undefined
+  const one = hint.replace(/\s+/g, ' ').trim().slice(0, TASK_HINT_MAX).trim()
+  return one || undefined
+}
+
+/**
+ * The routes with the built-in tasks they lack added back, each in its built-in place:
+ * right after the last built-in task that comes before it (first when there is none), so `planning` lands
+ * first and the person's own tasks stay after the built-in ones.
+ */
+export const withDefaultTasks = (routes: readonly TaskRoute[]): TaskRoute[] => {
+  const order = (task: string) => DEFAULT_TASKS.findIndex(t => t.task === task)
+  const out = [...routes]
+  for (const [i, t] of DEFAULT_TASKS.entries()) {
+    if (out.some(r => r.task === t.task)) continue
+    const before = out.findLastIndex(r => order(r.task) >= 0 && order(r.task) < i)
+    out.splice(before + 1, 0, { task: t.task, target: '' })
+  }
+  return out
+}
 
 /** A task name as Claude passes it: lowercase words joined by dashes. */
 export const taskSlug = (name: string): string => slugId(name)
@@ -1968,8 +2060,10 @@ export const loadRouting = (stored: unknown): Routing => {
     const fallbacks = Array.isArray(r.fallbacks)
       ? r.fallbacks.map(item => cleanRouteFallback(item, usedFbIds)).filter((f): f is RouteFallback => !!f)
       : []
+    const hint = cleanTaskHint(r.hint)
     routes.push({
       task,
+      ...(hint ? { hint } : {}),
       target: typeof r.target === 'string' ? r.target : '',
       ...(str(r.model) ? { model: r.model as string } : {}),
       ...(str(r.effort) ? { effort: r.effort as string } : {}),
@@ -2008,6 +2102,8 @@ export type RoutedTask = (
   | { kind: 'codex'; task: string; model?: string; effort?: string }
   | { kind: 'claude'; task: string; model?: string; effort?: string }
 ) & {
+  /** The person's description of the task, when they wrote one. */
+  hint?: string
   fallbackFrom?: RouteFallbackFrom
   nearLimit?: RouteNearLimit
 }
@@ -2053,7 +2149,6 @@ export const routeMeterProvider = (
   const h = harnesses.find(x => x.id === target)
   if (!h) return undefined
   const hasByok = isByokHarness(h)
-  if (h.preset === 'codex-cli' || h.parser === 'codex') return { provider: 'codex' }
   if (h.preset === 'claude-cli' || h.parser === 'claude') return hasByok ? undefined : { provider: 'claude' }
   if (h.preset === 'copilot' || h.parser === 'copilot') return hasByok ? undefined : { provider: 'copilot' }
   if (h.preset === 'antigravity' || h.parser === 'antigravity') {
@@ -2184,7 +2279,7 @@ export const effectiveRoutes = (
   const out: RoutedTask[] = []
   for (const r of routing.routes) {
     const resolved = effectiveRouteFor(r, harnesses, isCodexOn, limits, now, threshold)
-    if (resolved) out.push(resolved)
+    if (resolved) out.push(r.hint ? { ...resolved, hint: r.hint } : resolved)
   }
   return out
 }
@@ -2195,7 +2290,8 @@ export const routedTasks = (routing: Routing, harnesses: readonly Harness[], isC
   const out: RoutedTask[] = []
   for (const r of routing.routes) {
     if (!r.target || routeProblem(r, harnesses, isCodexOn)) continue
-    out.push(toRoutedTask(r.task, r, harnesses))
+    const routed = toRoutedTask(r.task, r, harnesses)
+    out.push(r.hint ? { ...routed, hint: r.hint } : routed)
   }
   return out
 }
@@ -2217,7 +2313,7 @@ const fallbackNoteReason = (from: RouteFallbackFrom): string =>
       : `${from.name} is unavailable`
 
 const routeLine = (r: RoutedTask): string => {
-  const hint = taskHint(r.task)
+  const hint = taskHint(r.task, r.hint)
   const what = `${r.task}${hint ? ` (${hint})` : ''}`
   const picks = `${r.model ? `, model ${r.model}` : ''}${r.effort ? `, effort ${r.effort}` : ''}`
   const base =
@@ -2233,6 +2329,15 @@ const routeLine = (r: RoutedTask): string => {
   return `${base}.`
 }
 
+/** How planning runs when it is routed: the planner asks, the person answers here, the same planner carries on. */
+export const PLANNING_LOOP =
+  'Planning: brief the planning agent to change no files (the codex tool: sandbox read-only) and not to guess. ' +
+  'It ends its report with the plan so far, then its open questions and recommendations, each with the options and its pick. ' +
+  'When that report comes back, put those questions to the person here (AskUserQuestion where you have it, one question per decision, its pick first), ' +
+  "then send the person's answers, in their words, back to the same planning agent so it finishes the plan: " +
+  "the codex tool with `resume` set to the report's thread id, agent_run with `resume` set to its session id, or SendMessage to the Claude subagent. " +
+  'Repeat until it has no open questions, then show the person the final plan before any work on it starts.'
+
 /** The note that tells the main thread who does what; undefined when routing is off or nothing is routed. */
 export const routingNote = (routes: readonly RoutedTask[]): string | undefined =>
   routes.length
@@ -2240,6 +2345,7 @@ export const routingNote = (routes: readonly RoutedTask[]): string | undefined =
         'agent-deck task routing is on. The person picked who does each kind of task:',
         ...routes.map(routeLine),
         ...(routes.some(r => r.fallbackFrom) ? ['Use the fallback until the note changes.'] : []),
+        ...(routes.some(r => r.task === 'planning') ? [PLANNING_LOOP] : []),
         'Hand matching work to that agent in the background with a complete brief, then carry on or end your turn while it runs. ' +
           'Keep quick questions and small edits yourself. Check a report before you tell the person the work is done. ' +
           'If the routed agent fails or is unavailable, say so and ask before using another. Place tasks not listed as usual.',
@@ -2554,16 +2660,29 @@ export const AGENT_RESULT_SPEC: ToolSpec = {
 
 // ---------- which Codex CLI to start ----------
 
-/** One Codex CLI bin/codex-find.mjs found: its path, version and model list. */
-export type CodexCandidate = { path: string; version?: string; models?: string[]; error?: string }
+/** One Codex CLI bin/codex-find.mjs found: its path, version, install info and model list. */
+export type CodexCandidate = {
+  path: string
+  version?: string
+  models?: string[]
+  viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
+  error?: string
+}
 export type CodexFind = { override?: string; candidates: CodexCandidate[]; latest?: string; updated?: boolean; updateError?: string; error?: string }
+
+const splitPreRelease = (v: string): [string, string | undefined] => {
+  const dash = v.indexOf('-')
+  return dash < 0 ? [v, undefined] : [v.slice(0, dash), v.slice(dash + 1)]
+}
 
 /** Compares two dotted versions (0.170.0 vs 0.99.1) number by number; a pre-release sorts below its release. */
 export const compareVersions = (a: string, b: string): number => {
-  const [ma, pa] = a.split('-', 2)
-  const [mb, pb] = b.split('-', 2)
-  const na = ma!.split('.').map(n => Number.parseInt(n, 10) || 0)
-  const nb = mb!.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const [ma, pa] = splitPreRelease(a)
+  const [mb, pb] = splitPreRelease(b)
+  const na = ma.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const nb = mb.split('.').map(n => Number.parseInt(n, 10) || 0)
   for (let i = 0; i < Math.max(na.length, nb.length); i++) {
     const d = (na[i] ?? 0) - (nb[i] ?? 0)
     if (d) return d
@@ -2587,6 +2706,127 @@ export const codexUpdateNote = (chosen: CodexCandidate | undefined, latest: stri
   chosen?.version && latest && compareVersions(latest, chosen.version) > 0
     ? `Codex ${latest} is out; agent-deck starts ${chosen.version}. Update with: ${CODEX_UPDATE_COMMAND}`
     : undefined
+
+/** Extracts the first x.y or x.y.z (with optional pre-release) version from a CLI's `--version` output. */
+export const parseCliVersion = (text: string): string | undefined =>
+  stripAnsi(text).match(/(?:^|[^\w.])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/)?.[1]
+
+/** Validates a plain or scoped npm package name (no spaces, flags, or path traversal). */
+export const isValidNpmPackageName = (pkg: string | undefined): pkg is string => {
+  if (typeof pkg !== 'string') return false
+  if (pkg.length === 0 || pkg.length > 214) return false
+  if (pkg.includes('..')) return false
+  return /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(pkg)
+}
+
+/** Version and install details used to decide how a harness CLI can be updated. */
+export type HarnessUpdateInfo = {
+  version?: string
+  latest?: string
+  viaNpm?: boolean
+  isGlobalNpm?: boolean
+  package?: string
+}
+
+/**
+ * What an Update action will run for a CLI that has a newer version:
+ * a verified global npm update, a preset CLI's own updater, or manual instructions.
+ */
+export type HarnessUpdateAction =
+  | { kind: 'npm'; command: string; args: string[]; display: string }
+  | { kind: 'self'; command: string; args: string[]; display: string }
+  | { kind: 'manual'; note: string }
+
+/** Self-updater subcommand per preset id. A custom harness's parser alone never authorizes running an updater. */
+const SELF_UPDATER_ARG_BY_PRESET: Readonly<Record<string, 'update' | 'upgrade'>> = {
+  copilot: 'update',
+  'copilot-api': 'update',
+  'claude-cli': 'update',
+  opencode: 'upgrade',
+}
+
+const fmtDisplayArgv = (command: string, args: readonly string[]): string =>
+  [(/\s/.test(command) ? `"${command}"` : command), ...args].join(' ')
+
+/**
+ * Decides how to update a harness's CLI when a newer version is published:
+ * 1. Verified global npm install -> `npm i -g <detected-package>@latest` (detected package beats PRESET_NPM_PACKAGES);
+ * 2. Known self-updating preset (Copilot, Claude Code, OpenCode) -> `<configured command> update|upgrade`;
+ * 3. Anything else -> manual instructions.
+ * Returns undefined when installed or latest version is unknown, or installed is already current/newer.
+ */
+export const harnessUpdateAction = (
+  h: (Pick<Harness, 'preset'> & { command?: string; parser?: HarnessParser }) | undefined,
+  info: HarnessUpdateInfo | undefined,
+): HarnessUpdateAction | undefined => {
+  if (!info?.version || !info.latest || compareVersions(info.latest, info.version) <= 0) return undefined
+  if (info.isGlobalNpm) {
+    const pkg = info.package !== undefined ? info.package : h ? harnessNpmPackage(h) : undefined
+    if (isValidNpmPackageName(pkg)) {
+      const args = ['i', '-g', `${pkg}@latest`]
+      return { kind: 'npm', command: 'npm', args, display: `npm i -g ${pkg}@latest` }
+    }
+  }
+  const selfArg = h?.preset ? SELF_UPDATER_ARG_BY_PRESET[h.preset] : undefined
+  const cmd = h?.command?.trim()
+  if (selfArg && cmd) {
+    return { kind: 'self', command: cmd, args: [selfArg], display: fmtDisplayArgv(cmd, [selfArg]) }
+  }
+  return { kind: 'manual', note: `${info.latest} is out — update it the way you installed it` }
+}
+
+/**
+ * Decides how to update the built-in Codex CLI when a newer version is published:
+ * verified global npm install -> `npm i -g <detected-package>@latest`, otherwise manual instructions.
+ */
+export const codexUpdateAction = (
+  chosen: Pick<CodexCandidate, 'version' | 'isGlobalNpm' | 'package'> | undefined,
+  latest: string | undefined,
+): HarnessUpdateAction | undefined => {
+  if (!chosen?.version || !latest || compareVersions(latest, chosen.version) <= 0) return undefined
+  if (chosen.isGlobalNpm) {
+    const pkg = chosen.package !== undefined ? chosen.package : '@openai/codex'
+    if (isValidNpmPackageName(pkg)) {
+      const args = ['i', '-g', `${pkg}@latest`]
+      return { kind: 'npm', command: 'npm', args, display: `npm i -g ${pkg}@latest` }
+    }
+  }
+  return { kind: 'manual', note: `${latest} is out — update it the way you installed it` }
+}
+
+const updateActionNote = (latest: string, action: HarnessUpdateAction | undefined): string | undefined => {
+  if (!action) return undefined
+  return action.kind === 'manual' ? action.note : `${latest} is out — update with: ${action.display}`
+}
+
+/** Stable deduplication key for an npm/self update's install target so cards sharing a CLI/package share one run. */
+export const updateTargetKey = (
+  action: Extract<HarnessUpdateAction, { kind: 'npm' | 'self' }>,
+  resolvedPath?: string,
+): string => {
+  if (action.kind === 'npm') {
+    const pkg = (action.args[2] ?? '').replace(/@latest$/, '').toLowerCase()
+    return `npm:${pkg}`
+  }
+  const norm = resolvedPath?.trim() ? normWatchPath(resolvedPath) : ''
+  if (norm) return `path:${norm}`
+  return `cmd:${action.command.trim().toLowerCase()}:${action.args[0] ?? ''}`
+}
+
+/**
+ * Plain-English update note when a newer version of a harness's CLI is out:
+ * agrees with `harnessUpdateAction`. Undefined when up to date or unknown.
+ */
+export const harnessUpdateNote = (
+  h: (Pick<Harness, 'preset'> & { command?: string; parser?: HarnessParser }) | undefined,
+  info: HarnessUpdateInfo | undefined,
+): string | undefined => (info?.latest ? updateActionNote(info.latest, harnessUpdateAction(h, info)) : undefined)
+
+/** The short update note for the built-in Codex, agreeing with `codexUpdateAction`. */
+export const codexShortUpdateNote = (
+  chosen: Pick<CodexCandidate, 'version' | 'isGlobalNpm' | 'package'> | undefined,
+  latest: string | undefined,
+): string | undefined => (latest ? updateActionNote(latest, codexUpdateAction(chosen, latest)) : undefined)
 
 /**
  * Why `model` can't run on the chosen Codex, or undefined when it can (or can't be told:
