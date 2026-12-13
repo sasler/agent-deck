@@ -1526,3 +1526,47 @@ process.exit(1)
     .map(l => JSON.parse(l))
   assert.equal(recordedAfter.length, 3)
 })
+
+test('watcher finds old-date rollouts by file name even with a long first line, and does not replay untouched old runs', async t => {
+  const watchScript = fileURLToPath(new URL('../bin/watch.mjs', import.meta.url))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-index-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const oldDir = path.join(root, 'sessions', '2020', '01', '02')
+  fs.mkdirSync(oldDir, { recursive: true })
+  const runsDir = path.join(root, 'runs')
+  const since = Date.now() - 60_000
+  const longMeta = id =>
+    JSON.stringify({ type: 'session_meta', timestamp: '2020-01-02T00:00:00Z', payload: { id, cwd: 'D:\\elsewhere', instructions: 'x'.repeat(30_000) } }) + '\n'
+  const msg = text => JSON.stringify({ type: 'event_msg', timestamp: new Date().toISOString(), payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm', content: [{ text }] } } }) + '\n'
+  const resumed = '01a00000-0000-7000-8000-000000000001'
+  const stale = '01a00000-0000-7000-8000-000000000002'
+  fs.writeFileSync(path.join(oldDir, `rollout-2020-01-02T00-00-00-${resumed}.jsonl`), longMeta(resumed) + msg('resumed today'))
+  const staleFile = path.join(oldDir, `rollout-2020-01-02T00-00-01-${stale}.jsonl`)
+  fs.writeFileSync(staleFile, longMeta(stale) + msg('old run'))
+  const old = new Date(since - 86_400_000)
+  fs.utimesSync(staleFile, old, old)
+  // Managed runs: one resumed, one stale, and many whose rollouts are gone.
+  const ids = [resumed, stale, ...Array.from({ length: 200 }, (_, i) => `01a0ffff-0000-7000-8000-${String(i).padStart(12, '0')}`)]
+  ids.forEach((id, i) => {
+    fs.mkdirSync(path.join(runsDir, `run-${i}`), { recursive: true })
+    fs.writeFileSync(path.join(runsDir, `run-${i}`, 'events.jsonl'), JSON.stringify({ type: 'thread.started', thread_id: id }) + '\n')
+  })
+  const child = spawn(process.execPath, [watchScript, path.join(root, 'sessions'), runsDir, 'C:\\src\\proj', String(since)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell: false,
+  })
+  const events = []
+  let buf = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    buf += chunk
+    const lines = buf.split('\n')
+    buf = lines.pop() ?? ''
+    for (const l of lines) if (l.startsWith('{')) events.push(JSON.parse(l))
+  })
+  await new Promise(r => setTimeout(r, 1500))
+  child.kill('SIGKILL')
+  assert.equal(events.filter(e => e.t === 'run').length, ids.length)
+  assert.deepEqual(events.filter(e => e.t === 'msg').map(e => [e.f, e.text]), [[resumed, 'resumed today']])
+})
