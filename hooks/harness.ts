@@ -1966,6 +1966,7 @@ export const agentRunSpec = (
 
 /** The kinds of task offered at first, with what each covers; the person can add more. */
 export const DEFAULT_TASKS: { task: string; hint: string }[] = [
+  { task: 'planning', hint: 'planning a change before it is built: the approach, the steps and the open questions' },
   { task: 'implement', hint: 'writing or changing code' },
   { task: 'review', hint: 'reviewing a diff, branch or pull request' },
   { task: 'research', hint: 'finding things out from docs, the web or a codebase' },
@@ -1990,6 +1991,22 @@ export const cleanTaskHint = (hint: unknown): string | undefined => {
   if (typeof hint !== 'string') return undefined
   const one = hint.replace(/\s+/g, ' ').trim().slice(0, TASK_HINT_MAX).trim()
   return one || undefined
+}
+
+/**
+ * The routes with the built-in tasks they lack added back, each in its built-in place:
+ * right after the last built-in task that comes before it (first when there is none), so `planning` lands
+ * first and the person's own tasks stay after the built-in ones.
+ */
+export const withDefaultTasks = (routes: readonly TaskRoute[]): TaskRoute[] => {
+  const order = (task: string) => DEFAULT_TASKS.findIndex(t => t.task === task)
+  const out = [...routes]
+  for (const [i, t] of DEFAULT_TASKS.entries()) {
+    if (out.some(r => r.task === t.task)) continue
+    const before = out.findLastIndex(r => order(r.task) >= 0 && order(r.task) < i)
+    out.splice(before + 1, 0, { task: t.task, target: '' })
+  }
+  return out
 }
 
 /** A task name as Claude passes it: lowercase words joined by dashes. */
@@ -2312,6 +2329,15 @@ const routeLine = (r: RoutedTask): string => {
   return `${base}.`
 }
 
+/** How planning runs when it is routed: the planner asks, the person answers here, the same planner carries on. */
+export const PLANNING_LOOP =
+  'Planning: brief the planning agent to change no files (the codex tool: sandbox read-only) and not to guess. ' +
+  'It ends its report with the plan so far, then its open questions and recommendations, each with the options and its pick. ' +
+  'When that report comes back, put those questions to the person here (AskUserQuestion where you have it, one question per decision, its pick first), ' +
+  "then send the person's answers, in their words, back to the same planning agent so it finishes the plan: " +
+  "the codex tool with `resume` set to the report's thread id, agent_run with `resume` set to its session id, or SendMessage to the Claude subagent. " +
+  'Repeat until it has no open questions, then show the person the final plan before any work on it starts.'
+
 /** The note that tells the main thread who does what; undefined when routing is off or nothing is routed. */
 export const routingNote = (routes: readonly RoutedTask[]): string | undefined =>
   routes.length
@@ -2319,6 +2345,7 @@ export const routingNote = (routes: readonly RoutedTask[]): string | undefined =
         'agent-deck task routing is on. The person picked who does each kind of task:',
         ...routes.map(routeLine),
         ...(routes.some(r => r.fallbackFrom) ? ['Use the fallback until the note changes.'] : []),
+        ...(routes.some(r => r.task === 'planning') ? [PLANNING_LOOP] : []),
         'Hand matching work to that agent in the background with a complete brief, then carry on or end your turn while it runs. ' +
           'Keep quick questions and small edits yourself. Check a report before you tell the person the work is done. ' +
           'If the routed agent fails or is unavailable, say so and ask before using another. Place tasks not listed as usual.',

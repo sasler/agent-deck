@@ -42,6 +42,7 @@ import {
   CODEX_UPDATE_COMMAND,
   DEFAULT_ROUTING,
   DEFAULT_TASKS,
+  withDefaultTasks,
   DELIVERY_CLAIM_TTL_MS,
   deliveryClaim,
   deliveryRunKey,
@@ -4234,10 +4235,10 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         {Select && missing.length > 0 && (
           <Button
             key="r-defaults"
-            label={`Add back ${missing.map(t => t.task).join(', ')}`}
+            label={`Add the built-in ${missing.length === 1 ? 'task' : 'tasks'}: ${missing.map(t => t.task).join(', ')}`}
             plain
             dimColor
-            onPress={() => void saveRouting($, { ...routingState, routes: [...routingState.routes, ...missing.map(t => ({ task: t.task, target: '' }))] })}
+            onPress={() => void saveRouting($, { ...routingState, routes: withDefaultTasks(routingState.routes) })}
           />
         )}
       </Box>

@@ -25,6 +25,7 @@ import {
   toLimitWindows,
 } from '../hooks/register'
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
+import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
 import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateNote, harnessVendor, isFusionModel, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, withFusion } from '../hooks/harness'
@@ -1590,8 +1591,27 @@ test('the Task routing section switches routing and picks an agent per task', as
   await ui.press({ key: 'r-remove-image' } as never)
   await ui.redraw()
   expect(await ui.find({ key: 'r-target-image' })).toBeUndefined()
-  expect(await ui.find({ text: /Add back image/ })).toBeDefined()
+  expect(await ui.find({ text: /Add the built-in task: image/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('withDefaultTasks puts each missing built-in task back in its built-in place', () => {
+  const old = [{ task: 'implement', target: 'copilot' }, { task: 'review', target: 'codex' }, { task: '3d', hint: '3D', target: 'codex' }]
+  const out = withDefaultTasks(old)
+  expect(out.map(r => r.task)).toEqual(['planning', 'implement', 'review', 'research', 'image', 'ui', '3d'])
+  expect(out[1]).toEqual(old[0])
+  expect(withDefaultTasks(out)).toEqual(out)
+  expect(DEFAULT_ROUTING.routes[0].task).toBe('planning')
+})
+
+test('a routed planning task tells Claude to relay its questions and resume the same planner', () => {
+  const note = routingNote([{ kind: 'codex', task: 'planning' }, { kind: 'claude', task: 'implement' }])!
+  expect(note).toContain('- planning (planning a change before it is built')
+  expect(note).toContain(PLANNING_LOOP)
+  expect(PLANNING_LOOP).toMatch(/AskUserQuestion/)
+  expect(PLANNING_LOOP).toMatch(/`resume` set to the report's thread id/)
+  expect(PLANNING_LOOP).toMatch(/SendMessage/)
+  expect(routingNote([{ kind: 'claude', task: 'implement' }])).not.toContain('Planning:')
 })
 
 test('a routed harness with a model list offers its models in the Task routing table', async ($, on) => {
