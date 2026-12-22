@@ -98,7 +98,12 @@ export type Activity = {
   id: string
   label: string
   status: 'running' | 'done' | 'error'
+  /** A Codex script cell whose own steps are listed: it is neither shown nor counted itself. */
+  isWrapper?: boolean
 }
+
+/** How many steps of each kind an agent has taken, and how many of them failed. */
+export type StepCounts = Partial<Record<'command' | 'edit' | 'read' | 'search' | 'web' | 'image' | 'agent' | 'tool' | 'failed', number>>
 
 export type Tokens = {
   input: number
@@ -126,7 +131,14 @@ export type AgentCard = {
   /** Streamed text, newest last, capped. */
   output: string
   isThinking: boolean
+  /** The last steps, oldest first, capped. */
   activity: Activity[]
+  /** Totals over every step, also those no longer in `activity`; absent on cards saved before 0.21.0. */
+  counts?: StepCounts
+  /** The latest message by itself, without reasoning, capped from its start; absent on cards saved before 0.21.0. */
+  lastMessage?: string
+  /** Text is streaming into `lastMessage`. */
+  isMessageOpen?: boolean
   tokens: Tokens
   /** API-equivalent estimate in USD; absent where no price is known. */
   costUsd?: number
@@ -301,6 +313,8 @@ declare module 'claude-code' {
       expanded: string[]
       /** Cards whose output shows in full, not just its last lines. */
       fullOutput: string[]
+      /** Cards whose technical details show: the CLI, usage by model, ids. */
+      detailsOpen: string[]
       tick: number
       cache: CacheState
       harnesses: Harness[]
