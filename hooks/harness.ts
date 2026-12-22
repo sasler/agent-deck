@@ -769,12 +769,18 @@ export const withFusion = (h: Pick<Harness, 'parser' | 'provider'>, models: Harn
     ? [{ id: 'auto', name: 'Auto', note: 'picks a model per prompt' }, ...COPILOT_FUSION, ...models.filter(m => m.id !== 'auto' && !COPILOT_FUSION.some(f => f.id === m.id))]
     : models
 
-/** Reads stored harnesses, dropping removed codex-cli / Codex exec JSON entries and refreshing Copilot Fusion choices. */
+/** A saved list as it should read now: a fixed list (Claude Code's) is this version's, not the one saved by an older one. */
+const currentModels = (h: Harness, saved: HarnessModel[]): HarnessModel[] => {
+  const how = modelQuery(h)
+  return how && 'models' in how ? how.models : withFusion(h, saved)
+}
+
+/** Reads stored harnesses, dropping removed codex-cli / Codex exec JSON entries and refreshing Copilot Fusion choices and fixed lists. */
 export const storedHarnesses = (stored: unknown): Harness[] | undefined =>
   Array.isArray(stored)
     ? (stored as Harness[])
         .filter(h => h && h.preset !== 'codex-cli' && h.parser !== 'codex')
-        .map(h => (h.models ? { ...h, models: withFusion(h, h.models) } : h))
+        .map(h => (h.models ? { ...h, models: currentModels(h, h.models) } : h))
     : undefined
 
 export const modelLabel = (m: HarnessModel) => [m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id, m.note].filter(Boolean).join(' · ')

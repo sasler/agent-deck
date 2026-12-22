@@ -108,7 +108,9 @@ test('estimates Claude cost per model', async () => {
   expect(costOf('claude-sonnet-5-6', t)).toBe(12)
   expect(costOf('claude-opus-5-6', t)).toBe(24)
   expect(costOf('claude-fable-5-2', t)).toBe(48)
-  expect(costOf('claude-opus-5-6', { input: 0, output: 0, cacheRead: 1_000_000, cacheWrite: 0 })).toBe(0.2)
+  expect(costOf('claude-mythos-5-2', t)).toBe(48)
+  const read = { input: 0, output: 0, cacheRead: 1_000_000, cacheWrite: 0 }
+  expect(['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-mythos-5-2'].map(m => costOf(m, read))).toEqual([0.2, 0.1, 0.2, 0.2])
   expect(costOf('claude-haiku-5-5', t)).toBe(0.6)
   expect(costOf('gpt-6.1-sol', t)).toBe(undefined)
 })
@@ -2285,6 +2287,16 @@ test('a route keeps its effort, the note names it, and agent_run with the task a
   expect(spec.description).toMatch(/ui → antigravity claude-opus-5-5-high effort high/)
   expect(spec.description).toMatch(/antigravity \(Antigravity, effort low\|medium\|high\|xhigh\|max\)/)
   expect((spec.inputSchema as { properties: Record<string, unknown> }).properties.effort).toBeDefined()
+})
+
+test('a Claude Code harness saved by an older version offers the newest models; one on its own API keeps its list', () => {
+  const old = [{ id: 'claude-opus-5-5', name: 'Opus 5.5' }]
+  const cli = { ...preset('claude-cli'), models: old }
+  const own = { ...cli, provider: { type: 'anthropic', baseUrl: 'https://example.test' } }
+  const [a, b] = storedHarnesses([cli, own] as never)!
+  expect(a!.models!.map(m => m.id)).toContain('claude-opus-5-6')
+  expect(a!.models!.map(m => m.id)).toContain('claude-sonnet-5-6')
+  expect(b!.models).toEqual(old)
 })
 
 test('a card shows its model by the name the model pickers use', () => {
