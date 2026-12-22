@@ -133,6 +133,7 @@ import {
   fmtUsd,
   freshCache,
   isCold,
+  isLimitContinue,
   isGatewayUrl,
   keepWarmHoursOf,
   parseDuration,
@@ -3591,8 +3592,14 @@ const registerCache = (on: On) => {
     const now = await $.clock.now()
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return pass()
     const isUnattended = UNATTENDED.has(e.origin.kind)
-    if (s.guard === 'warn' || isUnattended) {
-      $.ui.log(`agent-deck: ${guardText(now)}. Sending anyway${isUnattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : ''}.`)
+    const isAutoContinue = isLimitContinue(e.text)
+    if (s.guard === 'warn' || isUnattended || isAutoContinue) {
+      const why = isAutoContinue
+        ? ', since Claude is continuing by itself after a usage limit reset'
+        : isUnattended
+          ? `, since this ${e.origin.kind} prompt cannot be sent again`
+          : ''
+      $.ui.log(`agent-deck: ${guardText(now)}. Sending anyway${why}.`)
       isColdWritePending = true
       return pass()
     }
