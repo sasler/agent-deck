@@ -32,6 +32,7 @@ import {
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
 import { CODEX_FIND_PRUNE_MS, RUN_PRUNE_AFTER_MS, RUN_PRUNE_INTERVAL_MS, RUN_PRUNE_MAX_PER_PASS, RUN_PRUNE_UNDELIVERED_MS, isCodexFindFileName, isRunFolderName, missingRunResultMessage, planRunPrune, runIdTimestamp, shouldRunPrune, type PruneChildEntry, type PruneFolderCandidate } from '../hooks/harness'
 import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
+import { cardMarkdown, cardOutcome, cardTally, clipMessage, currentStep, describeStep, firstSentence, latestThought, messageOf, outputParts, plainCommand, recentSteps, recordStep, shortPath, stripMarkdown } from '../hooks/harness'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
 import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
@@ -132,9 +133,9 @@ test('a Claude subagent gets a card in the Agents pane', async ($, on) => {
       props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
       viewport: { columns: 80, rows: 30 },
     })
-    expect(await ui.find({ text: /Explore · scan repo/ })).toBeDefined()
-    expect(await ui.find({ text: /CLAUDE/ })).toBeDefined()
-    expect(await ui.find({ text: /◆ Haiku 5\.5/ })).toBeDefined()
+    // The task is the title; who does it, its type and its model by name are the line under it.
+    expect(await ui.find({ type: 'Text', text: /^scan repo$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Claude · Explore · Haiku 5\.5$/ })).toBeDefined()
     await ui.unmount()
   }
 })
@@ -296,7 +297,7 @@ test('parses keep-warm windows and clips titles', async () => {
   expect(cacheHitPercent({ input: 50, cacheRead: 150, cacheWrite: 0, output: 9, reasoning: 0 })).toBe(75)
 })
 
-test('a long title wraps on its own line on an open card', async ($, on) => {
+test('a long title shows in full on an open card', async ($, on) => {
   mock.clock(on)
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'agent-long' }))
   await $.agent.spawn({
@@ -315,11 +316,11 @@ test('a long title wraps on its own line on an open card', async ($, on) => {
     })
   const ui = await mount()
   const leaf = async () => {
-    const found = await ui.findAll({ text: /general-purpose · Build/ })
+    const found = await ui.findAll({ type: 'Text', text: /^Build Display/ })
     return found[found.length - 1]?.text
   }
-  expect(await leaf()).toBe('general-purpose · Build Display and Graphics settings for the station glass cockpit panes')
-  expect(await ui.find({ text: /◆ Sonnet 5\.5/ })).toBeDefined()
+  expect(await leaf()).toBe('Build Display and Graphics settings for the station glass cockpit panes')
+  expect(await ui.find({ type: 'Text', text: /^Claude · general-purpose · Sonnet 5\.5$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1945,12 +1946,13 @@ test('a reopened session restores its saved cards after a restart, aborts stale 
   // All 3 cards came back as finished (the running Claude card and stale external Codex card became aborted).
   expect(await ui.find({ text: /Finished · 3/ })).toBeDefined()
   expect(await ui.find({ text: /Review diff via Bash/ })).toBeDefined()
-  expect(await ui.find({ text: /Explore · Inspect routes/ })).toBeDefined()
+  expect(await ui.find({ text: /Inspect routes/ })).toBeDefined()
   expect(await ui.find({ text: /Abandoned Codex exec/ })).toBeDefined()
   expect(await ui.find({ text: /Other session work/ })).toBeUndefined()
-  // The two aborted cards show the ■ glyph; the done external Codex card shows ✓.
-  expect((await ui.findAll({ text: /^■$/ })).length).toBe(2)
-  expect((await ui.findAll({ text: /^✓$/ })).length).toBe(1)
+  // The two aborted cards show the ■ glyph and the word; the done external Codex card shows ✓.
+  expect((await ui.findAll({ type: 'Text', text: /^Stopped$/ })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^■$/ })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^✓$/ })).length).toBe(1)
   await ui.unmount()
 
   // The band above the prompt confirms nothing is left spinning as running.
@@ -1998,8 +2000,8 @@ test('a hot reload keeps a running Claude subagent running, and late events revi
     requestId: 'agent-deck',
     props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock' } as never,
   })
-  expect(await ui.find({ text: /general-purpose · Refactor parser/ })).toBeDefined()
-  expect(await ui.find({ text: /^running$/ })).toBeDefined()
+  expect(await ui.find({ text: /Refactor parser/ })).toBeDefined()
+  expect(await ui.find({ key: 'now-agent-live' })).toBeDefined()
   expect(await ui.find({ text: /^■$/ })).toBeUndefined()
 
   // The real turn.complete arrives later and marks it done.
@@ -2067,10 +2069,12 @@ test('turn.complete finishes an aborted Claude card without touching done cards,
     props: { title: 'Agents', isFocused: false, bodyColumns: 80, placement: 'dock' } as never,
   })
   // Two cards are running (agent-step and agent-tool), two are finished as done (agent-finish and agent-done).
-  expect((await ui.findAll({ text: /^running$/ })).length).toBe(2)
+  expect(await ui.find({ key: 'now-agent-step' })).toBeDefined()
+  expect(await ui.find({ key: 'now-agent-tool' })).toBeDefined()
+  expect((await ui.findAll({ type: 'Text', text: /^Now$/ })).length).toBe(2)
   expect(await ui.find({ text: /still working/ })).toBeDefined()
   expect(await ui.find({ text: /Finished · 2/ })).toBeDefined()
-  expect((await ui.findAll({ text: /^✓$/ })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^✓$/ })).length).toBe(2)
   expect(await ui.find({ text: /^■$/ })).toBeUndefined()
   expect(await ui.find({ text: /^✗$/ })).toBeUndefined()
   await ui.unmount()
@@ -2798,7 +2802,7 @@ test("agent_run with a task runs with the route's effort, a passed effort wins, 
   expect(specs.length).toBe(before)
 })
 
-test('an open card keeps a compact header, its model by name, and its last output lines with Show all', async ($, on) => {
+test('an open card names its model, and caps a message being written to its last lines until Show all', async ($, on) => {
   const now = 30_000
   const clock = mock.clock(on, { now })
   const agy = { ...preset('antigravity'), isEnabled: false, models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
@@ -2830,17 +2834,16 @@ test('an open card keeps a compact header, its model by name, and its last outpu
   await clock.advance(1000)
   await clock.advance(250)
   const ui = await mountPane($, 60)
-  expect(await ui.find({ text: '◆ Gemini 4 Neon (High)' })).toBeDefined()
-  expect(await ui.find({ text: ' high ' })).toBeDefined()
-  expect(await ui.find({ text: 'running' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Antigravity · Gemini 4 Neon \(High\) · high effort$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Writing its answer$/ })).toBeDefined()
   expect(await ui.find({ text: 'Sketch the settings screen' })).toBeDefined()
   expect(await ui.find({ text: 'line 20' })).toBeDefined()
-  expect(await ui.find({ text: 'line 8' })).toBeUndefined()
-  expect(await ui.find({ text: '8 earlier lines' })).toBeDefined()
+  expect(await ui.find({ text: 'line 15' })).toBeDefined()
+  expect(await ui.find({ text: 'line 14' })).toBeUndefined()
   expect((await ui.find({ key: 'out-h-run-run-card' }))?.text).toBe('Show all')
   await ui.press({ key: 'out-h-run-run-card' } as never)
   await ui.redraw()
-  expect(await ui.find({ text: 'line 1' })).toBeDefined()
+  expect(await ui.find({ text: /^line 1\s/ })).toBeDefined()
   expect((await ui.find({ key: 'out-h-run-run-card' }))?.text).toBe('Show less')
   await ui.unmount()
 })
@@ -4254,7 +4257,7 @@ test('7: reopening a session does not duplicate external Codex output when the w
   const ui = await mountPane($, 80)
   await ui.press({ key: 't-codex-th-replay' } as never)
   await ui.redraw()
-  const matches = await ui.findAll({ type: 'Text', text: /Unique rollout message\./ })
+  const matches = await ui.findAll({ type: 'Markdown', text: /Unique rollout message\./ })
   expect(matches.length).toBe(1)
   await ui.unmount()
 })
@@ -6923,4 +6926,312 @@ test('session start prunes only qualifying run folders and stale codex-find file
   expect(vfs.has(`${runsRootDir}/${idLater}`)).toBe(false)
   expect(store.get('runs-pruned-at')).toBe(start + 24 * HOUR)
   await $.session.end({ reason: 'other' } as never)
+})
+
+// ---------- 0.21.0: agent cards in plain words ----------
+
+test('describeStep says a tool call in plain words', () => {
+  const says = (label: string) => {
+    const s = describeStep(label)
+    return [s.kind, s.past, s.target]
+  }
+  expect(says('$ rg -n "a|b" hooks; git diff')).toEqual(['command', 'Ran', 'rg -n "a|b" hooks; git diff'])
+  expect(says('edit register.tsx, C:\\src\\app\\hooks\\cache.ts')).toEqual(['edit', 'Edited', 'register.tsx, app/hooks/cache.ts'])
+  expect(says('write_file C:\\src\\X\\README.md')).toEqual(['edit', 'Wrote', 'src/X/README.md'])
+  expect(says('Read C:\\src\\agent-deck\\hooks\\register.tsx')).toEqual(['read', 'Read', 'agent-deck/hooks/register.tsx'])
+  expect(says('read read')).toEqual(['read', 'Read', 'a file'])
+  expect(says('Grep staleFor|lastEventAt')).toEqual(['search', 'Searched', 'staleFor|lastEventAt'])
+  expect(says('WebFetch https://www.example.com/docs/page/?view=9#top')).toEqual(['web', 'Fetched', 'example.com/docs/page'])
+  expect(says('search codex exec json')).toEqual(['web', 'Searched', 'codex exec json'])
+  expect(says('search https://example.com/a?b=c')).toEqual(['web', 'Fetched', 'example.com/a'])
+  expect(says('image_gen.generation')).toEqual(['image', 'Made', 'an image'])
+  expect(says('node_repl.js')).toEqual(['command', 'Ran', 'a script'])
+  expect(says('mcp__Claude_Browser__navigate http://127.0.0.1:8765/x')).toEqual(['tool', 'Used', 'Claude Browser: navigate · 127.0.0.1:8765/x'])
+  expect(says('codex_apps.github.create_pull_request')).toEqual(['tool', 'Used', 'github: create pull request'])
+  expect(says('manage_task')).toEqual(['tool', 'Used', 'manage task'])
+  expect(says('Fusion solver · gpt-6-luna')).toEqual(['note', 'Fusion', 'solver · gpt-6-luna'])
+  for (const quiet of ['update_steps', 'TodoWrite', 'mcp__ccd_turn__update_plan', 'SubagentHandback', 'wait for cell 5', 'ToolSearch select:Monitor']) {
+    expect(describeStep(quiet).kind).toBe('quiet')
+  }
+  // Names alone, as a Claude call shows before its input is known.
+  expect([describeStep('Bash').now, describeStep('Bash').target]).toEqual(['Running', 'a command'])
+  expect(describeStep('').target).toBe('a tool')
+})
+
+test('describeStep reads the command or patch inside a Codex script cell', () => {
+  const target = (label: string) => describeStep(label).target
+  expect(target('exec const r=await Promise.allSettled([tools.exec_command({cmd:"Get-Content C:\\\\src\\\\app\\\\bin\\\\watch.mjs')).toBe('Get-Content app/bin/watch.mjs')
+  expect(target(`exec text(await tools.exec_command({cmd:'git status --short',workdir:"x"}))`)).toBe('git status --short')
+  const patch = describeStep('exec text(await tools.apply_patch("*** Begin Patch\\n*** Update File: hooks/cache.ts\\n+ok\\n…')
+  expect([patch.past, patch.target]).toEqual(['Edited', 'hooks/cache.ts'])
+  expect(target("exec await eval(load('r'))(`Show-NumberedLines $api 4655 4698")).toBe('a script')
+  expect(describeStep('exec await tools.update_plan({')).toEqual(describeStep('update_plan'))
+})
+
+test('plainCommand drops the setup in front of a command and shortens its paths', () => {
+  expect(plainCommand('cd C:/src/agent-deck && git status --short')).toBe('git status --short')
+  expect(plainCommand(`"C:\\pwsh.exe" -NoProfile -Command 'Set-Location "C:\\my dir"; npm test'`)).toBe('npm test')
+  expect(plainCommand(`$ErrorActionPreference='Stop'; $api='.claude-plugin\\types' function Show($p){ if($p){ $p } } Show $api 1 9`)).toBe('Show $api 1 9')
+  expect(plainCommand('FOO=1 BAR="a b" node x.mjs')).toBe('node x.mjs')
+  expect(plainCommand('grep -n x "/c/Users/me/some app/src/deep/file one.ts" /home/me/repo/lib/b.ts')).toBe('grep -n x "src/deep/file one.ts" repo/lib/b.ts')
+  expect(plainCommand('curl https://example.com/a/b/c/d')).toBe('curl https://example.com/a/b/c/d')
+  // Nothing but setup, or a value that is itself the work, stays.
+  expect(plainCommand('cd hooks')).toBe('cd hooks')
+  expect(plainCommand('$x = Get-Content a.txt | Select-Object -First 1')).toBe('$x = Get-Content a.txt | Select-Object -First 1')
+  expect([shortPath('hooks/register.tsx'), shortPath('C:\\a\\b\\c\\d.ts'), shortPath('src/a/b.ts')]).toEqual(['hooks/register.tsx', 'b/c/d.ts', 'src/a/b.ts'])
+})
+
+test('a card counts every step once, past the 30 it keeps, whatever its label and status do', () => {
+  const card = sampleCard({ provider: 'claude' })
+  for (let i = 0; i < 40; i++) {
+    recordStep(card, { id: `b${i}`, label: 'Bash', status: 'running' })
+    recordStep(card, { id: `b${i}`, label: `Bash echo ${i}`, status: 'running' })
+    recordStep(card, { id: `b${i}`, status: i === 3 ? 'error' : 'done' })
+    recordStep(card, { id: `b${i}`, status: 'done' })
+  }
+  recordStep(card, { id: 'e', label: 'Edit a.ts', status: 'done' })
+  recordStep(card, { id: 'p', label: 'TodoWrite', status: 'done' })
+  recordStep(card, { id: 'unknown', status: 'done' })
+  expect(card.activity.length).toBe(30)
+  expect(card.counts).toEqual({ command: 40, edit: 1, failed: 1 })
+  expect(cardTally(card)).toEqual({ parts: ['40 commands', '1 edit'], failed: 1, isPartial: false })
+})
+
+test('a Codex script cell steps back once the steps inside it show, and counts on its own otherwise', () => {
+  const card = newCodexCard('codex-x', 'x', 0)
+  recordStep(card, { id: 'call_1', label: 'exec const r=await tools.exec_command({cmd:"rg x"})', status: 'running' })
+  expect(card.counts).toEqual({ command: 1 })
+  recordStep(card, { id: 'exec-1', label: '$ rg x', status: 'running' })
+  recordStep(card, { id: 'exec-2', label: '$ rg y', status: 'running' })
+  expect(card.counts).toEqual({ command: 2 })
+  expect(currentStep(card)).toMatchObject({ target: 'rg y', others: 1 })
+  for (const id of ['exec-1', 'exec-2', 'call_1']) recordStep(card, { id, status: 'done' })
+  recordStep(card, { id: 'call_2', label: 'exec store("a",1)', status: 'running' })
+  recordStep(card, { id: 'call_2', status: 'done' })
+  expect(card.counts?.command).toBe(3)
+  expect(recentSteps(card, 9).map(s => s.target)).toEqual(['rg x', 'rg y', 'a script'])
+})
+
+test('a card saved without totals starts them from its steps, or says it knows only the last ones', () => {
+  const few = sampleCard({ activity: [{ id: 'a', label: 'Read a.ts', status: 'done' }, { id: 'b', label: 'Bash x', status: 'error' }] })
+  expect(cardTally(few)).toEqual({ parts: ['1 command', '1 file read'], failed: 1, isPartial: false })
+  recordStep(few, { id: 'c', label: 'Read b.ts', status: 'done' })
+  expect(few.counts).toEqual({ command: 1, read: 2, failed: 1 })
+  const full = sampleCard({ activity: Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, label: 'Read a.ts', status: 'done' as const })) })
+  recordStep(full, { id: 'new', label: 'Read z.ts', status: 'done' })
+  expect(full.counts).toBeUndefined()
+  expect(cardTally(full)).toMatchObject({ parts: ['30 file reads'], isPartial: true })
+  // A replayed rollout line is not counted a second time.
+  const replayed = sampleCard({ counts: { command: 50 } })
+  recordStep(replayed, { id: 'old', label: '$ ls', status: 'done' }, true)
+  expect(replayed.counts).toEqual({ command: 50 })
+})
+
+test('recentSteps joins repeats, leaves out housekeeping, and currentStep prefers work to waiting', () => {
+  const activity = [
+    { id: '1', label: 'edit a.ts', status: 'done' as const },
+    { id: '2', label: 'edit a.ts', status: 'done' as const },
+    { id: '3', label: 'update_plan', status: 'done' as const },
+    { id: '4', label: '$ npm test', status: 'running' as const },
+    { id: '5', label: 'wait for cell 2', status: 'running' as const },
+  ]
+  expect(recentSteps({ activity, status: 'running' }, 4).map(s => [s.past, s.target, s.times])).toEqual([['Edited', 'a.ts', 2]])
+  expect(currentStep({ activity })).toMatchObject({ now: 'Running', target: 'npm test', others: 0 })
+  expect(currentStep({ activity: activity.slice(4) })).toMatchObject({ now: 'Waiting', target: 'for a running command' })
+  // A finished card still lists the step it was cut off in.
+  expect(recentSteps({ activity, status: 'aborted' }, 4).at(-1)).toMatchObject({ status: 'running', target: 'npm test' })
+})
+
+test('the latest message is kept by itself: deltas join, steps end it, plain-text lines add up', () => {
+  const card = sampleCard({ provider: 'harness' })
+  applyHarnessEvent(card, { kind: 'text', text: 'First ', isDelta: true })
+  applyHarnessEvent(card, { kind: 'text', text: 'message.', isDelta: true })
+  expect([card.lastMessage, card.isMessageOpen]).toEqual(['First message.', true])
+  applyHarnessEvent(card, { kind: 'act', id: 'a', label: 'Read x', status: 'running' })
+  expect(card.isMessageOpen).toBe(false)
+  applyHarnessEvent(card, { kind: 'text', text: 'Second.', isDelta: true })
+  expect(card.lastMessage).toBe('Second.')
+  applyHarnessEvent(card, { kind: 'text', text: 'Whole message' })
+  expect([card.lastMessage, card.isMessageOpen]).toEqual(['Whole message', false])
+  applyHarnessEvent(card, { kind: 'final', text: 'The report' })
+  expect(messageOf({ ...card, status: 'done' })).toEqual({ text: 'The report', isTail: false })
+  const plain = sampleCard({ provider: 'harness' })
+  for (const text of ['one', 'two']) applyHarnessEvent(plain, { kind: 'text', text, isLine: true })
+  expect(plain.lastMessage).toBe('one\ntwo\n')
+  // An old card has only its output, reasoning included.
+  expect(messageOf(sampleCard({ output: '∴ hm\nHello\nthere\n' }))).toEqual({ text: 'Hello\nthere', isTail: true })
+})
+
+test('latestThought, outputParts and stripMarkdown read an output', () => {
+  expect(latestThought('Said this.\n∴ **Planning the split**\n∴ \n')).toBe('Planning the split')
+  expect(latestThought('∴ old thought\nSaid this since.\n')).toBe('')
+  expect(outputParts('Hi\n∴ a\n∴ b\nBye\n')).toEqual([
+    { isThought: false, text: 'Hi' },
+    { isThought: true, text: 'a\nb' },
+    { isThought: false, text: 'Bye' },
+  ])
+  expect(stripMarkdown('- **Fixed** `a.ts` and [the docs](https://x.y) in *one* go')).toBe('Fixed a.ts and the docs in one go')
+  expect(stripMarkdown('snake_case_name and 2 * 3 * 4')).toBe('snake_case_name and 2 * 3 * 4')
+})
+
+test('clipMessage caps rows from either end and closes a code block it cuts', () => {
+  const lines = Array.from({ length: 10 }, (_, i) => `l${i + 1}`).join('\n')
+  expect(clipMessage(lines, 3, 40)).toEqual({ text: 'l1\nl2\nl3', isCut: true })
+  expect(clipMessage(lines, 3, 40, true)).toEqual({ text: 'l8\nl9\nl10', isCut: true })
+  expect(clipMessage(lines, 10, 40)).toEqual({ text: lines, isCut: false })
+  expect(clipMessage('```\na\nb\nc\n```', 2, 40).text.split('```').length).toBe(3)
+  const long = clipMessage(`${'word '.repeat(60)}**bold ${'x '.repeat(60)}**`, 2, 160)
+  expect(long.isCut).toBe(true)
+  expect(long.text.endsWith(' …')).toBe(true)
+  expect(long.text).not.toContain('**')
+})
+
+test('cardMarkdown makes headings bold lines, drops a "Summary" at the top, and leaves code alone', () => {
+  expect(cardMarkdown('## Summary\n\nDone.\n## Next steps\nShip it')).toBe('Done.\n\n**Next steps**\n\nShip it')
+  expect(cardMarkdown('```\n# not a heading\n```')).toBe('```\n# not a heading\n```')
+  expect(cardMarkdown('one\ntwo', true)).toBe('one  \ntwo')
+})
+
+test('cardOutcome is the error, or the first sentence that says something, or the tally', () => {
+  expect(firstSentence('## Summary\n\n**Verdict:**\n\n- Fixed the `parser` crash. It was a race.')).toBe('Fixed the parser crash')
+  expect(firstSentence('Done. The tests pass now. More.')).toBe('Done. The tests pass now')
+  expect(firstSentence('```\ncode\n```\n| a | b |\n\nAll good here now')).toBe('All good here now')
+  expect(firstSentence('## Only a heading')).toBe('Only a heading')
+  expect(cardOutcome(sampleCard({ status: 'error', error: '\nmodel not found\nstack', lastMessage: 'x' }))).toBe('model not found')
+  expect(cardOutcome(sampleCard({ status: 'done', lastMessage: 'Fixed it for good. Bye.' }))).toBe('Fixed it for good')
+  expect(cardOutcome(sampleCard({ status: 'done', output: 'I will look around first.\n\nNo files were changed.\n' }))).toBe('No files were changed')
+  expect(cardOutcome(sampleCard({ status: 'done', output: '', counts: { read: 2 } }))).toBe('2 file reads')
+})
+
+test('saved cards keep their totals and message, and shed the message before the card', () => {
+  const card = sampleCard({ id: 'big', status: 'done', counts: { command: 90 }, lastMessage: 'm'.repeat(9000), output: 'o'.repeat(5000) })
+  const saved = planCardsSave({}, 'sid', [card], 1000).entry!.cards[0]!
+  expect([saved.counts, saved.lastMessage?.length]).toEqual([{ command: 90 }, 4000])
+  const tight = planCardsSave({}, 'sid', [card, sampleCard({ id: 'run', status: 'running' })], 1000, { maxBytes: 1500 }).entry!.cards
+  expect(tight.map(c => c.id)).toEqual(['big', 'run'])
+  expect(tight[0]!.lastMessage?.length).toBe(200)
+})
+
+type CardMount = { surface?: 'desktop' | 'terminal' | 'mobile' | 'vscode'; cols?: number }
+
+/** Draws the pane from these cards and atoms, straight from its state; call the result once per mount. */
+const cardPane = ($: TestEngine, on: TestOn, now: number, atoms: Record<string, unknown>) => {
+  mock.clock(on, { now })
+  on('state.get', (_$, e, next) => (e.key in atoms ? ({ value: { value: atoms[e.key], version: 1 } } as never) : next(e)))
+  return ({ surface = 'desktop', cols = 80 }: CardMount = {}) =>
+    $.ui.mount({
+      plugin: 'agent-deck',
+      surface,
+      component: 'Pane',
+      requestId: 'agent-deck',
+      props: { title: 'Agents', isFocused: false, bodyColumns: cols, placement: 'dock' } as never,
+    })
+}
+
+test('a running card says who, what it is on now and what it has done, without raw labels', async ($, on) => {
+  const card = sampleCard({ id: 'cx', provider: 'codex', title: 'Fix the parser', model: 'gpt-6.1-sol', effort: 'high', status: 'running', startedAt: 0, lastEventAt: 99_000, runId: 'r-1', binary: 'codex-cli 1.2.3 · C:/codex.exe' })
+  recordStep(card, { id: '1', label: '$ npm test', status: 'error' })
+  recordStep(card, { id: '2', label: 'edit parser.ts', status: 'done' })
+  recordStep(card, { id: '3', label: 'exec await tools.exec_command({cmd:"rg x"})', status: 'running' })
+  recordStep(card, { id: '4', label: '$ rg x hooks', status: 'running' })
+  card.output = '∴ I should look first\nLooking at the parser.\n'
+  card.lastMessage = 'Looking at the parser.'
+  const mount = cardPane($, on, 100_000, { agents: [card] })
+  for (const surface of ['desktop', 'terminal', 'mobile', 'vscode'] as const) {
+    const ui = await mount({ surface, cols: surface === 'terminal' ? 40 : 80 })
+    for (const text of [/^Fix the parser$/, /^Codex · gpt-6\.1-sol · high effort$/, /^Now$/, /^Running$/, /^rg x hooks$/, /^Done so far · 2\scommands · 1\sedit · 1 failed$/, /^Edited$/, /^parser\.ts$/, /^✗$/, /^Latest message$/]) {
+      expect(await ui.find({ type: 'Text', text })).toBeDefined()
+    }
+    expect((await ui.findAll({ type: 'Markdown' })).map(m => m.text)).toEqual(['Looking at the parser.'])
+    // No reasoning, script cell, path or id until asked for.
+    for (const text of [/∴|I should look/, /exec_command/, /codex\.exe/, /r-1/, /◆/]) expect(await ui.find({ type: 'Text', text })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('Now: thinking with its latest thought, writing, starting, and a Codex run that may be stuck', async ($, on) => {
+  const base = { status: 'running' as const, startedAt: 0, provider: 'claude' as const, output: '' }
+  const mount = cardPane($, on, 200_000, {
+    agents: [
+      sampleCard({ ...base, id: 'a', title: 'A', isThinking: true, output: 'Hi\n∴ **Weighing the options**\n' }),
+      sampleCard({ ...base, id: 'b', title: 'B', isMessageOpen: true, lastMessage: 'So far', output: 'So far' }),
+      sampleCard({ ...base, id: 'c', title: 'C' }),
+      sampleCard({ ...base, id: 'd', title: 'D', provider: 'codex', lastEventAt: 1000, activity: [{ id: 's', label: '$ blender x', status: 'running' }] }),
+      sampleCard({ ...base, id: 'e', title: 'E', provider: 'strata', activity: [{ id: 'state', label: 'reading the prompt', status: 'running' }], isThinking: true }),
+    ],
+  })
+  const ui = await mount()
+  for (const text of [/^Thinking…\s+Weighing the options$/, /^Writing its answer$/, /^Starting…$/, /^Nothing new from Codex for 3m19s\. It may be stuck on this step\.$/, /^Reading the prompt$/]) {
+    expect(await ui.find({ type: 'Text', text })).toBeDefined()
+  }
+  await ui.unmount()
+})
+
+test('finished cards fold to a title and how it turned out; Details shows usage by model and ids', async ($, on) => {
+  const tokens = { input: 10, output: 5, cacheRead: 30, cacheWrite: 0, reasoning: 0 }
+  const atoms: Record<string, unknown> = {
+    expanded: [],
+    detailsOpen: [],
+    agents: [
+      sampleCard({ id: 'ok', provider: 'harness', providerName: 'Copilot', title: 'Review claims', model: 'gpt-6-luna', status: 'done', endedAt: 5000, runId: 'run-9', sessionRef: 'sess-9', aiCredits: 2.5, aiCreditsStatus: 'partial', tokens, modelUsage: { 'gpt-6-luna': { tokens, aiCreditsStatus: 'partial' } }, lastMessage: '## Summary\n\nFound **one** race in the claims. Details follow.' }),
+      sampleCard({ id: 'bad', provider: 'codex', title: 'Smoke test', model: 'gpt-6.1-sol', status: 'error', endedAt: 5000, error: 'model not found' }),
+      sampleCard({ id: 'cut', provider: 'claude', title: 'Explore · Scan docs', model: 'claude-haiku-5-5', status: 'aborted', endedAt: 5000 }),
+    ],
+  }
+  const mount = cardPane($, on, 10_000, atoms)
+  const ui = await mount()
+  expect(await ui.find({ type: 'Text', text: /^Copilot · gpt-6-luna · Found one race in the claims$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Failed · Codex · gpt-6\.1-sol · model not found$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Stopped · Claude · Haiku 5\.5/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /AI credits/ })).toBeUndefined()
+  await ui.unmount()
+
+  atoms.expanded = ['ok']
+  const open = await mount()
+  expect(await open.find({ type: 'Text', text: /^Result$/ })).toBeDefined()
+  expect(await open.find({ type: 'Text', text: /^40 tokens in · 5 out · 75% cached · 2\.5 AI credits \(subtotal\)$/ })).toBeDefined()
+  expect((await open.find({ key: 'det-ok' }))?.text).toBe('Details')
+  expect(await open.find({ type: 'Text', text: /sess-9/ })).toBeUndefined()
+  await open.unmount()
+
+  // In a narrow pane the model gives its room to the outcome.
+  atoms.detailsOpen = ['ok']
+  const narrow = await mount({ cols: 40 })
+  expect(await narrow.find({ type: 'Text', text: /^Failed · Codex · model not found$/ })).toBeDefined()
+  expect((await narrow.find({ key: 'det-ok' }))?.text).toBe('Hide details')
+  for (const text of [/^run-9$/, /^sess-9$/, /^gpt-6-luna: in 40 out 5 · credits not reported$/]) {
+    expect(await narrow.find({ type: 'Text', text })).toBeDefined()
+  }
+  await narrow.unmount()
+})
+
+test("a subagent's handed-in report is its result, and Show all adds what it wrote before", async ($, on) => {
+  const clock = mock.clock(on, { now: 1000 })
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'agent-hand' }))
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  on('turn.complete', () => ({ text: '' }))
+  on('turn.step', async function* () {
+    yield { kind: 'text', text: 'Looking around.', index: 0 } as never
+    yield { kind: 'tool', id: 'tu-1', name: 'SubagentHandback', index: 1 } as never
+    return { turnId: 't', index: 0, answer: '', toolUses: [], stopReason: 'tool_use' } as never
+  } as never)
+  await $.agent.spawn({
+    tool_use_id: 't', prompt: 'x', description: 'Find the callers', subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' }, parentModel: 'claude-sonnet-5-5', background: true, fork: false,
+  })
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, agentId: 'agent-hand', model: 'claude-haiku-5-5', messageCount: 1 })) {
+    // consume stream
+  }
+  await $.tool.call({ agentId: 'agent-hand', tool: 'SubagentHandback', tool_use_id: 'tu-1', message: 'Three callers, all in hooks/.' } as never)
+  await $.turn.complete({ agentId: 'agent-hand', answer: '', reason: 'end_turn', durationMs: 1, isAborted: false } as never)
+  await clock.advance(300)
+  const ui = await mountPane($, 80)
+  expect(await ui.find({ type: 'Text', text: /^Claude · Haiku 5\.5 · Three callers, all in hooks\/$/ })).toBeDefined()
+  await ui.press({ key: 't-agent-hand' } as never)
+  await ui.redraw()
+  expect((await ui.findAll({ type: 'Markdown' })).map(m => m.text)).toEqual(['Three callers, all in hooks/.'])
+  await ui.press({ key: 'out-agent-hand' } as never)
+  await ui.redraw()
+  expect((await ui.find({ type: 'Markdown' }))?.text).toMatch(/Looking around\.\s+Three callers/)
+  await ui.unmount()
 })

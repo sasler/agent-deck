@@ -1,6 +1,6 @@
 import type { ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, Limits, MeterProvider, RouteFallback, RouteTarget, Routing, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, Limits, MeterProvider, RouteFallback, RouteTarget, Routing, StepCounts, TaskRoute, Tokens } from '../types'
 
 // ---------- presets ----------
 
@@ -1097,7 +1097,8 @@ export const agyLimits = (quota: unknown): LimitWindow[] => {
 
 export type HarnessEvent =
   | { kind: 'model'; model: string }
-  | { kind: 'text'; text: string; isDelta?: boolean }
+  /** `isLine`: one line of a CLI that prints plain text, not a whole message. */
+  | { kind: 'text'; text: string; isDelta?: boolean; isLine?: boolean }
   | { kind: 'reason'; text: string }
   | { kind: 'act'; id: string; label?: string; status: Activity['status'] }
   | { kind: 'tokens'; tokens: Tokens; isAdded?: boolean }
@@ -1519,6 +1520,387 @@ export const parseLine = (parser: HarnessParser, line: string): HarnessEvent[] =
   return parser === 'copilot' && e.checkpoint === true ? [] : PARSE[parser](e)
 }
 
+// ---------- what a card says: steps, messages, outcome ----------
+
+/** Steps a card keeps by name; its running totals (`counts`) go on past them. */
+const MAX_STEPS = 30
+/** The latest message a card keeps by itself, from its start. */
+const MAX_MESSAGE = 4000
+
+/**
+ * What a step was. `note` is a CLI's own remark (shown, not counted); `quiet` is housekeeping such as
+ * plan updates and waits, which shows only while it is the one thing going on.
+ */
+export type StepKind = 'command' | 'edit' | 'read' | 'search' | 'web' | 'image' | 'agent' | 'tool' | 'note' | 'quiet'
+
+/** A tool call's label in plain words: "Running" or "Ran", and what. */
+export type Step = { kind: StepKind; now: string; past: string; target: string }
+
+/** Tool names (letters and digits only, lowercase) by what they do: kind, verbs, and what to say with no target. */
+const STEP_WORDS: readonly (readonly [StepKind, string, string, string, string])[] = [
+  ['command', 'Running', 'Ran', 'a command', 'bash powershell pwsh shell sh exec execcommand runcommand runshellcommand runinterminal runterminalcommand runterminalcmd terminal localshell localshellcall'],
+  ['edit', 'Editing', 'Edited', 'a file', 'edit editfile multiedit strreplace strreplaceeditor applypatch replace replacefilecontent multireplacefilecontent patch notebookedit'],
+  ['edit', 'Writing', 'Wrote', 'a file', 'write writefile writetofile create createfile'],
+  ['edit', 'Deleting', 'Deleted', 'a file', 'delete deletefile'],
+  ['read', 'Reading', 'Read', 'a file', 'read readfile readmanyfiles cat view viewfile viewimage notebookread'],
+  ['search', 'Listing', 'Listed', 'a folder', 'ls listdir listdirectory'],
+  ['search', 'Searching', 'Searched', 'the files', 'grep glob rg find searchfiles grepsearch filesearch semsearch codebasesearch searchfilecontent findbyname'],
+  ['web', 'Fetching', 'Fetched', 'a web page', 'webfetch fetch fetchurl readurlcontent'],
+  ['web', 'Searching', 'Searched', 'the web', 'search websearch googlewebsearch searchweb'],
+  ['agent', 'Starting', 'Started', 'a subagent', 'agent task delegate invokesubagent browsersubagent'],
+  ['image', 'Making', 'Made', 'an image', 'imagegengeneration generateimage'],
+  ['tool', 'Using', 'Used', 'a skill', 'skill'],
+  ['quiet', 'Updating', 'Updated', 'its plan', 'todowrite updateplan updatesteps updatetodolist writetodos managetodolist taskcreate taskupdate tasklist taskget'],
+  ['quiet', 'Finding', 'Found', 'its tools', 'toolsearch'],
+  ['quiet', 'Sending', 'Sent', 'its report', 'subagenthandback'],
+  ['quiet', 'Waiting', 'Waited', 'for a running command', 'wait writestdin bashoutput taskoutput monitor readbash readpowershell'],
+]
+
+const STEP_BY_NAME = new Map(STEP_WORDS.flatMap(([kind, now, past, target, names]) => names.split(' ').map(n => [n, { kind, now, past, target }] as const)))
+
+const wordsOf = (name: string) => name.replace(/[_-]+/g, ' ').trim()
+
+/** A path's last two or three parts, which tell files apart without the folders above them. */
+export const shortPath = (path: string): string => {
+  const s = path.replace(/\\/g, '/').replace(/(.)\/+$/, '$1')
+  const parts = s.split('/').filter(Boolean)
+  if (parts.length <= 2 || (parts.length === 3 && !/^(?:[A-Za-z]:|\/|~)/.test(s))) return s
+  const three = parts.slice(-3)
+  return (three.join('/').length <= 40 && !/^[A-Za-z]:$/.test(three[0]!) ? three : parts.slice(-2)).join('/')
+}
+
+const shortUrl = (url: string): string => url.replace(/^https?:\/\/(?:www\.)?/i, '').replace(/[?#].*$/, '').replace(/\/+$/, '')
+
+const ABS_PATH = String.raw`(?:[A-Za-z]:[\\/]|/(?:[a-z]|home|Users|tmp|var|mnt|opt|usr)/|~[\\/])`
+const QUOTED_PATH_RE = new RegExp(String.raw`(["'])(${ABS_PATH}[^"'\n]*)\1`, 'g')
+const BARE_PATH_RE = new RegExp(String.raw`(?<![\w:/\\.~"'])${ABS_PATH}[^\s"'\x60;|&()<>,]+`, 'g')
+
+/** Shortens the absolute paths in a line of text, dropping quotes a short path no longer needs. */
+const shortPathsIn = (text: string): string =>
+  text
+    .replace(QUOTED_PATH_RE, (_m, q: string, p: string) => {
+      const short = shortPath(p)
+      return /\s/.test(short) ? `${q}${short}${q}` : short
+    })
+    .replace(BARE_PATH_RE, p => shortPath(p))
+
+/** Drops a leading `function X {...}`; undefined when there is none, or it doesn't close. */
+const withoutFunction = (cmd: string): string | undefined => {
+  if (!/^function\s+[\w:-]+/i.test(cmd)) return undefined
+  let depth = 0
+  for (let i = cmd.indexOf('{'); i >= 0 && i < cmd.length; i++) {
+    if (cmd[i] === '{') depth++
+    else if (cmd[i] === '}' && --depth === 0) return cmd.slice(i + 1).replace(/^[\s;]+/, '')
+  }
+  return undefined
+}
+
+/** What a shell line sets up before the command that matters: a folder change, a variable, a helper. */
+const SHELL_SETUP: readonly RegExp[] = [
+  /^(?:cd|pushd|Set-Location|Push-Location)\s+(?:-LiteralPath\s+|-Path\s+)?(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i,
+  /^(?:export\s+)?[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|"'()$`]*)(?:\s*(?:&&|;)\s*|\s+)/,
+  /^\$[\w:]+\s*=\s*(?:"[^"]*"|'[^']*'|\([^()]*\)(?:\.\w+)*|\$?[\w.]+)\s*(?:;\s*|\s+(?=[A-Za-z$&@.]))/,
+]
+
+/** The command that matters in a shell line, with short paths. */
+export const plainCommand = (cmd: string): string => {
+  const whole = (/(?:-Command|-lc|-c)\s+(['"])([\s\S]*)\1\s*$/.exec(cmd)?.[2] ?? cmd).replace(/\s+/g, ' ').trim()
+  let rest = whole
+  for (let i = 0; i < 20; i++) {
+    const next = withoutFunction(rest) ?? SHELL_SETUP.reduce((s, re) => (s === rest ? s.replace(re, '') : s), rest)
+    if (next === rest || !next) break
+    rest = next
+  }
+  return shortPathsIn(rest || whole)
+}
+
+/** The step a Codex script cell stands for: the command or patch in it when readable, else just a script. */
+const execCell = (code: string): Step => {
+  const command = STEP_BY_NAME.get('exec')!
+  const cmd = /\bcmd\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])*)/.exec(code)?.[2]
+  if (cmd) return { ...command, target: plainCommand(cmd.replace(/\\[nrt]/g, ' ').replace(/\\(.)/g, '$1')) || command.target }
+  const file = /\*\*\* (?:Add|Update|Delete) File: ([^\\\n*…]+(?:\\(?!n)[^\\\n*…]+)*)/.exec(code)?.[1]
+  if (file) return { ...STEP_BY_NAME.get('edit')!, target: shortPath(file.trim()) }
+  const tool = /\btools\.(\w+)/.exec(code)?.[1]
+  if (tool && !/^exec_?command$/i.test(tool)) return describeStep(tool)
+  return { ...command, target: 'a script' }
+}
+
+const isExecCell = (label: string) => /^exec\s/.test(label)
+
+/** A tool call's label (`$ rg -n x`, `Read C:\…`, `mcp__a__b`) as a verb and a readable target. */
+export const describeStep = (label: string): Step => {
+  const text = label.replace(/\s+/g, ' ').trim()
+  if (text.startsWith('$ ')) return { ...STEP_BY_NAME.get('bash')!, target: plainCommand(text.slice(2)) || 'a command' }
+  if (isExecCell(text)) return execCell(text.slice(5))
+  if (text === 'compact context') return { kind: 'note', now: 'Trimming', past: 'Trimmed', target: 'its context' }
+  const space = text.indexOf(' ')
+  const name = space < 0 ? text : text.slice(0, space)
+  const rest = space < 0 || text.slice(space + 1) === name ? '' : text.slice(space + 1)
+  if (/^(?:Fusion|Auto|Copilot)$/.test(name) && rest) return { kind: 'note', now: name, past: name, target: rest }
+
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
+  const dotted = !mcp && /^[\w-]+(?:\.[\w-]+)+$/.test(name) ? name.split('.') : undefined
+  const known = STEP_BY_NAME.get((mcp?.[2] ?? name).toLowerCase().replace(/[^a-z0-9]/g, ''))
+  if (known && (!mcp || known.kind === 'quiet')) {
+    if (known.kind === 'quiet' || !rest) return { ...known }
+    if (known.kind === 'command') return { ...known, target: plainCommand(rest) || known.target }
+    if (known.kind === 'edit' || known.kind === 'read' || known.now === 'Listing') {
+      const files = rest.split(', ')
+      return { ...known, target: files.slice(0, 3).map(shortPath).join(', ') + (files.length > 3 ? ` and ${files.length - 3} more` : '') }
+    }
+    // Codex's web search also opens pages, with the address in place of words.
+    if (known.kind === 'web' && /^https?:\/\/\S+$/i.test(rest)) return { ...STEP_BY_NAME.get('webfetch')!, target: shortUrl(rest) }
+    return { ...known, target: known.kind === 'web' ? rest.replace(/https?:\/\/\S+/gi, shortUrl) : shortPathsIn(rest) }
+  }
+  if (/_repl\.js$/.test(name)) return { ...STEP_BY_NAME.get('exec')!, target: rest || 'a script' }
+  const what = mcp
+    ? `${wordsOf(mcp[1]!)}: ${wordsOf(mcp[2]!)}`
+    : dotted
+      ? `${wordsOf(dotted.slice(-2, -1)[0]!)}: ${wordsOf(dotted.at(-1)!)}`
+      : wordsOf(name) || 'a tool'
+  return { kind: 'tool', now: 'Using', past: 'Used', target: rest ? `${what} · ${shortPathsIn(rest.replace(/https?:\/\/\S+/gi, shortUrl))}` : what }
+}
+
+/** What a tally counts, in the order it says them: one, many. */
+const TALLY: readonly (readonly [Exclude<StepKind, 'note' | 'quiet'>, string, string])[] = [
+  ['command', 'command', 'commands'],
+  ['edit', 'edit', 'edits'],
+  ['read', 'file read', 'file reads'],
+  ['search', 'search', 'searches'],
+  ['web', 'web lookup', 'web lookups'],
+  ['image', 'image', 'images'],
+  ['agent', 'subagent', 'subagents'],
+  ['tool', 'tool call', 'tool calls'],
+]
+
+/** Adds (`by` 1) or takes back (`by` -1) one step in a card's totals. */
+const countStep = (counts: StepCounts, a: Activity, by: 1 | -1): StepCounts => {
+  const { kind } = describeStep(a.label)
+  if (a.isWrapper || kind === 'note' || kind === 'quiet') return counts
+  const next = { ...counts, [kind]: Math.max(0, (counts[kind] ?? 0) + by) }
+  if (a.status === 'error') next.failed = Math.max(0, (counts.failed ?? 0) + by)
+  return next
+}
+
+/**
+ * Folds one step into a card: a new one, or a new label or status for one it has. Each step counts
+ * once in the totals. A step without a label only closes one already shown, and doesn't clear its error.
+ */
+export const recordStep = (card: AgentCard, step: { id: string; label?: string; status: Activity['status'] }, isReplay = false) => {
+  const old = card.activity.find(a => a.id === step.id)
+  if (!old && !step.label) return
+  // A card saved before totals were kept starts them from its steps, unless some have already dropped off.
+  if (!card.counts && card.activity.length < MAX_STEPS) card.counts = card.activity.reduce((c, a) => countStep(c, a, 1), {} as StepCounts)
+  const recount = (a: Activity, by: 1 | -1) => {
+    if (card.counts) card.counts = countStep(card.counts, a, by)
+  }
+  if (old) {
+    const next: Activity = { ...old, label: step.label ?? old.label, status: !step.label && old.status === 'error' ? 'error' : step.status }
+    recount(old, -1)
+    recount(next, 1)
+    card.activity = card.activity.map(a => (a === old ? next : a))
+    return
+  }
+  const added: Activity = { id: step.id, label: step.label!, status: step.status }
+  // Codex lists a script cell and then the commands that run inside it: those say more, so the cell steps back.
+  if (card.provider === 'codex' && !isExecCell(added.label) && describeStep(added.label).kind !== 'quiet') {
+    card.activity = card.activity.map(a => {
+      if (a.status !== 'running' || a.isWrapper || !isExecCell(a.label)) return a
+      recount(a, -1)
+      return { ...a, isWrapper: true }
+    })
+  }
+  if (!isReplay) recount(added, 1)
+  card.activity = [...card.activity, added].slice(-MAX_STEPS)
+}
+
+/** A card's work in words ("12 commands", "4 edits"), its failures, and whether only its last steps are known. */
+export const cardTally = (card: Pick<AgentCard, 'counts' | 'activity'>): { parts: string[]; failed: number; isPartial: boolean } => {
+  const counts = card.counts ?? card.activity.reduce((c, a) => countStep(c, a, 1), {} as StepCounts)
+  const parts = TALLY.flatMap(([kind, one, many]) => {
+    const n = counts[kind] ?? 0
+    return n > 0 ? [`${n} ${n === 1 ? one : many}`] : []
+  })
+  if (counts.tool && parts.length > 1) parts.push(parts.pop()!.replace(' ', ' other '))
+  return { parts, failed: counts.failed ?? 0, isPartial: !card.counts && card.activity.length >= MAX_STEPS }
+}
+
+export type ShownStep = Step & { id: string; status: Activity['status']; times: number }
+
+/** The last `max` steps worth listing, oldest first; the same step several times in a row is one line. */
+export const recentSteps = (card: Pick<AgentCard, 'activity' | 'status'>, max: number): ShownStep[] => {
+  const out: ShownStep[] = []
+  for (const a of card.activity) {
+    if (a.isWrapper || (card.status === 'running' && a.status === 'running')) continue
+    const step = describeStep(a.label)
+    if (step.kind === 'quiet') continue
+    const last = out.at(-1)
+    if (last && last.past === step.past && last.target === step.target && last.status === a.status) {
+      last.times++
+      last.id = a.id
+    } else out.push({ ...step, id: a.id, status: a.status, times: 1 })
+  }
+  return out.slice(-max)
+}
+
+/** The step a running card is on, and how many others run beside it. Work comes before waits and plan updates. */
+export const currentStep = (card: Pick<AgentCard, 'activity'>): (Step & { others: number }) | undefined => {
+  const running = card.activity.filter(a => a.status === 'running' && !a.isWrapper).map(a => describeStep(a.label))
+  const work = running.filter(s => s.kind !== 'quiet')
+  const step = work.at(-1) ?? running.at(-1)
+  return step && { ...step, others: Math.max(0, work.length - 1) }
+}
+
+/** Keeps an agent's latest message by itself. A delta goes on with the message being written; anything else starts a new one. */
+export const noteMessage = (card: AgentCard, text: string, isDelta = false) => {
+  if (isDelta && card.isMessageOpen) card.lastMessage = ((card.lastMessage ?? '') + text).slice(0, MAX_MESSAGE)
+  else if (!text.trim()) return
+  else card.lastMessage = text.replace(/^\s*\n/, '').slice(0, MAX_MESSAGE)
+  card.isMessageOpen = isDelta
+}
+
+/** The message being written is over: the next text starts another. */
+export const endMessage = (card: AgentCard) => {
+  if (card.isMessageOpen) card.isMessageOpen = false
+}
+
+const isThought = (line: string) => line.startsWith('∴')
+
+const proseOf = (output: string) =>
+  output
+    .split('\n')
+    .filter(l => !isThought(l))
+    .join('\n')
+    .trim()
+
+/**
+ * An agent's latest message. A card saved before messages were kept apart has only its whole output,
+ * and a long message still being written goes on there: both read from the end (`isTail`).
+ */
+export const messageOf = (card: Pick<AgentCard, 'output' | 'lastMessage' | 'status'>): { text: string; isTail: boolean } => {
+  const last = card.lastMessage?.trim()
+  if (!last) return { text: proseOf(card.output), isTail: true }
+  if (card.status !== 'running') return { text: last, isTail: false }
+  return { text: last.length >= MAX_MESSAGE - 1 ? proseOf(card.output) : last, isTail: true }
+}
+
+/** The reasoning an agent is in the middle of: its last thought, unless it has said something since. */
+export const latestThought = (output: string): string => {
+  const line = output.split('\n').filter(l => l.trim() && l.trim() !== '∴').at(-1)
+  return line && isThought(line) ? stripMarkdown(line.slice(1)) : ''
+}
+
+/** The output in runs of messages and of reasoning, in order, without the reasoning marks. */
+export const outputParts = (output: string): { isThought: boolean; text: string }[] => {
+  const out: { isThought: boolean; text: string }[] = []
+  for (const line of output.split('\n')) {
+    const thought = isThought(line)
+    const last = out.at(-1)
+    const text = thought ? line.replace(/^∴ ?/, '') : line
+    if (last && (last.isThought === thought || !line.trim())) last.text += `\n${text}`
+    else if (line.trim()) out.push({ isThought: thought, text })
+  }
+  return out.map(p => ({ ...p, text: p.text.trim() })).filter(p => p.text)
+}
+
+/** One line of markdown as plain text: no marks, a link as its words. */
+export const stripMarkdown = (line: string): string =>
+  line
+    .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(?<![\w*])\*(?!\s)([^*]+?)\*(?![\w*])/g, '$1')
+    .replace(/`+([^`]*)`+/g, '$1')
+    .replace(/\*\*|`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+const isFence = (line: string) => /^\s*(?:```|~~~)/.test(line)
+
+/** Markdown for a card: headings as bold lines, since a card's own title is its only heading. */
+export const cardMarkdown = (text: string, keepLines = false): string => {
+  let inFence = false
+  // "Summary" over the first line says no more than the card's own label for it.
+  const lines = text.replace(/^\s*(?:#{1,6}\s+|\*\*)(?:final\s+)?(?:summary|results?|report|outcome)\s*:?(?:\*\*)?:?\s*\n+/i, '').split('\n')
+  return lines
+    .map((line, i) => {
+      if (isFence(line)) inFence = !inFence
+      if (inFence || isFence(line)) return line
+      const heading = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line)?.[1]
+      if (heading) return `${i > 0 && lines[i - 1]!.trim() ? '\n' : ''}**${heading.replace(/\*\*/g, '')}**${lines[i + 1]?.trim() ? '\n' : ''}`
+      // Separate messages sit on neighbouring lines of the output: markdown would run them together.
+      return keepLines && line.trim() && lines[i + 1]?.trim() && !/^\s*\|/.test(line) ? `${line.trimEnd()}  ` : line
+    })
+    .join('\n')
+}
+
+/** Rows a line takes at `cols` characters. */
+const rowsOf = (line: string, cols: number) => (line.trim() ? Math.ceil(line.length / Math.max(10, cols)) : 0)
+
+const cutWords = (line: string, max: number, isTail: boolean) => {
+  const cut = isTail ? line.slice(-max).replace(/^\S*\s+/, '') : line.slice(0, max).replace(/\s+\S*$/, '')
+  // A mark whose other half was cut off would show as written.
+  const whole = (['**', '`'] as const).reduce((s, m) => ((s.split(m).length - 1) % 2 ? s.replace(isTail ? m : new RegExp(`${m.replace(/\*/g, '\\*')}(?!.*${m.replace(/\*/g, '\\*')})`), '') : s), cut)
+  return isTail ? `… ${whole}` : `${whole} …`
+}
+
+/** At most about `rows` rows of a message, from its start or (`isTail`) its end, cut between lines or words and with code fences closed. */
+export const clipMessage = (text: string, rows: number, cols: number, isTail = false): { text: string; isCut: boolean } => {
+  const lines = text.trim().split('\n')
+  const order = isTail ? [...lines].reverse() : lines
+  const kept: string[] = []
+  let left = rows
+  let isCut = false
+  for (const line of order) {
+    const need = rowsOf(line, cols)
+    if (need > left) {
+      isCut = true
+      if (kept.length === 0 || left >= 2) kept.push(cutWords(line, Math.max(1, left) * cols, isTail))
+      break
+    }
+    kept.push(line)
+    left -= need
+  }
+  if (!isCut) return { text: lines.join('\n'), isCut: false }
+  const shown = isTail ? kept.reverse() : kept
+  while (shown.length && !shown[isTail ? 0 : shown.length - 1]!.trim()) isTail ? shown.shift() : shown.pop()
+  if (shown.filter(isFence).length % 2) isTail ? shown.unshift('```') : shown.push('```')
+  return { text: shown.join('\n'), isCut: true }
+}
+
+/** The first sentence that says something in a message: past headings, code, tables and rules. */
+export const firstSentence = (text: string): string => {
+  let inFence = false
+  let heading = ''
+  for (const raw of text.split('\n')) {
+    if (isFence(raw)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence || /^\s*\|/.test(raw) || !/[\p{L}\p{N}]/u.test(raw)) continue
+    const line = stripMarkdown(raw)
+    // A heading or a bold line on its own names what follows; it serves only when nothing does.
+    if (/^\s*#{1,6}\s/.test(raw) || /^\s*(\*\*|__)[^*_]+\1:?\s*$/.test(raw)) {
+      heading ||= line
+      continue
+    }
+    const words = line.split(/(?<=[.!?])\s+(?=\S)/)
+    let sentence = words.shift() ?? ''
+    while (sentence.length < 16 && words.length) sentence += ` ${words.shift()}`
+    return sentence.replace(/[:.]$/, '')
+  }
+  return heading.replace(/[:.]$/, '')
+}
+
+/** How a finished card turned out, in one line: its error, or what its last message says first, or its tally. */
+export const cardOutcome = (card: AgentCard): string => {
+  if (card.status === 'error' && card.error) return card.error.split('\n').find(l => l.trim())?.trim() ?? ''
+  const { text, isTail } = messageOf(card)
+  // Without a message of its own, the last paragraph of the output is the nearest to an outcome.
+  return firstSentence(isTail ? (text.split(/\n\s*\n/).at(-1) ?? '') : text) || cardTally(card).parts.join(' · ')
+}
+
 // ---------- the card ----------
 
 const MAX_OUTPUT = 6000
@@ -1537,16 +1919,16 @@ export const applyHarnessEvent = (card: AgentCard, ev: HarnessEvent, knownSecret
       card.isThinking = false
       if (ev.isDelta) append(card, ev.text)
       else append(card, `${card.output && !card.output.endsWith('\n') ? '\n' : ''}${ev.text.trimEnd()}\n`)
+      noteMessage(card, ev.isLine ? `${ev.text}\n` : ev.text, ev.isDelta || ev.isLine)
       break
     case 'reason':
+      endMessage(card)
       append(card, `${ev.text.split('\n').map(l => `∴ ${l}`).join('\n')}\n`)
       break
     case 'act': {
       card.isThinking = ev.status !== 'running'
-      const has = card.activity.some(a => a.id === ev.id)
-      card.activity = has
-        ? card.activity.map(a => (a.id === ev.id ? { ...a, label: ev.label ?? a.label, status: ev.status } : a))
-        : [...card.activity, { id: ev.id, label: ev.label ?? 'tool', status: ev.status }].slice(-30)
+      endMessage(card)
+      recordStep(card, ev)
       break
     }
     case 'tokens':
@@ -1599,6 +1981,8 @@ export const applyHarnessEvent = (card: AgentCard, ev: HarnessEvent, knownSecret
       if (!ev.isExitCode || !card.error) card.error = redactSecrets(stripAnsi(ev.text), knownSecrets).trim() || ev.text
       break
     case 'final':
+      // What Claude gets as the report is what the card shows as the result.
+      noteMessage(card, ev.text)
       break
   }
 }
@@ -1631,6 +2015,8 @@ const snapshotCard = (c: AgentCard, maxOutput: number): AgentCard => {
     output: output.length > maxOutput ? output.slice(-maxOutput) : output,
     tokens: c.tokens ? { ...c.tokens } : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
     activity: Array.isArray(c.activity) ? c.activity.map(a => ({ ...a })) : [],
+    ...(c.counts ? { counts: { ...c.counts } } : {}),
+    ...(typeof c.lastMessage === 'string' ? { lastMessage: c.lastMessage.slice(0, Math.min(maxOutput, MAX_MESSAGE)) } : {}),
     ...(c.modelUsage
       ? {
           modelUsage: Object.fromEntries(
@@ -1667,12 +2053,14 @@ const fitSessionCards = (
   // First, trim output of the oldest finished cards so cards stay listed while shedding bulk.
   for (const card of list) {
     if (jsonBytes(entry) <= opts.maxBytes) return entry
-    if (card.status === 'running' || !card.output) continue
+    if (card.status === 'running') continue
     let out = card.output
     while (out.length > 0 && jsonBytes(entry) > opts.maxBytes) {
       out = out.length <= 16 ? '' : out.slice(-Math.floor(out.length / 2))
       card.output = out
     }
+    // The start of the last message is the card's one-line outcome: keep that much.
+    if (card.lastMessage && jsonBytes(entry) > opts.maxBytes) card.lastMessage = card.lastMessage.slice(0, 200)
   }
   if (jsonBytes(entry) <= opts.maxBytes) return entry
   // Next, drop oldest finished cards first, then oldest remaining cards while more than one remains.
@@ -1688,6 +2076,7 @@ const fitSessionCards = (
       out = out.length <= 16 ? '' : out.slice(-Math.floor(out.length / 2))
       card.output = out
     }
+    if (jsonBytes(entry) > opts.maxBytes && card.lastMessage) card.lastMessage = undefined
     if (jsonBytes(entry) > opts.maxBytes && card.activity.length > 0) card.activity = []
     if (jsonBytes(entry) > opts.maxBytes && card.modelUsage) card.modelUsage = undefined
     if (jsonBytes(entry) > opts.maxBytes && card.error && card.error.length > 120) card.error = card.error.slice(0, 120)

@@ -84,6 +84,18 @@ import {
   agentRunSpec,
   agyLimits,
   applyHarnessEvent,
+  cardMarkdown,
+  cardOutcome,
+  cardTally,
+  clipMessage,
+  currentStep,
+  endMessage,
+  latestThought,
+  messageOf,
+  noteMessage,
+  outputParts,
+  recentSteps,
+  recordStep,
   codexFailure,
   codexModelProblem,
   codexUpdateAction,
@@ -157,6 +169,7 @@ const agents = atom({ plugin: 'agent-deck', key: 'agents' } as const, [] as Agen
 const limits = atom({ plugin: 'agent-deck', key: 'limits' } as const, { codex: [], claude: [] } as Limits)
 const expanded = atom({ plugin: 'agent-deck', key: 'expanded' } as const, [] as string[])
 const fullOutputAtom = atom({ plugin: 'agent-deck', key: 'fullOutput' } as const, [] as string[])
+const detailsAtom = atom({ plugin: 'agent-deck', key: 'detailsOpen' } as const, [] as string[])
 const tick = atom({ plugin: 'agent-deck', key: 'tick' } as const, 0)
 const cacheAtom = atom({ plugin: 'agent-deck', key: 'cache' } as const, freshCache())
 const harnessesAtom = atom({ plugin: 'agent-deck', key: 'harnesses' } as const, [] as Harness[])
@@ -185,8 +198,13 @@ const routingAtom = atom({ plugin: 'agent-deck', key: 'routing' } as const, DEFA
 const deliveredRunsAtom = atom({ plugin: 'agent-deck', key: 'deliveredRuns' } as const, [] as string[])
 const foreignCodexAtom = atom({ plugin: 'agent-deck', key: 'foreignCodex' } as const, [] as ForeignCodexRun[])
 const COPILOT_ACCENT = '#8957E5'
-/** The streamed output an open card shows before Show all: its last lines, newest at the bottom. */
-const OUTPUT_LINES = 12
+/** Rows of an agent's latest message an open card shows while it runs, and of its result once finished; Show all lifts both. */
+const MESSAGE_ROWS = 6
+const RESULT_ROWS = 12
+/** Pane body columns under which a folded card leaves its model out, so how it turned out stays readable. */
+const OUTCOME_ONLY_BELOW = 56
+/** Finished steps an open card lists under its totals. */
+const DONE_STEPS = 4
 
 /**
  * The top row's glyphs, one per control. Buttons take only text, so these are characters, with
@@ -704,6 +722,8 @@ const adoptThread = ($: $T, runId: string, thread: string) => {
   if (stray && stray !== runCard) {
     runCard.output = stray.output
     runCard.activity = stray.activity
+    runCard.counts = stray.counts
+    runCard.lastMessage = stray.lastMessage
     runCard.tokens = stray.tokens
     runCard.model = stray.model
     runCard.effort = stray.effort ?? runCard.effort
@@ -751,23 +771,18 @@ export const applyToCard = (card: AgentCard, ev: Exclude<Extract<WatchEvent, { f
       if (isReplay) break
       card.isThinking = false
       appendOutput(card, `${ev.text.trimEnd()}\n`)
+      noteMessage(card, ev.text)
       break
     case 'reason':
       if (isReplay) break
       appendOutput(card, `${ev.text.split('\n').map(l => `∴ ${l}`).join('\n')}\n`)
       break
-    case 'act': {
-      const has = card.activity.some(a => a.id === ev.id)
+    case 'act':
       // A label-less event only closes an activity already shown (a tool call's output).
-      if (!has && !ev.label) break
-      card.activity = has
-        ? card.activity.map(a =>
-            a.id !== ev.id ? a : { ...a, label: ev.label ?? a.label, status: !ev.label && a.status === 'error' ? 'error' : ev.status },
-          )
-        : [...card.activity, { id: ev.id, label: ev.label!, status: ev.status }].slice(-30)
+      if (!ev.label && !card.activity.some(a => a.id === ev.id)) break
+      recordStep(card, ev, isReplay)
       if (!isReplay) card.isThinking = !card.activity.some(a => a.status === 'running')
       break
-    }
     case 'tok':
       if (ev.tokens) card.tokens = { ...ev.tokens }
       break
@@ -2222,7 +2237,7 @@ const readHarnessEvents = async ($: $T, run: HarnessRun, card: AgentCard, isLast
   for (const line of lines) {
     for (const ev of parseLine(run.parser, line.replace(/\r$/, ''))) {
       if (ev.kind === 'final') run.final = ev.text
-      else applyHarnessEvent(card, ev, secrets)
+      applyHarnessEvent(card, ev.kind === 'text' && run.parser === 'text' ? { ...ev, isLine: true } : ev, secrets)
     }
   }
 }
@@ -3091,6 +3106,8 @@ export const applyStrataRecord = (card: AgentCard, r: StrataRecord) => {
   const reasoning = (r.reasoning ?? '').trim()
   const thought = reasoning ? `${reasoning.split('\n').slice(-12).map(l => `∴ ${l}`).join('\n')}\n` : ''
   card.output = (thought + (r.output ?? '')).slice(-MAX_OUTPUT)
+  card.lastMessage = r.output ? r.output.slice(0, 4000) : undefined
+  card.isMessageOpen = !isDone && !!r.output
   card.isThinking = !isDone && !r.output
   if (r.usage) card.tokens = strataTokens(r.usage)
   card.status = !isDone ? 'running' : r.state === 'error' ? 'error' : r.state === 'disconnected' ? 'aborted' : 'done'
@@ -5357,6 +5374,7 @@ export const register: Register = on => {
     card.model = e.model
     if (e.effort !== undefined) card.effort = String(e.effort)
     if (card.output && !card.output.endsWith('\n')) appendOutput(card, '\n')
+    endMessage(card)
     schedule($)
 
     const stream = next(e)
@@ -5367,12 +5385,18 @@ export const register: Register = on => {
       if (c.kind === 'text') {
         card.isThinking = false
         appendOutput(card, c.text)
+        noteMessage(card, c.text, true)
       } else if (c.kind === 'thinking') {
+        endMessage(card)
         card.isThinking = true
       } else if (c.kind === 'tool') {
+        endMessage(card)
         card.isThinking = false
-        card.activity = [...card.activity, { id: c.id, label: c.name, status: 'running' as const }].slice(-30)
-      } else if (c.kind === 'stop' && c.usage) {
+        recordStep(card, { id: c.id, label: c.name, status: 'running' })
+      } else if (c.kind === 'stop') {
+        endMessage(card)
+      }
+      if (c.kind === 'stop' && c.usage) {
         const u = c.usage
         const t = card.tokens
         t.input += u.input_tokens
@@ -5395,17 +5419,24 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const card = e.agentId ? cards.get(e.agentId) : undefined
-    if (!card || [TOOL, RESULT_TOOL, AGENT_TOOL, AGENT_RESULT_TOOL].includes(e.tool)) return next(e)
+    if (!card) return next(e)
     reviveClaudeCard($, card)
     const mark = (status: Activity['status'], label?: string) => {
-      card.activity = card.activity.map(a =>
-        a.id === e.tool_use_id ? { ...a, status, label: label ?? a.label } : a,
-      )
+      if (card.activity.some(a => a.id === e.tool_use_id)) recordStep(card, { id: e.tool_use_id, label, status })
       schedule($)
     }
-    mark('running', summarizeInput(e.tool, e as unknown as Record<string, unknown>))
+    const input = e as unknown as Record<string, unknown>
+    // agent-deck's own runs have cards of their own: here they keep the tool's name alone.
+    mark('running', [TOOL, RESULT_TOOL, AGENT_TOOL, AGENT_RESULT_TOOL].includes(e.tool) ? undefined : summarizeInput(e.tool, input))
     const ran = await next(e)
-    mark(ran.deny !== undefined || ran.isError ? 'error' : 'done')
+    const isFailed = ran.deny !== undefined || !!ran.isError
+    // A subagent may hand its report in through a tool rather than write it as text: that is its result.
+    if (!isFailed && String(e.tool) === 'SubagentHandback' && typeof input.message === 'string' && input.message.trim()) {
+      if (card.output && !card.output.endsWith('\n')) appendOutput(card, '\n')
+      appendOutput(card, `${input.message.trimEnd()}\n`)
+      noteMessage(card, input.message)
+    }
+    mark(isFailed ? 'error' : 'done')
     return ran
   }).catch(($, e, next) => next(e))
 
@@ -5684,7 +5715,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
-    const { Box, Text, Button } = ui
+    const { Box, Text, Button, Markdown } = ui
     // Mobile draws no Select yet: it keeps the buttons. Client exists on terminal and desktop only.
     const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
     const Client = (e.surface === 'terminal' || e.surface === 'desktop') && 'Client' in ui ? ui.Client : undefined
@@ -5693,6 +5724,7 @@ export const register: Register = on => {
     const cache = await read($, cacheAtom)
     const open = new Set(await read($, expanded))
     const fullOut = new Set(await read($, fullOutputAtom))
+    const detailed = new Set(await read($, detailsAtom))
     const n = await read($, tick)
     const now = await $.clock.now()
     const view = await read($, viewAtom)
@@ -5974,14 +6006,41 @@ export const register: Register = on => {
       update($, expanded, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
     const toggleFull = (id: string) =>
       update($, fullOutputAtom, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
+    const toggleDetails = (id: string) =>
+      update($, detailsAtom, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
 
-    const stat = (key: string, label: string, value: string, color?: string) => (
-      <Text key={key}>
-        <Text dimColor>{label} </Text>
-        <Text bold color={color}>
-          {value}
-        </Text>
+    const providerOf = (c: AgentCard) => c.providerName ?? (c.provider === 'codex' ? 'Codex' : c.provider === 'claude' ? 'Claude' : c.provider === 'strata' ? 'Strata' : 'Agent')
+    /** Characters a one-line text may have: a phone wraps what others cut at the edge, so there it is cut to fit first. */
+    const lineMax = (taken: number) => (e.surface === 'mobile' ? Math.max(12, cols - taken) : cols * 2)
+    /** A section's label: small, dim and the same everywhere, so the content under it stands out. */
+    const caption = (text: string) => (
+      <Text dimColor size="footnote">
+        {text}
       </Text>
+    )
+
+    /** One step: a mark, the verb in a column of its own, and what it was about on the rest of the line. */
+    const stepRow = (key: string, mark: string, markColor: string | undefined, verb: string, target: string, isLive: boolean, extra?: string) => (
+      <Box key={key} flexDirection="row">
+        <Box width={2} flexShrink={0}>
+          <Text color={markColor} dimColor={!markColor}>
+            {mark}
+          </Text>
+        </Box>
+        <Box width={10} flexShrink={0}>
+          <Text bold={isLive} dimColor={!isLive && markColor !== 'error'} color={markColor === 'error' ? 'error' : undefined} wrap="truncate-end">
+            {verb}
+          </Text>
+        </Box>
+        <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+          <Text wrap="truncate-end">{clip(target, lineMax(18))}</Text>
+        </Box>
+        {extra && (
+          <Box flexShrink={0} marginLeft={1}>
+            <Text dimColor>{extra}</Text>
+          </Box>
+        )}
+      </Box>
     )
 
     const card = (c: AgentCard) => {
@@ -5991,161 +6050,240 @@ export const register: Register = on => {
       const elapsed = fmtElapsed((c.endedAt ?? now) - c.startedAt)
       const glyph = isRunning ? spinner : c.status === 'done' ? '✓' : c.status === 'aborted' ? '■' : '✗'
       const glyphColor = isRunning ? accent : c.status === 'done' ? 'success' : c.status === 'aborted' ? 'warning' : 'error'
-      const provider = (c.providerName ?? c.provider).toUpperCase()
-      const fullTitle = `${c.title}${c.isExternal ? ' (outside tool)' : ''}`
-      const model = cardModelName(c, hs)
-      const statusWord = isRunning ? 'running' : c.status === 'done' ? 'done' : c.status === 'aborted' ? 'stopped' : 'failed'
-      // A collapsed row cuts its title to fit before the surface lays it out, so it never pushes past the frame.
-      const room = cols - provider.length - elapsed.length - 12
-      const title = clip(fullTitle, Math.max(8, room))
+      const badWord = c.status === 'error' ? 'Failed' : c.status === 'aborted' ? 'Stopped' : ''
+      const provider = providerOf(c)
+      const modelText = cardModelName(c, hs)
+      const model = modelText.toLowerCase() === provider.toLowerCase() ? '' : modelText
+      // A Claude subagent's title is its type and its task: the task is the title, the type goes with who it is.
+      const typed = c.provider === 'claude' ? /^(\S+) · (.+)$/s.exec(c.title) : null
+      const title = typed?.[2] ?? c.title
+      const agentType = typed?.[1] ?? ''
 
-      const toggleButton = !isRunning && <Button key={`t-${c.id}`} label={isOpen ? '▾' : '▸'} plain onPress={() => toggle(c.id)} />
-
-      if (!isOpen) {
-        return (
-          <Box key={c.id} flexDirection="column" paddingX={1}>
-            <Box flexDirection="row" justifyContent="space-between" gap={1}>
-              <Box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
-                <Text color={glyphColor}>{glyph}</Text>
-                <Text bold color={accent}>
-                  {provider}
-                </Text>
-                <Text bold wrap="truncate-end">
-                  {title}
+      const head = (line2: RenderElement) => (
+        <Box flexDirection="row">
+          <Box width={2} flexShrink={0}>
+            <Text color={glyphColor}>{glyph}</Text>
+          </Box>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
+              <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+                <Text bold wrap={isOpen ? 'wrap' : 'truncate-end'}>
+                  {isOpen ? title : clip(title, lineMax(14))}
                 </Text>
               </Box>
-              <Box flexDirection="row" gap={1} flexShrink={0}>
-                <Text dimColor>{elapsed}</Text>
-                {toggleButton}
+              <Box flexDirection="row" columnGap={1} flexShrink={0}>
+                <Text dimColor tabular>
+                  {elapsed}
+                </Text>
+                {!isRunning && <Button key={`t-${c.id}`} label={isOpen ? '▾' : '▸'} plain onPress={() => toggle(c.id)} />}
               </Box>
             </Box>
+            {line2}
+          </Box>
+        </Box>
+      )
+      const who = (
+        <Text>
+          {badWord && <Text color={glyphColor}>{badWord}</Text>}
+          {badWord && <Text dimColor> · </Text>}
+          <Text color={accent}>{provider}</Text>
+        </Text>
+      )
+
+      if (!isOpen) {
+        const outcome = clip(cardOutcome(c), lineMax(provider.length + 10))
+        return (
+          <Box key={c.id} flexDirection="column" paddingX={1}>
+            {head(
+              <Text wrap="truncate-end">
+                {who}
+                {model && !(outcome && cols < OUTCOME_ONLY_BELOW) && <Text dimColor>{` · ${model}`}</Text>}
+                {outcome && <Text dimColor> · </Text>}
+                {outcome && (
+                  <Text dimColor={c.status !== 'error'} color={c.status === 'error' ? 'error' : undefined}>
+                    {outcome}
+                  </Text>
+                )}
+              </Text>,
+            )}
           </Box>
         )
       }
 
-      // An open card's header: who, which model, how it stands and for how long on one line, the title under it.
-      // It stays put at the card's top while the output below is capped to its last lines.
-      const header = (
-        <Box flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Box flexDirection="row" columnGap={1} flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
-              <Text color={glyphColor}>{glyph}</Text>
-              <Text bold color={accent}>
-                {provider}
-              </Text>
-              <Text bold color={accent} wrap="truncate-end">
-                ◆ {model}
-              </Text>
-              {c.effort && (
-                <Text bold inverse color={accent}>
-                  {` ${c.effort} `}
-                </Text>
-              )}
-            </Box>
-            <Box flexDirection="row" gap={1} flexShrink={0}>
-              <Text dimColor={c.status !== 'error'} color={c.status === 'error' ? 'error' : undefined}>
-                {statusWord}
-              </Text>
-              <Text dimColor>{elapsed}</Text>
-              {toggleButton}
-            </Box>
-          </Box>
-          <Text bold wrap="wrap">
-            {fullTitle}
-          </Text>
-        </Box>
-      )
+      // ---- now: the one thing a running agent is on ----
 
       const stale = staleFor(c, now)
-      const t = c.tokens
-      const hit = cacheHitPercent(t)
-      const statsRow = (
-        <Box flexDirection="row" columnGap={2} flexWrap="wrap">
-          {stat('in', 'in', fmtTokens(t.input + t.cacheRead + t.cacheWrite))}
-          {stat('out', 'out', fmtTokens(t.output))}
-          {hit !== undefined && stat('hit', 'cache', `${Math.round(hit)}%`, hit >= 50 ? 'success' : 'warning')}
-          {c.costUsd !== undefined && stat('cost', '≈', fmtUsd(c.costUsd))}
-          {c.aiCredits !== undefined && stat('credits', 'AI credits', fmtCredits(c.aiCredits))}
-          {c.aiCredits !== undefined && c.aiCreditsStatus === 'partial' && <Text dimColor>reported subtotal</Text>}
-          {c.aiCredits === undefined && c.aiCreditsStatus !== undefined && <Text dimColor>AI credits not reported</Text>}
+      const step = isRunning && c.provider !== 'strata' ? currentStep(c) : undefined
+      const phase = c.provider === 'strata' ? c.activity.find(a => a.status === 'running')?.label : undefined
+      const thought = isRunning && !step && c.isThinking ? latestThought(c.output) : ''
+      const nowWord = c.isMessageOpen
+        ? 'Writing its answer'
+        : phase && phase !== 'generating'
+          ? `${phase[0]!.toUpperCase()}${phase.slice(1)}`
+          : c.isThinking
+            ? 'Thinking…'
+            : c.output || c.activity.length > 0
+              ? 'Working…'
+              : 'Starting…'
+      const nowBlock = isRunning && (
+        <Box key={`now-${c.id}`} flexDirection="column">
+          {caption('Now')}
+          {step ? (
+            stepRow(`${c.id}-now`, '›', accent, step.now, step.target, true, step.others > 0 ? `+${step.others} more` : undefined)
+          ) : (
+            <Box flexDirection="row">
+              <Box width={2} flexShrink={0}>
+                <Text color={accent}>›</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+                <Text wrap="truncate-end">
+                  <Text bold>{nowWord}</Text>
+                  {thought && (
+                    <Text dimColor italic>
+                      {`  ${clip(thought, lineMax(18))}`}
+                    </Text>
+                  )}
+                </Text>
+              </Box>
+            </Box>
+          )}
+          {stale && (
+            <Box flexDirection="row">
+              <Box width={2} flexShrink={0}>
+                <Text color="warning">⚠</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Text color="warning" wrap="wrap">
+                  {`Nothing new from Codex for ${fmtElapsed(stale)}. It may be stuck${step ? ' on this step' : ''}.`}
+                </Text>
+              </Box>
+            </Box>
+          )}
         </Box>
       )
 
-      const lines = c.output.split('\n').filter(l => l.trim() !== '')
-      // The engine scrolls only the whole pane, so an open card shows its last lines and Show all lifts the cap.
+      // ---- what it did: the totals in words, then the last steps ----
+
+      const tally = cardTally(c)
+      const steps = recentSteps(c, DONE_STEPS)
+      const doneBlock = (tally.parts.length > 0 || steps.length > 0) && (
+        <Box key={`did-${c.id}`} flexDirection="column">
+          <Text wrap="wrap">
+            {caption(isRunning ? 'Done so far' : 'What it did')}
+            {tally.parts.length > 0 && <Text dimColor size="footnote">{` · ${tally.parts.map(p => p.replace(/ /g, '\u00a0')).join(' · ')}${tally.isPartial ? ' in its last steps' : ''}`}</Text>}
+            {tally.failed > 0 && <Text color="error" size="footnote">{` · ${tally.failed} failed`}</Text>}
+          </Text>
+          {steps.map(s => {
+            // Still marked running on a card that ended: the step it was cut off in.
+            const isCutOff = s.status === 'running'
+            return stepRow(
+              `${c.id}-${s.id}`,
+              s.status === 'error' ? '✗' : isCutOff ? '■' : '✓',
+              s.status === 'error' ? 'error' : undefined,
+              isCutOff ? s.now : s.past,
+              s.target,
+              false,
+              s.times > 1 ? `×${s.times}` : undefined,
+            )
+          })}
+        </Box>
+      )
+
+      // ---- the latest message, or the result; Show all lifts the cap and adds everything before it ----
+
       const isFull = fullOut.has(c.id)
-      const tail = isFull ? lines : lines.slice(-OUTPUT_LINES)
-      const hidden = lines.length - tail.length
-      const acts = c.activity.slice(-5)
-      return (
-        <Box key={c.id} flexDirection="column" borderStyle="round" borderColor={accent} paddingX={1}>
-          {header}
-          {c.binary && (
-            <Text dimColor wrap="truncate-end">
-              {c.binary}
-            </Text>
-          )}
-          {statsRow}
-          {c.modelUsage && Object.entries(c.modelUsage).map(([model, u]) => (
-            <Text key={`usage-${model}`} dimColor wrap="wrap">
-              {`${model}: in ${fmtTokens(u.tokens.input + u.tokens.cacheRead + u.tokens.cacheWrite)} out ${fmtTokens(u.tokens.output)}${u.aiCredits !== undefined ? ` · ${fmtCredits(u.aiCredits)} AI credits${u.aiCreditsStatus === 'partial' ? ' (subtotal)' : ''}` : ' · credits not reported'}`}
-            </Text>
-          ))}
-          {acts.length > 0 && (
-            <Box flexDirection="column" marginTop={1}>
-              {acts.map(a => (
-                <Text
-                  key={`${c.id}-${a.id}`}
-                  wrap="truncate-end"
-                  color={a.status === 'error' ? 'error' : undefined}
-                  dimColor={a.status === 'done'}
-                >
-                  {a.status === 'running' ? spinner : a.status === 'done' ? '·' : '✗'} {a.label}
-                </Text>
-              ))}
+      const message = messageOf(c)
+      const textCols = Math.max(20, cols - 4)
+      const shownMessage = clipMessage(message.text, isRunning ? MESSAGE_ROWS : RESULT_ROWS, textCols, message.isTail)
+      const parts = outputParts(c.output)
+      const hasMore = shownMessage.isCut || parts.length > 1 || (parts[0]?.text.length ?? 0) > message.text.length
+      const messageBlock = (message.text || parts.length > 0) && (
+        <Box key={`msg-${c.id}`} flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            {caption(isFull ? 'Everything it wrote' : !message.text ? 'Its reasoning' : isRunning ? 'Latest message' : c.status === 'done' ? 'Result' : 'Last message')}
+            {(hasMore || isFull) && <Button key={`out-${c.id}`} label={isFull ? 'Show less' : 'Show all'} plain dimColor onPress={() => void toggleFull(c.id)} />}
+          </Box>
+          {isFull
+            ? parts.map((p, i) => <Markdown key={`${c.id}-o${i}`} text={cardMarkdown(p.text, true)} dimColor={p.isThought} />)
+            : shownMessage.text && <Markdown key={`${c.id}-m`} text={cardMarkdown(shownMessage.text)} />}
+        </Box>
+      )
+
+      // ---- the footer: usage in one quiet line, the technical details behind a button ----
+
+      const t = c.tokens
+      const hit = cacheHitPercent(t)
+      const tokensIn = t.input + t.cacheRead + t.cacheWrite
+      const isSubtotal = (status: AgentCard['aiCreditsStatus']) => (status === 'partial' ? ' (subtotal)' : '')
+      const usage = [
+        tokensIn + t.output > 0 ? `${fmtTokens(tokensIn)} tokens in · ${fmtTokens(t.output)} out` : '',
+        hit !== undefined ? `${Math.round(hit)}% cached` : '',
+        c.costUsd !== undefined ? `≈${fmtUsd(c.costUsd)}` : '',
+        c.aiCredits !== undefined ? `${fmtCredits(c.aiCredits)} AI credits${isSubtotal(c.aiCreditsStatus)}` : '',
+        c.aiCredits === undefined && c.aiCreditsStatus !== undefined ? 'AI credits not reported' : '',
+      ].filter(Boolean)
+      const details: [string, string][] = [
+        ...(c.binary ? [['CLI', c.binary] as [string, string]] : []),
+        ...Object.entries(c.modelUsage ?? {}).map(
+          ([id, u]): [string, string] => [
+            'Model',
+            `${id}: in ${fmtTokens(u.tokens.input + u.tokens.cacheRead + u.tokens.cacheWrite)} out ${fmtTokens(u.tokens.output)}${u.aiCredits !== undefined ? ` · ${fmtCredits(u.aiCredits)} AI credits${isSubtotal(u.aiCreditsStatus)}` : ' · credits not reported'}`,
+          ],
+        ),
+        ...(c.runId ? [['Run', c.runId] as [string, string]] : []),
+        ...(c.sessionRef ? [['Session', c.sessionRef] as [string, string]] : []),
+        ...(c.threadId ? [['Thread', c.threadId] as [string, string]] : []),
+      ]
+      const hasDetails = detailed.has(c.id)
+      const footer = (usage.length > 0 || details.length > 0) && (
+        <Box key={`foot-${c.id}`} flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
+            <Box flexShrink={1} minWidth={0}>
+              <Text dimColor size="footnote" wrap="wrap">
+                {usage.join(' · ')}
+              </Text>
             </Box>
-          )}
-          {tail.length > 0 && (
-            <Box flexDirection="column" marginTop={1}>
-              {(hidden > 0 || isFull) && lines.length > OUTPUT_LINES && (
-                <Box flexDirection="row" columnGap={1} alignItems="center">
-                  <Text dimColor>{isFull ? `all ${lines.length} lines` : `${hidden} earlier line${hidden === 1 ? '' : 's'}`}</Text>
-                  <Button key={`out-${c.id}`} label={isFull ? 'Show less' : 'Show all'} plain dimColor onPress={() => void toggleFull(c.id)} />
+            {details.length > 0 && (
+              <Box flexShrink={0}>
+                <Button key={`det-${c.id}`} label={hasDetails ? 'Hide details' : 'Details'} plain dimColor onPress={() => void toggleDetails(c.id)} />
+              </Box>
+            )}
+          </Box>
+          {hasDetails &&
+            details.map(([label, value], i) => (
+              <Box key={`${c.id}-d${i}`} flexDirection="row">
+                <Box width={9} flexShrink={0}>
+                  <Text dimColor size="footnote">
+                    {label}
+                  </Text>
                 </Box>
-              )}
-              {tail.map((l, i) => (
-                <Text key={`${c.id}-o${i}`} dimColor={l.startsWith('∴')} italic={l.startsWith('∴')} wrap="wrap">
-                  {isFull ? l : clip(l, cols * 3)}
-                </Text>
-              ))}
-            </Box>
-          )}
-          {isRunning && stale && (
-            <Text color="warning" wrap="wrap">
-              ⚠ Nothing new from Codex for {fmtElapsed(stale)}. It may be stuck
-              {c.activity.some(a => a.status === 'running') ? ' on the step still running above' : ''}.
-            </Text>
-          )}
-          {isRunning && !stale && c.isThinking && (
-            <Text dimColor italic>
-              {spinner} thinking…
-            </Text>
+                <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Text dimColor size="footnote" wrap="wrap">
+                    {value}
+                  </Text>
+                </Box>
+              </Box>
+            ))}
+        </Box>
+      )
+
+      return (
+        <Box key={c.id} flexDirection="column" borderStyle="round" borderColor={isRunning ? accent : c.status === 'error' ? 'error' : 'subtle'} paddingX={1} rowGap="md">
+          {head(
+            <Text wrap="wrap">
+              {who}
+              <Text dimColor>{[agentType, model, c.effort ? `${effortLabel(c.effort).toLowerCase()} effort` : '', c.isExternal ? 'started outside agent-deck' : ''].filter(Boolean).map(x => ` · ${x}`).join('')}</Text>
+            </Text>,
           )}
           {c.error && (
             <Text color="error" wrap="wrap">
               {c.error}
             </Text>
           )}
-          {c.provider === 'harness' && (
-            <Text dimColor wrap="truncate-end">
-              {[`run ${c.runId}`, c.sessionRef ? `session ${c.sessionRef}` : ''].filter(Boolean).join(' · ')}
-            </Text>
-          )}
-          {c.provider === 'codex' && (c.runId || c.threadId) && (
-            <Text dimColor wrap="truncate-end">
-              {[c.runId ? `run ${c.runId}` : '', c.threadId ? `thread ${c.threadId}` : ''].filter(Boolean).join(' · ')}
-            </Text>
-          )}
+          {nowBlock}
+          {doneBlock}
+          {messageBlock}
+          {footer}
         </Box>
       )
     }
@@ -6288,7 +6426,11 @@ export const register: Register = on => {
         {cacheBox}
         {limitsBlock}
         {list.length === 0 && <Text dimColor>No subagents yet. Codex, Claude and harness runs appear here.</Text>}
-        {running.map(card)}
+        {running.length > 0 && (
+          <Box key="cards-running" flexDirection="column" rowGap="md">
+            {running.map(card)}
+          </Box>
+        )}
         {finished.length > 0 && (
           <Box marginTop={1} paddingX={1}>
             <Text dimColor>
@@ -6297,7 +6439,11 @@ export const register: Register = on => {
             </Text>
           </Box>
         )}
-        {finished.map(card)}
+        {finished.length > 0 && (
+          <Box key="cards-finished" flexDirection="column" rowGap="md" marginTop="md">
+            {finished.map(card)}
+          </Box>
+        )}
         {foreignCodex.length > 0 && (
           <Box key="codex-foreign" flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap" marginTop={1} paddingX={1}>
             <Text dimColor>{`Codex ran ${foreignCodex.length === 1 ? 'once' : `${foreignCodex.length} times`} elsewhere`}</Text>
