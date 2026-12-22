@@ -105,6 +105,10 @@ test('strips the shell wrapper from Codex commands', async () => {
 test('estimates Claude cost per model', async () => {
   const t = { input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 }
   expect(costOf('claude-sonnet-5-5', t)).toBe(12)
+  expect(costOf('claude-sonnet-5-6', t)).toBe(12)
+  expect(costOf('claude-opus-5-6', t)).toBe(24)
+  expect(costOf('claude-fable-5-2', t)).toBe(48)
+  expect(costOf('claude-opus-5-6', { input: 0, output: 0, cacheRead: 1_000_000, cacheWrite: 0 })).toBe(0.2)
   expect(costOf('claude-haiku-5-5', t)).toBe(0.6)
   expect(costOf('gpt-6.1-sol', t)).toBe(undefined)
 })
@@ -196,6 +200,35 @@ test('a held cold send goes out from the band with Send anyway', async ($, on) =
   expect(await ui.find({ text: /✓ Sent “fix the parser” · re-writing 198k tokens/ })).toBeDefined()
   expect(toasts.join(' ')).toMatch(/sent\. Re-writing/)
   await ui.unmount()
+})
+
+test('the cold-send guard never holds the message that continues after a usage limit reset', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 11, 18, 14) })
+  mock.store(on)
+  on('session.id', () => ({ value: 'sid-limit' }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('env.get', () => ({ value: undefined }))
+  on('classic.SessionStart', () => ({}) as never)
+  const sent: string[] = []
+  on('prompt.submit', (_$, e) => {
+    sent.push(e.text)
+    return { text: e.text }
+  })
+  const text = 'I hit my usage limit while you were working, but it has reset now. Please continue from where you left off.'
+  const goCold = () => $.classic.SessionStart({ source: 'resume', context_tokens: 237_730, seconds_since_last_response: 5 * 3600, model: 'claude-opus-5-6' } as never)
+  // Every reset goes through, not only the first one.
+  for (let i = 1; i <= 3; i++) {
+    await goCold()
+    const r = await $.prompt.submit({ text, wait: false, origin: { kind: 'sdk' } })
+    expect(r.drop).toBeUndefined()
+    expect(sent).toHaveLength(i)
+    await clock.advance(5 * 3_600_000)
+  }
+  // A typed message from the same origin is still held once.
+  await goCold()
+  const typed = await $.prompt.submit({ text: 'fix the parser', wait: false, origin: { kind: 'sdk' } })
+  expect(typed.drop).toMatch(/Send anyway/)
+  expect(sent).toHaveLength(3)
 })
 
 test('the cache reads its TTL from the merged settings object', async ($, on) => {
@@ -807,7 +840,7 @@ test('the edit form lists a harness\'s models and picks one', async ($, on) => {
   // A fixed list fills in as the form opens: one dropdown, no extra field.
   const options = (await ui.find({ key: 'h-model-pick' }))?.props.options
   if (!Array.isArray(options)) throw new Error('Model picker has no options')
-  expect(options.map((o: unknown) => o && typeof o === 'object' && 'value' in o ? o.value : undefined)).toEqual(['', 'opus', 'sonnet', 'haiku', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', '__other__'])
+  expect(options.map((o: unknown) => o && typeof o === 'object' && 'value' in o ? o.value : undefined)).toEqual(['', 'opus', 'sonnet', 'haiku', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5', '__other__'])
   expect(await ui.find({ key: 'h-model' } as never)).toBeUndefined()
   await ui.select({ key: 'h-model-pick', value: 'claude-sonnet-5-5' })
   await ui.redraw()
@@ -1657,7 +1690,7 @@ test('a routed harness with a model list offers its models in the Task routing t
 })
 
 test('routed tasks offer named Claude models, the Codex model list and a harness list', () => {
-  expect(routeModelChoices('claude', undefined).map(c => c.label)).toEqual(['Fable 5.2', 'Opus 5.5', 'Sonnet 5.5', 'Haiku 5.5'])
+  expect(routeModelChoices('claude', undefined).map(c => c.label)).toEqual(['Fable 5.2', 'Opus 5.6', 'Sonnet 5.6', 'Haiku 5.5'])
   expect(routeModelChoices('claude', undefined).map(c => c.value)).toEqual(['fable', 'opus', 'sonnet', 'haiku'])
   expect(routeModelChoices('codex', undefined, ['gpt-6.1-terra'])).toEqual([{ value: 'gpt-6.1-terra', label: 'gpt-6.1-terra' }])
   const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
@@ -2258,6 +2291,7 @@ test('a card shows its model by the name the model pickers use', () => {
   const agy = { ...preset('antigravity'), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
   expect(cardModelName({ provider: 'harness', harness: 'antigravity', model: 'gemini-4-neon-high' }, [agy])).toBe('Gemini 4 Neon (High)')
   expect(cardModelName({ provider: 'harness', harness: 'antigravity', model: 'gemini-9' }, [agy])).toBe('gemini-9')
+  expect(cardModelName({ provider: 'claude', model: 'claude-opus-5-6' }, [])).toBe('Opus 5.6')
   expect(cardModelName({ provider: 'claude', model: 'claude-opus-5-5' }, [])).toBe('Opus 5.5')
   expect(cardModelName({ provider: 'harness', harness: 'claude-cli', model: 'claude-haiku-5-5' }, [preset('claude-cli')])).toBe('Haiku 5.5')
   expect(cardModelName({ provider: 'codex', model: 'gpt-6.1-sol' }, [agy])).toBe('gpt-6.1-sol')

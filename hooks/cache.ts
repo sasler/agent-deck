@@ -93,12 +93,13 @@ export const isGatewayUrl = (url: string | undefined): boolean =>
 export type Price = { input: number; output: number; cacheRead: number }
 
 export const PRICES: [RegExp, Price][] = [
+  [/(fable|mythos)-5-2/, { input: 8, output: 40, cacheRead: 0.2 }],
   [/(fable|mythos)-5-1/, { input: 10, output: 50, cacheRead: 0.25 }],
   [/fable|mythos/, { input: 10, output: 50, cacheRead: 1 }],
-  [/opus-5-5/, { input: 4, output: 20, cacheRead: 0.2 }],
+  [/opus-5-[56]/, { input: 4, output: 20, cacheRead: 0.2 }],
   [/opus-4(?:-[01])?(?:$|[^-\d]|-20\d{6})/, { input: 15, output: 75, cacheRead: 1.5 }],
   [/opus/, { input: 5, output: 25, cacheRead: 0.5 }],
-  [/sonnet-5-5/, { input: 2, output: 10, cacheRead: 0.1 }],
+  [/sonnet-5-[56]/, { input: 2, output: 10, cacheRead: 0.1 }],
   [/sonnet-5/, { input: 2, output: 10, cacheRead: 0.2 }],
   [/sonnet/, { input: 3, output: 15, cacheRead: 0.3 }],
   [/haiku-5/, { input: 0.1, output: 0.5, cacheRead: 0.01 }],
@@ -137,6 +138,16 @@ export const parseDuration = (text: string): number | undefined => {
   const ms = (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60_000
   return ms > 0 ? ms : undefined
 }
+
+// ---------- the cold-send guard ----------
+
+/**
+ * The message the Claude desktop app sends by itself once a usage limit has reset. It
+ * arrives as an ordinary `sdk` prompt, so only its text tells it from a typed one.
+ * Nobody may be there to press Send anyway, so the guard must never hold it.
+ */
+export const isLimitContinue = (text: string): boolean =>
+  /^\s*I hit my usage limit while you were working, but it has reset now\b/i.test(text)
 
 // ---------- state ----------
 

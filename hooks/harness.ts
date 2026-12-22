@@ -229,19 +229,23 @@ export const providerEnv = (h: Pick<Harness, 'parser' | 'provider' | 'model'>, m
 
 // ---------- which models a harness can run ----------
 
-/** Claude Code takes these aliases and full ids; it has no command that lists them. */
+/** Claude Code takes these aliases and full ids; it has no command that lists them. A family's newest version comes first. */
 const CLAUDE_MODELS: HarnessModel[] = [
   { id: 'opus', note: 'alias' },
   { id: 'sonnet', note: 'alias' },
   { id: 'haiku', note: 'alias' },
   { id: 'claude-fable-5-2', name: 'Fable 5.2' },
+  { id: 'claude-opus-5-6', name: 'Opus 5.6' },
+  { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6' },
+  { id: 'claude-haiku-5-5', name: 'Haiku 5.5' },
   { id: 'claude-opus-5-5', name: 'Opus 5.5' },
   { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5' },
-  { id: 'claude-haiku-5-5', name: 'Haiku 5.5' },
 ]
 
 /** What a Claude subagent takes (the Agent tool's model: a family), named by the version it runs now. */
-export const SUBAGENT_MODELS: HarnessModel[] = CLAUDE_MODELS.filter(m => m.name).map(m => ({ id: m.name!.split(' ')[0]!.toLowerCase(), name: m.name }))
+export const SUBAGENT_MODELS: HarnessModel[] = CLAUDE_MODELS.filter(m => m.name)
+  .map(m => ({ id: m.name!.split(' ')[0]!.toLowerCase(), name: m.name }))
+  .filter((m, i, all) => all.findIndex(x => x.id === m.id) === i)
 
 /** The raw models a task's route can pick from: a harness's last list, the chosen Codex's, or Claude's families. */
 export const routeModels = (target: string, h: Harness | undefined, codexModels: readonly string[] = []): HarnessModel[] =>
