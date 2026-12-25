@@ -496,12 +496,15 @@ let busySaves = 0
 let lastCardSaveAt = 0
 let lastSavedShape = ''
 let cardSaveTimer: { cancel: () => void } | undefined
+/** Set at session.end: only its own last save still runs, and no timer starts after it. */
+let isSessionOver = false
 
 /** What must reach the store at once: which cards there are, and how each one stands. */
 const cardsShape = () => `${sessionId}|${[...cards.values()].map(c => `${c.id}:${c.status}`).join(',')}`
 
 /** Saves now when a card was added, finished or went; otherwise at most every CARD_SAVE_EVERY_MS. */
 const saveCardsSoon = async ($: $T, isNow = false): Promise<void> => {
+  if (isSessionOver && !isNow) return
   const now = await $.clock.now()
   const wait = lastCardSaveAt + CARD_SAVE_EVERY_MS - now
   if (!isNow && wait > 0 && cardsShape() === lastSavedShape) {
@@ -522,13 +525,16 @@ const saveCardsSoon = async ($: $T, isNow = false): Promise<void> => {
 const readCardsIndex = async ($: $T, sid: string) => {
   const stored = await $.store.get(KEY_CARDS_INDEX)
   const keys = await $.store.keys().catch(() => undefined)
-  if (!Array.isArray(keys)) return { index: parseCardsIndex(stored), hasUnlisted: false }
-  const { index, unlisted } = reconcileCardsIndex(stored, keys, sid)
+  if (!Array.isArray(keys)) {
+    const index = parseCardsIndex(stored)
+    return { index, hasUnlisted: false, hasOwn: sid in index }
+  }
+  const { index, unlisted, hasOwn } = reconcileCardsIndex(stored, keys, sid)
   for (const other of unlisted) {
     const saved = await $.store.get(cardsKey(other))
     if (saved !== undefined) index[other] = cardsIndexEntryOf(saved)
   }
-  return { index, hasUnlisted: unlisted.length > 0 }
+  return { index, hasUnlisted: unlisted.length > 0, hasOwn }
 }
 
 const saveCards = ($: $T): Promise<void> => {
@@ -544,8 +550,7 @@ const saveCards = ($: $T): Promise<void> => {
         const list = [...cards.values()].slice(-MAX_CARDS)
         const now = await $.clock.now()
         try {
-          const { index: prevIndex, hasUnlisted } = await readCardsIndex($, sid)
-          const hadSession = sid in prevIndex
+          const { index: prevIndex, hasUnlisted, hasOwn: hadSession } = await readCardsIndex($, sid)
           const { entry, index, prune } = planCardsSave(prevIndex, sid, list, now, {
             maxCards: MAX_CARDS,
             maxOutput: MAX_OUTPUT,
@@ -560,14 +565,17 @@ const saveCards = ($: $T): Promise<void> => {
           else if (hadSession) await $.store.delete(cardsKey(sid))
           await $.store.set(KEY_CARDS_INDEX, index)
           busySaves = 0
+          hasLoggedCardSaveError = false
         } catch (err) {
           const message = String((err as Error)?.message ?? err)
           busySaves = isStoreBusy(message) ? busySaves + 1 : 0
-          // The next change, or this timer, saves again.
-          cardSaveTimer ??= $.clock.after(CARD_SAVE_EVERY_MS, () => {
-            cardSaveTimer = undefined
-            void saveCardsSoon($, true).catch(() => undefined)
-          })
+          // A busy store is tried again a few times; after that, and for any other failure, the next change saves again.
+          if (busySaves > 0 && busySaves < BUSY_SAVES_BEFORE_WARNING && !isSessionOver) {
+            cardSaveTimer ??= $.clock.after(CARD_SAVE_EVERY_MS, () => {
+              cardSaveTimer = undefined
+              void saveCardsSoon($, true).catch(() => undefined)
+            })
+          }
           if (!hasLoggedCardSaveError && (busySaves === 0 || busySaves >= BUSY_SAVES_BEFORE_WARNING)) {
             hasLoggedCardSaveError = true
             $.ui.log(`agent-deck: could not save session cards: ${message.slice(0, 120)}`)
@@ -810,6 +818,7 @@ const dropOthersRun = async ($: $T, thread: string) => {
   if (!card?.isExternal || card.runId) return
   cards.delete(card.id)
   threadToCard.delete(thread)
+  restoredWatermark.delete(card.id)
   schedule($)
 }
 
@@ -2856,9 +2865,8 @@ const startCopilotLimits = async ($: $T) => {
   copilotPoller = $.clock.every(5 * 60_000, () => void refreshCopilotLimits($))
 }
 
-// ---------- Antigravity's limits: asked of agy's own language server (bin/agy-quota.mjs) ----------
+// ---------- Antigravity's limits: what `agy usage` reports (bin/agy-quota.mjs) ----------
 
-const KEY_AGY_SESSION = 'agy-quota-session'
 let agyPoller: { cancel: () => void } | undefined
 let agyCheck: Promise<boolean> | undefined
 
@@ -2876,18 +2884,21 @@ const refreshAgyLimits = ($: $T): Promise<boolean> => {
 }
 
 const readAgyLimits = async ($: $T, h: Harness): Promise<boolean> => {
-  const saved = await $.store.get(KEY_AGY_SESSION)
-  const args = ['node', `${$.plugin.root}/bin/agy-quota.mjs`, h.command, ...(typeof saved === 'string' && saved ? [saved] : [])]
-  const r = await $.process.run(args, { timeoutMs: 60_000 }).catch(() => undefined)
-  let answer: { sessionId?: string; quota?: unknown; error?: string } = {}
+  const r = await $.process.run(['node', `${$.plugin.root}/bin/agy-quota.mjs`, h.command], { timeoutMs: 60_000 }).catch(() => undefined)
+  let answer: { quota?: unknown; error?: string } = {}
   try {
     answer = JSON.parse(r?.stdout ?? '')
   } catch {}
-  if (answer.sessionId && answer.sessionId !== saved) await $.store.set(KEY_AGY_SESSION, answer.sessionId)
   const windows = answer.quota ? agyLimits(answer.quota) : []
-  if (!windows.length) return false
+  // Switched off while agy was asked: nothing of it shows any more.
+  if (!agyHarness()) return false
+  if (!windows.length) {
+    const error = redactSecrets(answer.error ?? (answer.quota ? 'agy reported no limits' : 'no answer from agy'))
+    await setLimits($, l => (l.antigravityError === error ? l : { ...l, antigravityError: error }))
+    return false
+  }
   const at = await $.clock.now()
-  await setLimits($, l => ({ ...l, antigravity: windows, readAt: { ...l.readAt, antigravity: at } }))
+  await setLimits($, l => ({ ...l, antigravity: windows, antigravityError: undefined, readAt: { ...l.readAt, antigravity: at } }))
   return true
 }
 
@@ -2993,6 +3004,7 @@ const startAgyLimits = ($: $T) => {
   if (!agyHarness()) {
     agyPoller?.cancel()
     agyPoller = undefined
+    void setLimits($, l => (l.antigravityError === undefined ? l : { ...l, antigravityError: undefined })).catch(() => undefined)
     return
   }
   void refreshAgyLimits($)
@@ -5263,6 +5275,7 @@ export const register: Register = on => {
     sessionId = await $.session.id()
     const now = await $.clock.now()
     hasLoggedCardSaveError = false
+    isSessionOver = false
     cards.clear()
     threadToCard.clear()
     restoredWatermark.clear()
@@ -5359,7 +5372,9 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    isSessionOver = true
     if (flushPending || cardSaveTimer) await persist($, true)
+    else await cardSavePromise?.catch(() => undefined)
     cardSaveTimer?.cancel()
     cardSaveTimer = undefined
     await releaseUnsentClaims($).catch(() => undefined)
@@ -5923,18 +5938,23 @@ export const register: Register = on => {
     /** A provider's meters, with how old the reading is once that matters. */
     const limitRow = (p: MeterProvider, name: string, color: string, ws: LimitWindow[], plan?: string, control?: RenderElement, empty?: string) => {
       const hasPast = ws.some(w => isResetPast(w, now))
-      const codexError = p === 'codex' ? lim.codexError : undefined
-      const codexRetry = <Button key="lim-codex-retry" label="Retry" plain dimColor onPress={() => void refreshCodexLimits($)} />
-      const rowControl = p === 'codex' && ws.length === 0 && !codexError ? codexRetry : control
-      const rowEmpty = p === 'codex' && ws.length === 0 && codexError ? '' : empty
+      const error = p === 'codex' ? lim.codexError : p === 'antigravity' ? lim.antigravityError : undefined
+      const retry =
+        p === 'antigravity' ? (
+          <Button key="lim-agy-retry" label="Retry" plain dimColor onPress={() => void refreshAgyLimits($)} />
+        ) : (
+          <Button key="lim-codex-retry" label="Retry" plain dimColor onPress={() => void refreshCodexLimits($)} />
+        )
+      const rowControl = p === 'codex' && ws.length === 0 && !error ? retry : control
+      const rowEmpty = ws.length === 0 && error ? '' : empty
       const extra = [plan, readingAge(lim.readAt?.[p], now, hasPast)].filter(Boolean).join(' · ') || undefined
       return (
         <Box key={`lim-row-${p}`} flexDirection="column" marginBottom={Svg ? 1 : 0}>
           {Svg ? limitBars(name, color, ws, extra, rowControl, rowEmpty) : limitText(name, color, ws, extra, rowControl, rowEmpty)}
-          {codexError && (
-            <Box key="lim-codex-err" flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap">
-              <Text dimColor wrap="wrap">{`Live reading failed: ${codexError}`}</Text>
-              {codexRetry}
+          {error && (
+            <Box key={p === 'antigravity' ? 'lim-agy-err' : 'lim-codex-err'} flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap">
+              <Text dimColor wrap="wrap">{`Live reading failed: ${error}`}</Text>
+              {retry}
             </Box>
           )}
         </Box>
@@ -6372,7 +6392,7 @@ export const register: Register = on => {
     }
 
     const { used, hasReading } = meterReadings(list, hs, lim, isCodexOn)
-    const hasMeter: Record<MeterProvider, boolean> = { ...hasReading, codex: isCodexOn }
+    const hasMeter: Record<MeterProvider, boolean> = { ...hasReading, codex: isCodexOn, antigravity: hasReading.antigravity || lim.antigravityError !== undefined }
     const shown = new Set(METER_PROVIDERS.map(m => m.id).filter(x => hasMeter[x] && isMeterShown(meters, x, used)))
 
 

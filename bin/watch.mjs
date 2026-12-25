@@ -120,12 +120,12 @@ const reloadControl = () => {
 /** Another session's run, unless this session runs the same thread too or asked to show it. */
 const isOthers = thread => othersThreads.has(thread) && !managedThreads.has(thread) && !extraThreads.has(thread)
 
-/** The run folder's own record of the session that started it; '' when it has none. */
+/** The run folder's own record of the session that started it: '' when it has none, undefined when it can't be read yet. */
 const runSession = id => {
   try {
     return String(JSON.parse(fs.readFileSync(path.join(runsDir, id, 'meta.json'), 'utf8')).sessionId ?? '').toLowerCase()
-  } catch {
-    return ''
+  } catch (err) {
+    return err?.code === 'ENOENT' ? '' : undefined
   }
 }
 
@@ -531,9 +531,9 @@ const scanRuns = () => {
     try {
       const first = readHead(eventsFile, 4096).split('\n')[0]
       const o = JSON.parse(first)
-      if (o?.type === 'thread.started' && o.thread_id) {
+      const owner = o?.type === 'thread.started' && o.thread_id ? runSession(id) : undefined
+      if (owner !== undefined) {
         runs.set(id, o.thread_id)
-        const owner = runSession(id)
         if (scope.ids.length && owner && !scope.ids.includes(owner)) {
           othersThreads.add(o.thread_id)
           events.push({ t: 'other', thread: o.thread_id })
@@ -594,7 +594,14 @@ const tick = () => {
       tailFile(file, stat)
     } catch {}
   }
-  for (const ev of runEvents) if (ev.t !== 'other' || isOthers(ev.thread)) emit(ev)
+  for (const ev of runEvents) {
+    if (ev.t === 'other') {
+      if (!isOthers(ev.thread)) continue
+      // Its card goes, and what it held with it: should the thread become ours later, it is read from the start.
+      delete initialOffsets[ev.thread]
+    }
+    emit(ev)
+  }
 }
 
 // Seed the limit bars from the newest reading on the machine, whatever its age; ts is when Codex wrote it.

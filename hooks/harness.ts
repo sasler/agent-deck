@@ -1068,24 +1068,25 @@ export const agyFamilyOf = (key: string): AgyFamily => {
 }
 
 /**
- * The windows of agy's RetrieveUserQuotaSummary (what `/usage` shows), as meters: each group's
+ * The windows `agy usage --json` reports (what `/usage` shows), as meters: each group's
  * weekly and 5-hour limit, used rather than remaining, so they read like the other providers'.
  */
 export const agyLimits = (quota: unknown): LimitWindow[] => {
   const out: LimitWindow[] = []
-  for (const g of Array.isArray(obj(obj(quota).response).groups) ? (obj(obj(quota).response).groups as unknown[]) : []) {
+  const { groups } = obj(quota)
+  for (const g of Array.isArray(groups) ? (groups as unknown[]) : []) {
     const group = obj(g)
-    const name = agyGroupName(str(group.displayName) ?? 'Models')
+    const name = agyGroupName(str(group.name) ?? 'Models')
     for (const b of Array.isArray(group.buckets) ? group.buckets.map(obj) : []) {
-      if (typeof b.remainingFraction !== 'number') continue
-      const window = b.window === 'weekly' ? '7d' : str(b.window) ?? str(b.bucketId) ?? '?'
-      const reset = typeof b.resetTime === 'string' ? Date.parse(b.resetTime) : NaN
+      if (typeof b.remaining_fraction !== 'number') continue
+      const window = b.window === 'weekly' ? '7d' : str(b.window) ?? str(b.id) ?? '?'
+      const reset = typeof b.reset_time === 'string' ? Date.parse(b.reset_time) : NaN
       out.push({
         label: `${name} ${window}`,
         name: `${name} · ${window === '5h' ? '5-hour limit' : window === '7d' ? 'Weekly limit' : `${window} limit`}`,
-        percent: Math.min(100, Math.max(0, Math.round((1 - b.remainingFraction) * 1000) / 10)),
+        percent: Math.min(100, Math.max(0, Math.round((1 - b.remaining_fraction) * 1000) / 10)),
         resetsAt: Number.isFinite(reset) ? reset : undefined,
-        group: agyFamilyOf(str(b.bucketId) ?? str(group.displayName) ?? ''),
+        group: agyFamilyOf(str(b.id) ?? str(group.name) ?? ''),
         span: window,
       })
     }
@@ -2170,14 +2171,16 @@ export const parseCardsIndex = (stored: unknown): CardsIndex => {
 /**
  * Squares the index with the `cards:<sessionId>` keys really in the store. Sessions that save at the
  * same moment can overwrite each other's index entry, and cards the index doesn't list would never
- * be pruned. Returns the index without entries whose cards are gone, and the session ids it misses.
+ * be pruned. Returns the index without entries whose cards are gone, the other session ids it
+ * misses, and whether this session has cards in the store, listed or not.
  */
-export const reconcileCardsIndex = (indexStored: unknown, keys: readonly string[], sessionId: string): { index: CardsIndex; unlisted: string[] } => {
+export const reconcileCardsIndex = (indexStored: unknown, keys: readonly string[], sessionId: string): { index: CardsIndex; unlisted: string[]; hasOwn: boolean } => {
   const prev = parseCardsIndex(indexStored)
   const stored = new Set(keys.filter(k => k.startsWith(CARDS_KEY_PREFIX)).map(k => k.slice(CARDS_KEY_PREFIX.length)))
   return {
     index: Object.fromEntries(Object.entries(prev).filter(([sid]) => stored.has(sid))),
     unlisted: [...stored].filter(sid => sid !== sessionId && !(sid in prev)),
+    hasOwn: stored.has(sessionId),
   }
 }
 
