@@ -1,107 +1,57 @@
-// agent-deck Antigravity quota reader: asks agy's own language server what `/usage` shows.
+// agent-deck Antigravity limits reader: runs agy's own usage command.
 //
-//   node agy-quota.mjs <command> [sessionId]
+//   node agy-quota.mjs <command>
 //
-// `agy acp` starts a language server once a session is open, and logs the local port it
-// listens on. Its RetrieveUserQuotaSummary answers with the weekly and 5-hour limits of each
-// model group, signed in as agy is: agent-deck never reads or holds the Google sign-in.
-// Opening a session saves an empty conversation, so the same one is reopened every time:
-// pass the sessionId this printed last. Prints { sessionId, quota } or { error }.
+// `agy usage --json` answers with the weekly and 5-hour limits of each model group, signed in as
+// agy is: agent-deck never reads or holds the Google sign-in, and no model runs.
+// Prints { quota } (its `command.data`) or { error }.
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 
 import { launchArgv } from './launch.mjs'
 
 const TIMEOUT_MS = 45_000
-const PORT_WAIT_MS = 15_000
-const LOG_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'log')
+const TOO_OLD = 'this agy has no usage command; update it with agy update'
 
-const [command = 'agy', savedSession] = process.argv.slice(2)
+const [command = 'agy'] = process.argv.slice(2)
 let child
+let isDone = false
 const done = out => {
-  process.stdout.write(JSON.stringify(out))
+  if (isDone) return
+  isDone = true
   try {
     child?.kill()
   } catch {}
-  process.exit(0)
+  process.stdout.write(JSON.stringify(out), () => process.exit(0))
 }
-const fail = error => done({ error })
-setTimeout(() => fail(`no answer within ${TIMEOUT_MS / 1000}s`), TIMEOUT_MS).unref()
+const fail = error => done({ error: String(error).trim().slice(0, 300) })
+setTimeout(() => fail(`agy gave no answer within ${TIMEOUT_MS / 1000}s`), TIMEOUT_MS).unref()
 
-const logs = () => {
+/** The answer in agy's output; undefined when it is something else. */
+const parse = text => {
   try {
-    return fs.readdirSync(LOG_DIR).filter(f => f.startsWith('acp-server-') && f.endsWith('.log'))
+    const o = JSON.parse(text)
+    return o && typeof o === 'object' ? o : undefined
   } catch {
-    return []
+    return undefined
   }
 }
-const before = new Set(logs())
 
-/** The HTTP port in the log this agy wrote; agy names the log after its own pid. */
-const findPort = async () => {
-  const until = Date.now() + PORT_WAIT_MS
-  while (Date.now() < until) {
-    const fresh = logs().filter(f => !before.has(f))
-    const mine = fresh.filter(f => f.endsWith(`-${child.pid}.log`))
-    for (const f of mine.length ? mine : fresh) {
-      let text = ''
-      try {
-        text = fs.readFileSync(path.join(LOG_DIR, f), 'utf8')
-      } catch {}
-      const port = /listening on random port at (\d+) for HTTP\b/.exec(text)?.[1]
-      if (port) return port
-    }
-    await new Promise(r => setTimeout(r, 200))
-  }
-  throw new Error("agy's language server did not say which port it listens on")
-}
-
-const readQuota = async sessionId => {
-  const port = await findPort()
-  const r = await fetch(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' },
-    body: '{}',
+try {
+  const argv = launchArgv(command, ['usage', '--json'])
+  child = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false })
+  let out = ''
+  let err = ''
+  child.stdout.setEncoding('utf8').on('data', d => (out += d))
+  child.stderr.setEncoding('utf8').on('data', d => (err = (err + d).slice(-2000)))
+  child.on('error', e => fail(`could not start ${command}: ${e.message}`))
+  child.on('close', code => {
+    const answer = parse(out)
+    const quota = answer?.command?.data
+    if (Array.isArray(quota?.groups)) return done({ quota })
+    const said = (typeof answer?.error === 'string' && answer.error) || answer?.error?.message || err.trim().split(/\r?\n/)[0]
+    if (/unknown (sub)?command|unknown flag|flag provided but not defined/i.test(said || '')) return fail(TOO_OLD)
+    fail(said || (code ? `agy usage exited ${code}` : 'agy usage answered in a form agent-deck does not know'))
   })
-  const text = await r.text()
-  if (!r.ok) throw new Error(`the quota request failed (${r.status}): ${text.slice(0, 200)}`)
-  done({ sessionId, quota: JSON.parse(text) })
+} catch (e) {
+  fail(e.message)
 }
-
-const argv = launchArgv(command, ['acp'])
-child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false })
-child.on('error', e => fail(`could not start ${command}: ${e.message}`))
-child.on('close', code => fail(`${command} acp exited ${code} before answering`))
-let errText = ''
-child.stderr.on('data', d => (errText = (errText + d).slice(-2000)))
-const send = msg => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`)
-const open = () => send({ id: 3, method: 'session/new', params: { cwd: os.homedir(), mcpServers: [] } })
-let buf = ''
-child.stdout.on('data', d => {
-  buf += d
-  const lines = buf.split('\n')
-  buf = lines.pop() ?? ''
-  for (const line of lines) {
-    let msg
-    try {
-      msg = JSON.parse(line)
-    } catch {
-      continue
-    }
-    if (msg.id === 1) {
-      if (msg.error) return fail(msg.error.message ?? 'agy refused to start its ACP server')
-      if (savedSession) send({ id: 2, method: 'session/load', params: { sessionId: savedSession, cwd: os.homedir(), mcpServers: [] } })
-      else open()
-    } else if (msg.id === 2) {
-      // The saved session is gone (agy's history was cleared): open a new one.
-      if (msg.error) open()
-      else readQuota(savedSession).catch(e => fail(e.message))
-    } else if (msg.id === 3) {
-      if (msg.error) return fail(msg.error.message ?? 'agy could not open a session; sign in by running agy once')
-      readQuota(msg.result?.sessionId).catch(e => fail(e.message))
-    }
-  }
-})
-send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })

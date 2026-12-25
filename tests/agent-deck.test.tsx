@@ -35,7 +35,7 @@ import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
 import { cardMarkdown, cardOutcome, cardTally, clipMessage, currentStep, describeStep, firstSentence, latestThought, messageOf, outputParts, plainCommand, recentSteps, recordStep, shortPath, stripMarkdown } from '../hooks/harness'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
-import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
+import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, reconcileCardsIndex, cardsIndexEntryOf, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
 
 test('builds codex exec arguments for new and resumed runs', async () => {
@@ -1728,19 +1728,17 @@ test('the routing switch sits next to Settings in the main view', async ($, on) 
 })
 
 const AGY_QUOTA = {
-  response: {
-    groups: [
-      {
-        displayName: 'Gemini Models',
-        buckets: [
-          { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.9842, resetTime: '2026-11-27T13:51:35Z' },
-          { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9758, resetTime: '2026-11-20T18:51:35Z' },
-        ],
-      },
-      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTime: '2026-11-20T19:54:37Z' }] },
-      { displayName: 'Gemini 4 Argon', buckets: [{ bucketId: 'gemini-argon-wtu-weekly', window: 'weekly', remainingFraction: 0.5 }] },
-    ],
-  },
+  groups: [
+    {
+      name: 'Gemini Models',
+      buckets: [
+        { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9842, reset_time: '2026-11-27T13:51:35Z' },
+        { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9758, reset_time: '2026-11-20T18:51:35Z' },
+      ],
+    },
+    { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '2026-11-20T19:54:37Z' }] },
+    { name: 'Gemini 4 Argon', buckets: [{ id: 'gemini-argon-wtu-weekly', window: 'weekly', remaining_fraction: 0.5 }] },
+  ],
 }
 
 test("Antigravity's quota summary becomes used-percent meters per model group", () => {
@@ -1751,12 +1749,12 @@ test("Antigravity's quota summary becomes used-percent meters per model group", 
     { label: 'Gemini 4 Argon 7d', name: 'Gemini 4 Argon · Weekly limit', percent: 50, resetsAt: undefined, group: 'argon', span: '7d' },
   ])
   expect(agyLimits({})).toEqual([])
-  expect(agyLimits({ response: { groups: [{ displayName: 'X', buckets: [{ window: '5h' }] }] } })).toEqual([])
+  expect(agyLimits({ groups: [{ name: 'X', buckets: [{ window: '5h' }] }] })).toEqual([])
 })
 
-test('an Antigravity harness brings its usage meters into the pane, and keeps the quota session', async ($, on) => {
+test('an Antigravity harness brings its usage meters into the pane, and says why with Retry when a reading fails', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on, { harnesses: [fromPreset(PRESETS.find(p => p.id === 'antigravity')!)], 'codex-enabled': false, 'agy-quota-session': 'saved-1' })
+  mock.store(on, { harnesses: [fromPreset(PRESETS.find(p => p.id === 'antigravity')!)], 'codex-enabled': false })
   on('session.id', () => ({ value: 'sid-agy' }))
   on('session.cwd', () => ({ value: 'project' }))
   on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
@@ -1767,11 +1765,12 @@ test('an Antigravity harness brings its usage meters into the pane, and keeps th
   on('env.get', () => ({ value: undefined }))
   on('fs.list', () => ({ value: [] }))
   const quotaCalls: string[][] = []
+  let answer: unknown = { error: 'agy said no' }
   on('process.run', (_$, e) => {
     const argv = (e as { argv?: string[]; command?: string[] }).argv ?? (e as { command?: string[] }).command ?? []
     if (argv.some(a => a.endsWith('agy-quota.mjs'))) {
       quotaCalls.push(argv.slice(2))
-      return { value: { exitCode: 0, stdout: JSON.stringify({ sessionId: 'saved-2', quota: AGY_QUOTA }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -1784,7 +1783,14 @@ test('an Antigravity harness brings its usage meters into the pane, and keeps th
     props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
   })
   await ui.redraw()
-  expect(quotaCalls[0]).toEqual(['agy', 'saved-1'])
+  expect(quotaCalls[0]).toEqual(['agy'])
+  expect(await ui.find({ text: /^Antigravity$/ })).toBeDefined()
+  expect(await ui.find({ text: 'Live reading failed: agy said no' })).toBeDefined()
+  answer = { quota: AGY_QUOTA }
+  await ui.press({ key: 'lim-agy-retry' } as never)
+  await clock.settle()
+  await ui.redraw()
+  expect(await ui.find({ text: /Live reading failed/ })).toBeUndefined()
   expect(await ui.find({ text: /^Antigravity$/ })).toBeDefined()
   expect(await ui.find({ text: /Gemini · Weekly limit/ })).toBeDefined()
   // Basic, the default view, shows Gemini's windows only; the switch on Antigravity's title row shows more.
@@ -1793,9 +1799,13 @@ test('an Antigravity harness brings its usage meters into the pane, and keeps th
   await ui.redraw()
   expect(await ui.find({ text: /Gemini 4 Argon · Weekly limit/ })).toBeDefined()
   expect(await ui.find({ text: /Claude & GPT · 5-hour limit/ })).toBeUndefined()
-  // The next check reopens the session the last one reported.
+  // A later failure keeps the last reading and says so.
+  answer = { error: 'offline' }
   await clock.advance(10 * 60_000)
-  expect(quotaCalls.at(-1)).toEqual(['agy', 'saved-2'])
+  await ui.redraw()
+  expect(quotaCalls.length).toBe(3)
+  expect(await ui.find({ text: 'Live reading failed: offline' })).toBeDefined()
+  expect(await ui.find({ text: /Gemini · Weekly limit/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2678,7 +2688,7 @@ test('usage meters keep the same order (Claude, Antigravity, Codex, Copilot) in 
       }
     }
     if (argv.some(a => a.endsWith('agy-quota.mjs'))) {
-      return { value: { exitCode: 0, stdout: JSON.stringify({ sessionId: 's1', quota: AGY_QUOTA }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ quota: AGY_QUOTA }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv.some(a => a.endsWith('codex-limits.mjs'))) {
       codexLimitsArgv = [...argv]
@@ -3278,7 +3288,7 @@ test("Antigravity's view picks its windows by model family, and every provider s
   const old = ws.map(({ group: _g, span: _s, ...w }) => w)
   expect(names(agyWindows(old, 'all'))).toEqual(names(agyWindows(ws, 'all')))
   // The filter keys on agy's bucket ids, not on the group's display name.
-  const renamed = agyLimits({ response: { groups: [{ displayName: 'Flash models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5 }] }] } })
+  const renamed = agyLimits({ groups: [{ name: 'Flash models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.5 }] }] })
   expect(agyWindows(renamed).map(w => w.percent)).toEqual([50])
   const claude = [
     { label: '7d', percent: 10 },
@@ -3301,7 +3311,7 @@ test('the Antigravity view switch sits on its title row, persists, and sets the 
   on('process.run', (_$, e) => {
     const argv = (e as { argv?: string[] }).argv ?? []
     if (argv.some(a => a.endsWith('agy-quota.mjs'))) {
-      return { value: { exitCode: 0, stdout: JSON.stringify({ sessionId: 's1', quota: AGY_QUOTA }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ quota: AGY_QUOTA }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -7234,4 +7244,223 @@ test("a subagent's handed-in report is its result, and Show all adds what it wro
   await ui.redraw()
   expect((await ui.find({ type: 'Markdown' }))?.text).toMatch(/Looking around\.\s+Three callers/)
   await ui.unmount()
+})
+
+test('reconcileCardsIndex finds saved cards the index misses and drops entries whose cards are gone', () => {
+  const index = { a: { savedAt: 1, bytes: 10 }, gone: { savedAt: 1, bytes: 10 } }
+  expect(reconcileCardsIndex(index, ['harnesses', 'cards-index', 'cards:a', 'cards:lost', 'cards:me'], 'me')).toEqual({
+    index: { a: { savedAt: 1, bytes: 10 } },
+    unlisted: ['lost'],
+    hasOwn: true,
+  })
+  expect(cardsIndexEntryOf({ savedAt: 5, cards: [] })).toEqual({ savedAt: 5, bytes: 24 })
+  expect(cardsIndexEntryOf('broken').savedAt).toBe(0)
+})
+
+test('a store filled by cards the index lost is brought back under the limit, and the save succeeds', async ($, on) => {
+  const now = 50 * 86_400_000
+  mock.clock(on, { now })
+  const big = (sid: string, savedAt: number) => [`cards:${sid}`, { savedAt, cards: Array.from({ length: 40 }, (_, i) => sampleCard({ id: `${sid}-${i}`, output: 'a'.repeat(15_000) })) }] as const
+  const store = new Map<string, unknown>([
+    ['harnesses', []], ['codex-enabled', false], ['cards-index', {}],
+    ...Array.from({ length: 7 }, (_, i) => big(`lost-${i}`, now - (7 - i) * 60_000)),
+    big('expired', now - CARD_TTL_MS - 1),
+    ['cards:sid-full', { savedAt: now - 1000, cards: [sampleCard({ id: 'mine' })] }],
+  ])
+  const size = () => JSON.stringify(Object.fromEntries(store)).length
+  expect(size()).toBeGreaterThan(4_194_304)
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_$, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_$, e) => {
+    const next = JSON.stringify({ ...Object.fromEntries(store), [e.key]: e.value }).length
+    if (next > 4_194_304) return { deny: `the store would be ${next} characters, over the 4194304 limit` }
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    store.delete(e.key)
+    return { value: undefined }
+  })
+  const logs: string[] = []
+  on('ui.log', (_$, e) => {
+    logs.push(String((e as { text?: string }).text ?? e))
+    return { value: undefined } as never
+  })
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  quietSession(on, 'sid-full')
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+
+  expect(size()).toBeLessThan(1_600_000)
+  expect(store.has('cards:expired')).toBe(false)
+  expect(store.has('cards:lost-0')).toBe(false)
+  // The newest other sessions stay, and are listed again.
+  expect(store.has('cards:lost-6')).toBe(true)
+  expect(Object.keys(store.get('cards-index') as object).sort()).toEqual([...store.keys()].filter(k => k.startsWith('cards:')).map(k => k.slice(6)).sort())
+  expect((store.get('cards:sid-full') as { cards: AgentCard[] }).cards.map(c => c.id)).toEqual(['mine'])
+  expect(logs.filter(l => /could not save/.test(l))).toEqual([])
+})
+
+test('a store another session holds is tried again without a warning, unless it keeps failing', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  let isHeld = true
+  let saves = 0
+  on('store.keys', () => ({ value: [] }))
+  on('store.get', (_$, e) => ({ value: e.key === 'harnesses' ? [] : e.key === 'codex-enabled' ? false : undefined }))
+  on('store.set', (_$, e) => {
+    if (!e.key.startsWith('cards:')) return { value: undefined }
+    saves++
+    return isHeld ? { deny: 'Lock file is already being held' } : { value: undefined }
+  })
+  on('store.delete', () => ({ value: undefined }))
+  const logs: string[] = []
+  on('ui.log', (_$, e) => {
+    logs.push(String((e as { text?: string }).text ?? e))
+    return { value: undefined } as never
+  })
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a-lock' }))
+  quietSession(on, 'sid-lock')
+  const warnings = () => logs.filter(l => /could not save/.test(l)).length
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  await $.agent.spawn({
+    tool_use_id: 'tu-lock', prompt: 'p', description: 'd', subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' }, parentModel: 'claude-sonnet-5-5', background: true, fork: false,
+  })
+  await clock.advance(300)
+  expect(saves).toBe(1)
+  expect(warnings()).toBe(0)
+  await clock.advance(10_000)
+  expect(saves).toBe(2)
+  for (let i = 0; i < 5; i++) await clock.advance(10_000)
+  expect(warnings()).toBe(1)
+  // Five tries, then it waits for the next change instead of trying for ever.
+  expect(saves).toBe(5)
+  await clock.advance(60_000)
+  expect(saves).toBe(5)
+})
+
+test("this session's cards the index lost are deleted once its last card goes, and session.end waits for a save under way", async ($, on) => {
+  const now = 70 * 86_400_000
+  const clock = mock.clock(on, { now })
+  const theirs = sampleCard({ id: 'codex-th-gone', provider: 'codex', isExternal: true, threadId: 'th-gone', status: 'done' })
+  const store = new Map<string, unknown>([
+    ['harnesses', []], ['codex-enabled', true], ['cards-index', {}],
+    ['cards:sid-lost', { savedAt: now - 1000, cards: [theirs] }],
+  ])
+  let gate: Promise<void> | undefined
+  let hasLostIndex = false
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_$, e) => ({ value: e.key === 'cards-index' && hasLostIndex ? {} : store.get(e.key) }))
+  on('store.set', async (_$, e) => {
+    if (gate && e.key.startsWith('cards:')) await gate
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    store.delete(e.key)
+    return { value: undefined }
+  })
+  on('session.id', () => ({ value: 'sid-lost' }))
+  on('session.cwd', () => ({ value: 'project' }))
+  on('session.root', () => ({ value: 'project' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: 'sid-lost' }) as never)
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'test-home' : undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    hasLostIndex = true
+    yield { stream: 'stdout', text: JSON.stringify({ t: 'other', thread: 'th-gone' }) + '\n' } as never
+    return { value: { exitCode: 0 } } as never
+  })
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a-last' }))
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  await clock.advance(300)
+  expect(store.has('cards:sid-lost')).toBe(false)
+
+  let open = () => {}
+  gate = new Promise<void>(r => (open = r))
+  const spawned = $.agent.spawn({
+    tool_use_id: 'tu-last', prompt: 'p', description: 'd', subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' }, parentModel: 'claude-sonnet-5-5', background: true, fork: false,
+  })
+  await clock.advance(300)
+  let hasEnded = false
+  const ended = $.session.end({ reason: 'exit' } as never).then(() => (hasEnded = true))
+  await clock.settle()
+  expect(hasEnded).toBe(false)
+  open()
+  await ended
+  await spawned
+  expect((store.get('cards:sid-lost') as { cards: AgentCard[] }).cards.map(c => c.id)).toEqual(['a-last'])
+})
+
+test('drawing settings reads nothing that changes while agents work, so an open dropdown stays open', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  mock.store(on, { harnesses: [], 'codex-enabled': false })
+  const reads = new Set<string>()
+  const seeded: Record<string, unknown> = { harnessView: { mode: 'list' }, settingsInline: true }
+  on('state.get', (_$, e, next) => {
+    reads.add(e.key)
+    return e.key in seeded ? ({ value: { value: seeded[e.key], version: 1 } } as never) : next(e)
+  })
+  for (const requestId of ['agent-deck-settings', 'agent-deck']) {
+    for (const section of ['harnesses', 'routing', 'meters']) {
+      seeded.settingsSection = section
+      reads.clear()
+      const ui = await $.ui.mount({
+        plugin: 'agent-deck', surface: 'desktop', component: 'Pane', requestId, viewport: { columns: 80, rows: 40 },
+        props: { title: 'Agent Deck', isFocused: false, bodyColumns: 80, placement: 'docked' },
+      } as never)
+      expect(reads.has('settingsSection')).toBe(true)
+      expect(['agents', 'limits', 'tick', 'cache'].filter(k => reads.has(k))).toEqual([])
+      await ui.unmount()
+    }
+  }
+})
+
+test("cards saved from another session's runs leave the deck and the store; this session's and terminal ones stay", async ($, on) => {
+  const now = 60 * 86_400_000
+  const clock = mock.clock(on, { now })
+  const ext = (thread: string) => sampleCard({ id: `codex-${thread}`, provider: 'codex', isExternal: true, threadId: thread, title: thread, status: 'done', startedAt: now - 10_000, endedAt: now - 5_000 })
+  const store = memStore(on, {
+    harnesses: [],
+    'codex-enabled': true,
+    'cards:sid-own': { savedAt: now - 5_000, cards: [ext('th-theirs'), ext('th-terminal'), sampleCard({ id: 'codex-run-r1', provider: 'codex', runId: 'r1', threadId: 'th-mine', status: 'done' })] },
+  })
+  on('session.id', () => ({ value: 'sid-own' }))
+  on('session.cwd', () => ({ value: 'project' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('fs.list', () => ({ value: [] }))
+  on('session.root', () => ({ value: 'project' }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'test-home' : undefined }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    const events = ['th-theirs', 'th-mine', 'th-unknown'].map(thread => ({ t: 'other', thread }))
+    yield { stream: 'stdout', text: events.map(e => JSON.stringify(e)).join('\n') + '\n' } as never
+    return { value: { exitCode: 0 } } as never
+  })
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  await clock.advance(300)
+
+  expect((store.get('cards:sid-own') as { cards: AgentCard[] }).cards.map(c => c.id).sort()).toEqual(['codex-run-r1', 'codex-th-terminal'])
 })

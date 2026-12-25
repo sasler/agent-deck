@@ -238,8 +238,10 @@ export type Limits = {
   /** Copilot's monthly AI credits, read with `gh api copilot_internal/user`. */
   copilot?: LimitWindow[]
   copilotPlan?: string
-  /** Antigravity's weekly and 5-hour limits, per model group, from agy's own language server. */
+  /** Antigravity's weekly and 5-hour limits, per model group, from `agy usage`. */
   antigravity?: LimitWindow[]
+  /** Why the last Antigravity read failed; absent once one succeeds. */
+  antigravityError?: string
   /** When each provider's reading was taken, epoch ms; a rollout fallback uses the time of the rollout line. */
   readAt?: Partial<Record<MeterProvider, number>>
   /** Refresh was pressed and the readings are being taken again. */
@@ -310,6 +312,8 @@ declare module 'claude-code' {
     'agent-deck': {
       agents: AgentCard[]
       limits: Limits
+      /** Which optional providers have a usage reading; changes only when one gains or loses it. */
+      limitReadings: { copilot: boolean; antigravity: boolean }
       expanded: string[]
       /** Cards whose output shows in full, not just its last lines. */
       fullOutput: string[]

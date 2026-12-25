@@ -1570,3 +1570,154 @@ test('watcher finds old-date rollouts by file name even with a long first line, 
   assert.equal(events.filter(e => e.t === 'run').length, ids.length)
   assert.deepEqual(events.filter(e => e.t === 'msg').map(e => [e.f, e.text]), [[resumed, 'resumed today']])
 })
+
+test('watcher leaves out runs another session started, in any folder, and keeps this session\'s and unowned ones', async t => {
+  const watchScript = fileURLToPath(new URL('../bin/watch.mjs', import.meta.url))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-owner-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const now = new Date()
+  const day = path.join(root, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'))
+  const runsDir = path.join(root, 'runs')
+  fs.mkdirSync(day, { recursive: true })
+  const line = o => JSON.stringify({ timestamp: now.toISOString(), ...o }) + '\n'
+  const rollout = (id, cwd) =>
+    fs.writeFileSync(
+      path.join(day, `rollout-${id}.jsonl`),
+      line({ type: 'session_meta', payload: { id, cwd, timestamp: now.toISOString(), originator: 'codex_exec' } }) +
+        line({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm', content: [{ text: id }] } } }),
+    )
+  const run = (id, thread, sessionId) => {
+    fs.mkdirSync(path.join(runsDir, id), { recursive: true })
+    if (sessionId) fs.writeFileSync(path.join(runsDir, id, 'meta.json'), JSON.stringify({ id, sessionId }))
+    fs.writeFileSync(path.join(runsDir, id, 'events.jsonl'), JSON.stringify({ type: 'thread.started', thread_id: thread }) + '\n')
+  }
+  rollout('th-mine', 'D:\\elsewhere')
+  run('r-mine', 'th-mine', 'SID-me')
+  rollout('th-other-here', 'C:\\src\\proj')
+  run('r-other-here', 'th-other-here', 'sid-you')
+  rollout('th-other-away', 'D:\\elsewhere')
+  run('r-other-away', 'th-other-away', 'sid-you')
+  rollout('th-terminal', 'C:\\src\\proj')
+  // Both sessions ran this thread: it is this session's too.
+  rollout('th-both', 'D:\\elsewhere')
+  run('r-both-1', 'th-both', 'sid-you')
+  run('r-both-2', 'th-both', 'sid-me')
+  // Asked for with Show here.
+  const control = path.join(root, 'control.json')
+  fs.writeFileSync(control, JSON.stringify({ threads: ['th-shown'] }))
+  rollout('th-shown', 'D:\\elsewhere')
+  run('r-shown', 'th-shown', 'sid-you')
+  // Its rollout is there before its run folder.
+  rollout('th-late', 'C:\\src\\proj')
+  const scope = JSON.stringify({ roots: ['C:\\src\\proj'], ids: ['sid-me'], control })
+  const child = spawn(process.execPath, [watchScript, path.join(root, 'sessions'), runsDir, scope, String(Date.now() - 60_000)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell: false,
+  })
+  t.after(() => child.kill('SIGKILL'))
+  const events = []
+  let buf = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    buf += chunk
+    const lines = buf.split('\n')
+    buf = lines.pop() ?? ''
+    for (const l of lines) if (l.startsWith('{')) events.push(JSON.parse(l))
+  })
+  const until = async ok => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise(r => setTimeout(r, 100))
+  }
+  await until(() => events.some(e => e.t === 'msg' && e.f === 'th-late'))
+  run('r-late', 'th-late', 'sid-you')
+  await until(() => events.some(e => e.t === 'other' && e.thread === 'th-late'))
+  await new Promise(r => setTimeout(r, 1200))
+  fs.appendFileSync(path.join(day, 'rollout-th-late.jsonl'), line({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm2', content: [{ text: 'after' }] } } }))
+  await new Promise(r => setTimeout(r, 1500))
+  const messages = events.filter(e => e.t === 'msg').map(e => e.text)
+  assert.deepEqual([...new Set(messages)].sort(), ['th-both', 'th-late', 'th-mine', 'th-shown', 'th-terminal'])
+  assert.deepEqual(events.filter(e => e.t === 'other').map(e => e.thread).sort(), ['th-late', 'th-other-away', 'th-other-here'])
+  assert.deepEqual(events.filter(e => e.t === 'run').map(e => e.run).sort(), ['r-both-2', 'r-mine'])
+  assert.deepEqual(events.filter(e => e.t === 'foreign').map(e => e.f), [])
+})
+
+test('the Antigravity limits reader passes on what agy usage reports, or says why it could not', t => {
+  const script = fileURLToPath(new URL('../bin/agy-quota.mjs', import.meta.url))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-agy-usage-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const ask = body => {
+    const js = path.join(root, 'agy.mjs')
+    fs.writeFileSync(js, `#!/usr/bin/env node\n${body}`)
+    let command = js
+    if (process.platform === 'win32') {
+      command = path.join(root, 'agy.cmd')
+      fs.writeFileSync(command, '@"%_prog%" "%dp0%\\agy.mjs" %*\r\n')
+    } else fs.chmodSync(js, 0o755)
+    const r = spawnSync(process.execPath, [script, command], { encoding: 'utf8', timeout: 15_000 })
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const groups = [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.5 }] }]
+  assert.deepEqual(
+    ask(`if (process.argv.slice(2).join(' ') === 'usage --json') process.stdout.write(${JSON.stringify(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups } } }))})`),
+    { quota: { groups } },
+  )
+  assert.deepEqual(ask("process.stderr.write('Please sign in first\\nmore'); process.exitCode = 1"), { error: 'Please sign in first' })
+  assert.match(ask("process.stderr.write('unknown command usage'); process.exitCode = 1").error, /update it with agy update/)
+  assert.match(ask("process.stdout.write('{}')").error, /does not know/)
+})
+
+test("watcher waits for a run's record it can't read yet, and reads a thread from the start when it becomes this session's", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-watch-record-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const now = new Date()
+  const day = path.join(root, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'))
+  const runsDir = path.join(root, 'runs')
+  fs.mkdirSync(day, { recursive: true })
+  const line = o => JSON.stringify({ timestamp: now.toISOString(), ...o }) + '\n'
+  const rollout = id => {
+    const file = path.join(day, `rollout-${id}.jsonl`)
+    fs.writeFileSync(
+      file,
+      line({ type: 'session_meta', payload: { id, cwd: 'D:\\elsewhere', timestamp: now.toISOString() } }) +
+        line({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', id: 'm', content: [{ text: id }] } } }),
+    )
+    return fs.statSync(file).size
+  }
+  const run = (id, thread, meta) => {
+    fs.mkdirSync(path.join(runsDir, id), { recursive: true })
+    fs.writeFileSync(path.join(runsDir, id, 'meta.json'), meta)
+    fs.writeFileSync(path.join(runsDir, id, 'events.jsonl'), JSON.stringify({ type: 'thread.started', thread_id: thread }) + '\n')
+  }
+  rollout('th-half')
+  run('r-half', 'th-half', '{"sessionId":"sid-y')
+  const size = rollout('th-later')
+  run('r-later-1', 'th-later', JSON.stringify({ sessionId: 'sid-you' }))
+  const scope = JSON.stringify({ roots: ['C:\\src\\proj'], ids: ['sid-me'] })
+  const child = spawn(process.execPath, [watcher, path.join(root, 'sessions'), runsDir, scope, String(Date.now() - 60_000), JSON.stringify({ 'th-later': size })], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell: false,
+  })
+  t.after(() => child.kill('SIGKILL'))
+  const events = []
+  let buf = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    buf += chunk
+    const lines = buf.split('\n')
+    buf = lines.pop() ?? ''
+    for (const l of lines) if (l.startsWith('{')) events.push(JSON.parse(l))
+  })
+  const until = async ok => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise(r => setTimeout(r, 100))
+  }
+  await until(() => events.some(e => e.t === 'other' && e.thread === 'th-later'))
+  assert.equal(events.some(e => e.run === 'r-half' || e.thread === 'th-half'), false)
+  fs.writeFileSync(path.join(runsDir, 'r-half', 'meta.json'), JSON.stringify({ sessionId: 'sid-you' }))
+  run('r-later-2', 'th-later', JSON.stringify({ sessionId: 'sid-me' }))
+  await until(() => events.some(e => e.t === 'other' && e.thread === 'th-half') && events.some(e => e.t === 'msg'))
+  assert.deepEqual(events.filter(e => e.t === 'msg').map(e => e.text), ['th-later'])
+  assert.deepEqual(events.filter(e => e.t === 'other').map(e => e.thread).sort(), ['th-half', 'th-later'])
+  assert.deepEqual(events.filter(e => e.t === 'run').map(e => e.run), ['r-later-2'])
+})

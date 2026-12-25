@@ -8,7 +8,8 @@
 // imported thread id, or whose exec activity time falls inside a directory-scoped
 // claim window in the control file are tailed from the start (or a saved byte
 // offset); others only from their last 256 KB, and only their rate limits (plus one
-// 'foreign' notice if active after `since`) are reported.
+// 'foreign' notice if active after `since`) are reported. A run another session started
+// with the codex tool is never ours, even in our folder: its own session shows it.
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -73,6 +74,8 @@ let controlStamp = ''
 let extraRoots = []
 const extraThreads = new Set()
 const managedThreads = new Set()
+/** Threads of runs that other sessions started with the codex tool. */
+const othersThreads = new Set()
 /** @type {{ from: number, to: number, dirs: string[] }[]} */
 let claims = []
 
@@ -114,8 +117,21 @@ const reloadControl = () => {
     : []
 }
 
+/** Another session's run, unless this session runs the same thread too or asked to show it. */
+const isOthers = thread => othersThreads.has(thread) && !managedThreads.has(thread) && !extraThreads.has(thread)
+
+/** The run folder's own record of the session that started it: '' when it has none, undefined when it can't be read yet. */
+const runSession = id => {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(runsDir, id, 'meta.json'), 'utf8')).sessionId ?? '').toLowerCase()
+  } catch (err) {
+    return err?.code === 'ENOENT' ? '' : undefined
+  }
+}
+
 const isOurs = (cwd, activityTs = 0, isExec = false, thread = '') => {
   if (thread && (managedThreads.has(thread) || extraThreads.has(thread))) return true
+  if (isOthers(thread)) return false
   const c = norm(cwd)
   if (!c) return false
   for (const r of scope.roots) {
@@ -476,10 +492,13 @@ const tailFile = (file, stat) => {
     threadIndex.set(String(thread).toLowerCase(), file)
     if (matched && resumeAt === 0) {
       emit({ f: thread, ts: metaTs, t: 'meta', cwd, file })
-    } else if (!matched && activityTs >= since) {
+    } else if (!matched && !isOthers(thread) && activityTs >= since) {
       state.foreignEmitted = true
       emit({ t: 'foreign', f: thread, ts: activityTs, cwd })
     }
+  } else if (state.matched && isOthers(state.thread)) {
+    // Its rollout showed up before its run folder said whose it is.
+    state.matched = false
   } else if (!state.matched) {
     if (stat.size > state.offset) {
       readChunks(file, stat, state)
@@ -487,7 +506,7 @@ const tailFile = (file, stat) => {
     }
     if (isOurs(state.cwd, state.activityTs, state.isExec, state.thread)) {
       promoteToMatched(file, stat, state)
-    } else if (!state.foreignEmitted && state.activityTs >= since) {
+    } else if (!state.foreignEmitted && !isOthers(state.thread) && state.activityTs >= since) {
       state.foreignEmitted = true
       emit({ t: 'foreign', f: state.thread, ts: state.activityTs, cwd: state.cwd })
     }
@@ -512,10 +531,16 @@ const scanRuns = () => {
     try {
       const first = readHead(eventsFile, 4096).split('\n')[0]
       const o = JSON.parse(first)
-      if (o?.type === 'thread.started' && o.thread_id) {
+      const owner = o?.type === 'thread.started' && o.thread_id ? runSession(id) : undefined
+      if (owner !== undefined) {
         runs.set(id, o.thread_id)
-        managedThreads.add(o.thread_id)
-        events.push({ t: 'run', run: id, thread: o.thread_id })
+        if (scope.ids.length && owner && !scope.ids.includes(owner)) {
+          othersThreads.add(o.thread_id)
+          events.push({ t: 'other', thread: o.thread_id })
+        } else {
+          managedThreads.add(o.thread_id)
+          events.push({ t: 'run', run: id, thread: o.thread_id })
+        }
         runMisses.delete(id)
         found = true
       }
@@ -569,7 +594,14 @@ const tick = () => {
       tailFile(file, stat)
     } catch {}
   }
-  for (const ev of runEvents) emit(ev)
+  for (const ev of runEvents) {
+    if (ev.t === 'other') {
+      if (!isOthers(ev.thread)) continue
+      // Its card goes, and what it held with it: should the thread become ours later, it is read from the start.
+      delete initialOffsets[ev.thread]
+    }
+    emit(ev)
+  }
 }
 
 // Seed the limit bars from the newest reading on the machine, whatever its age; ts is when Codex wrote it.
