@@ -65,7 +65,10 @@ import {
   loadSessionCards,
   loadSingleSessionCards,
   migrateLegacyCards,
+  cardsIndexEntryOf,
+  isStoreBusy,
   parseCardsIndex,
+  reconcileCardsIndex,
   parseRunPid,
   planCardsSave,
   resolveRun,
@@ -184,6 +187,8 @@ const taskEditAtom = atom({ plugin: 'agent-deck', key: 'taskEdit' } as const, NO
 const routeTypingAtom = atom({ plugin: 'agent-deck', key: 'routeTyping' } as const, [] as string[])
 const modelPickerAtom = atom({ plugin: 'agent-deck', key: 'modelPicker' } as const, {} as Record<string, { group?: string[]; filter?: string }>)
 const foundAtom = atom({ plugin: 'agent-deck', key: 'found' } as const, {} as Record<string, boolean>)
+/** Which optional providers have a reading: settings read this, not `limits`, whose every new reading would redraw them. */
+const limitReadingsAtom = atom({ plugin: 'agent-deck', key: 'limitReadings' } as const, { copilot: false, antigravity: false })
 const codexAtom = atom({ plugin: 'agent-deck', key: 'codexEnabled' } as const, false)
 const codexBinAtom = atom({ plugin: 'agent-deck', key: 'codexBin' } as const, {} as CodexBin)
 export const harnessVersionsAtom = atom({ plugin: 'agent-deck', key: 'harnessVersions' } as const, { results: {} } as HarnessVersions)
@@ -483,6 +488,48 @@ let isSavingCards = false
 let hasPendingCardSave = false
 let cardSavePromise: Promise<void> | undefined
 let hasLoggedCardSaveError = false
+/** While agents only write output, their cards are saved this often: every save rewrites the store file all sessions share. */
+const CARD_SAVE_EVERY_MS = 10_000
+/** Saves that fail in a row on a busy store before it is worth a warning. */
+const BUSY_SAVES_BEFORE_WARNING = 5
+let busySaves = 0
+let lastCardSaveAt = 0
+let lastSavedShape = ''
+let cardSaveTimer: { cancel: () => void } | undefined
+
+/** What must reach the store at once: which cards there are, and how each one stands. */
+const cardsShape = () => `${sessionId}|${[...cards.values()].map(c => `${c.id}:${c.status}`).join(',')}`
+
+/** Saves now when a card was added, finished or went; otherwise at most every CARD_SAVE_EVERY_MS. */
+const saveCardsSoon = async ($: $T, isNow = false): Promise<void> => {
+  const now = await $.clock.now()
+  const wait = lastCardSaveAt + CARD_SAVE_EVERY_MS - now
+  if (!isNow && wait > 0 && cardsShape() === lastSavedShape) {
+    cardSaveTimer ??= $.clock.after(wait, () => {
+      cardSaveTimer = undefined
+      void saveCardsSoon($, true).catch(() => undefined)
+    })
+    return
+  }
+  cardSaveTimer?.cancel()
+  cardSaveTimer = undefined
+  lastCardSaveAt = now
+  lastSavedShape = cardsShape()
+  await saveCards($)
+}
+
+/** The index as the store really stands, with the cards other sessions saved but it doesn't list. */
+const readCardsIndex = async ($: $T, sid: string) => {
+  const stored = await $.store.get(KEY_CARDS_INDEX)
+  const keys = await $.store.keys().catch(() => undefined)
+  if (!Array.isArray(keys)) return { index: parseCardsIndex(stored), hasUnlisted: false }
+  const { index, unlisted } = reconcileCardsIndex(stored, keys, sid)
+  for (const other of unlisted) {
+    const saved = await $.store.get(cardsKey(other))
+    if (saved !== undefined) index[other] = cardsIndexEntryOf(saved)
+  }
+  return { index, hasUnlisted: unlisted.length > 0 }
+}
 
 const saveCards = ($: $T): Promise<void> => {
   hasPendingCardSave = true
@@ -497,25 +544,33 @@ const saveCards = ($: $T): Promise<void> => {
         const list = [...cards.values()].slice(-MAX_CARDS)
         const now = await $.clock.now()
         try {
-          const prevIndex = parseCardsIndex(await $.store.get(KEY_CARDS_INDEX))
+          const { index: prevIndex, hasUnlisted } = await readCardsIndex($, sid)
           const hadSession = sid in prevIndex
           const { entry, index, prune } = planCardsSave(prevIndex, sid, list, now, {
             maxCards: MAX_CARDS,
             maxOutput: MAX_OUTPUT,
             maxBytes: CARD_MAX_BYTES,
           })
-          if (list.length === 0 && !hadSession && prune.length === 0) continue
-          if (entry) await $.store.set(cardsKey(sid), entry)
-          else if (hadSession) await $.store.delete(cardsKey(sid))
+          if (list.length === 0 && !hadSession && prune.length === 0 && !hasUnlisted) continue
+          // Old cards go first: a store near its limit takes the new ones only then.
           for (const oldSid of prune) {
             await $.store.delete(cardsKey(oldSid)).catch(() => undefined)
           }
+          if (entry) await $.store.set(cardsKey(sid), entry)
+          else if (hadSession) await $.store.delete(cardsKey(sid))
           await $.store.set(KEY_CARDS_INDEX, index)
-          hasLoggedCardSaveError = false
+          busySaves = 0
         } catch (err) {
-          if (!hasLoggedCardSaveError) {
+          const message = String((err as Error)?.message ?? err)
+          busySaves = isStoreBusy(message) ? busySaves + 1 : 0
+          // The next change, or this timer, saves again.
+          cardSaveTimer ??= $.clock.after(CARD_SAVE_EVERY_MS, () => {
+            cardSaveTimer = undefined
+            void saveCardsSoon($, true).catch(() => undefined)
+          })
+          if (!hasLoggedCardSaveError && (busySaves === 0 || busySaves >= BUSY_SAVES_BEFORE_WARNING)) {
             hasLoggedCardSaveError = true
-            $.ui.log(`agent-deck: could not save session cards: ${String((err as Error)?.message ?? err).slice(0, 120)}`)
+            $.ui.log(`agent-deck: could not save session cards: ${message.slice(0, 120)}`)
           }
         }
       }
@@ -528,7 +583,7 @@ const saveCards = ($: $T): Promise<void> => {
   return run
 }
 
-const persist = async ($: $T) => {
+const persist = async ($: $T, isNow = false) => {
   if (flushPending) {
     flushTimer?.cancel()
     flushTimer = undefined
@@ -536,7 +591,7 @@ const persist = async ($: $T) => {
   }
   const list = [...cards.values()].slice(-MAX_CARDS)
   await update($, agents, () => list)
-  if (sessionId) await saveCards($).catch(() => undefined)
+  if (sessionId) await saveCardsSoon($, isNow).catch(() => undefined)
 }
 
 const schedule = ($: $T) => {
@@ -570,10 +625,18 @@ const reviveClaudeCard = ($: $T, card: AgentCard) => {
   }
 }
 
+const syncLimitReadings = async ($: $T, lim: Limits) => {
+  const has = { copilot: (lim.copilot ?? []).length > 0, antigravity: (lim.antigravity ?? []).length > 0 }
+  const shown = await read($, limitReadingsAtom)
+  // Written only on a change: every write redraws settings, and a redraw closes an open dropdown.
+  if (shown.copilot !== has.copilot || shown.antigravity !== has.antigravity) await update($, limitReadingsAtom, () => has)
+}
+
 const setLimits = async ($: $T, fn: (l: Limits) => Limits) => {
   const next = await update($, limits, fn)
   const resolved = next ?? (await read($, limits))
   $.ui.status(statusText(resolved))
+  await syncLimitReadings($, resolved).catch(() => undefined)
   await syncFallbacks($, resolved).catch(() => undefined)
 }
 
@@ -678,6 +741,8 @@ export type WatchEvent =
   | { t: 'hello' }
   | { t: 'limits'; ts: number; limits: WatchLimits; source?: CodexLimitSource }
   | { t: 'run'; run: string; thread: string }
+  /** A run another session started with the codex tool. */
+  | { t: 'other'; thread: string }
   | { t: 'foreign'; f: string; ts: number; cwd: string }
   | { t: 'meta'; f: string; ts: number; cwd: string; off?: number }
   | { t: 'ctx'; f: string; ts: number; model?: string; effort?: string; off?: number }
@@ -734,6 +799,17 @@ const adoptThread = ($: $T, runId: string, thread: string) => {
   }
   threadToCard.set(thread, runCard.id)
   void update($, foreignCodexAtom, list => (list.some(x => x.thread === thread) ? list.filter(x => x.thread !== thread) : list))
+  schedule($)
+}
+
+/** Takes another session's run off this deck: a card an older version saved, or one drawn before its run folder was read. */
+const dropOthersRun = async ($: $T, thread: string) => {
+  const foreign = await read($, foreignCodexAtom)
+  if (foreign.some(x => x.thread === thread)) await update($, foreignCodexAtom, list => list.filter(x => x.thread !== thread))
+  const card = cards.get(threadToCard.get(thread) ?? `codex-${thread}`)
+  if (!card?.isExternal || card.runId) return
+  cards.delete(card.id)
+  threadToCard.delete(thread)
   schedule($)
 }
 
@@ -808,6 +884,10 @@ export const applyWatchEvent = async ($: $T, ev: WatchEvent) => {
   }
   if (ev.t === 'run') {
     adoptThread($, ev.run, ev.thread)
+    return
+  }
+  if (ev.t === 'other') {
+    await dropOthersRun($, ev.thread)
     return
   }
   if (ev.t === 'foreign') {
@@ -3749,8 +3829,8 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   // Mobile draws no Select or Input yet: it keeps the buttons.
   const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
   const Input = e.surface !== 'mobile' && 'Input' in ui ? ui.Input : undefined
-  const list = await read($, agents)
-  const lim = await read($, limits)
+  // Never `agents`, `limits` or `tick` here: they change while agents work, and each redraw closes an open dropdown.
+  const hasReading = await read($, limitReadingsAtom)
   const view = await read($, viewAtom)
   const rawSection = await read($, settingsSectionAtom)
   // An old settingsSection: 'codex' left in session state falls back to Harnesses.
@@ -3768,7 +3848,6 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const taskEdit = await read($, taskEditAtom)
   const routeTyping = await read($, routeTypingAtom)
   const modelPicker = await read($, modelPickerAtom)
-  const { hasReading } = meterReadings(list, hs, lim, isCodexOn)
   const cols = Math.max(24, e.props.bodyColumns || e.viewport?.columns || 60)
   // A field's least width: it wraps to the next line below that, and never asks for more than a card holds.
   const fieldMin = (n: number) => Math.max(8, Math.min(n, cols - 6))
@@ -5247,13 +5326,14 @@ export const register: Register = on => {
     await loadHarnessRuns($)
     void pruneOldRuns($).catch(() => undefined)
     if (anyRunning()) startTicking($)
-    await persist($)
+    await persist($, true)
     if (codexOn) await startCodexWatcher($)
     if (!isSameProcess) await update($, foreignCodexAtom, () => [])
     lastFallbackState.clear()
     await syncFallbacks($, undefined, { silent: true }).catch(() => undefined)
     // A reload can cut a refresh or update short: the limits outlive it, in-flight runs don't.
     await update($, limits, l => (l.isRefreshing ? { ...l, isRefreshing: false } : l))
+    await syncLimitReadings($, await read($, limits)).catch(() => undefined)
     if (inFlightUpdates.size === 0) {
       await update($, harnessUpdatesAtom, cur => {
         const entries = Object.entries(cur)
@@ -5279,7 +5359,9 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    if (flushPending) await persist($)
+    if (flushPending || cardSaveTimer) await persist($, true)
+    cardSaveTimer?.cancel()
+    cardSaveTimer = undefined
     await releaseUnsentClaims($).catch(() => undefined)
     stopWatcher()
     cacheTicker?.cancel()
@@ -5719,6 +5801,10 @@ export const register: Register = on => {
     // Mobile draws no Select yet: it keeps the buttons. Client exists on terminal and desktop only.
     const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
     const Client = (e.surface === 'terminal' || e.surface === 'desktop') && 'Client' in ui ? ui.Client : undefined
+    const view = await read($, viewAtom)
+    // Where settings could not open a pane of their own, this pane draws them until Done. Before the
+    // reads below, so running agents don't redraw settings.
+    if (view.mode !== 'cards' && (await read($, settingsInlineAtom))) return renderSettings($, e, true)
     const list = await read($, agents)
     const lim = await read($, limits)
     const cache = await read($, cacheAtom)
@@ -5727,14 +5813,11 @@ export const register: Register = on => {
     const detailed = new Set(await read($, detailsAtom))
     const n = await read($, tick)
     const now = await $.clock.now()
-    const view = await read($, viewAtom)
     const hs = await read($, harnessesAtom)
     const isCodexOn = await read($, codexAtom)
     const meters = await read($, metersAtom)
     const routingState = await read($, routingAtom)
     const foreignCodex = await read($, foreignCodexAtom)
-    // Where settings could not open a pane of their own, this pane draws them until Done.
-    if (view.mode !== 'cards' && (await read($, settingsInlineAtom))) return renderSettings($, e, true)
     // Surfaces that draw SVG get thick bars; the terminal keeps its text meters.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
     // The body's own width: the viewport is the whole window, wider than a docked pane.

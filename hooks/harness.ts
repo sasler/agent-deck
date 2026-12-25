@@ -2168,6 +2168,30 @@ export const parseCardsIndex = (stored: unknown): CardsIndex => {
 }
 
 /**
+ * Squares the index with the `cards:<sessionId>` keys really in the store. Sessions that save at the
+ * same moment can overwrite each other's index entry, and cards the index doesn't list would never
+ * be pruned. Returns the index without entries whose cards are gone, and the session ids it misses.
+ */
+export const reconcileCardsIndex = (indexStored: unknown, keys: readonly string[], sessionId: string): { index: CardsIndex; unlisted: string[] } => {
+  const prev = parseCardsIndex(indexStored)
+  const stored = new Set(keys.filter(k => k.startsWith(CARDS_KEY_PREFIX)).map(k => k.slice(CARDS_KEY_PREFIX.length)))
+  return {
+    index: Object.fromEntries(Object.entries(prev).filter(([sid]) => stored.has(sid))),
+    unlisted: [...stored].filter(sid => sid !== sessionId && !(sid in prev)),
+  }
+}
+
+/** The index entry for saved cards the index misses; one that can't be read counts as expired, so it is pruned. */
+export const cardsIndexEntryOf = (stored: unknown): CardsIndexEntry => {
+  const o = obj(stored)
+  const isReadable = typeof o.savedAt === 'number' && Number.isFinite(o.savedAt) && Array.isArray(o.cards)
+  return { savedAt: isReadable ? (o.savedAt as number) : 0, bytes: jsonBytes(stored ?? null) }
+}
+
+/** Another session held the store's lock: the next save usually gets through. */
+export const isStoreBusy = (message: string): boolean => /lock/i.test(message)
+
+/**
  * Plans a per-session card save: trims this session's entry, prunes expired sessions and
  * oldest other sessions until the indexed total fits within `maxBytes`, and returns the
  * entry to write to `cards:<sessionId>`, the updated `cards-index`, and session ids to delete.

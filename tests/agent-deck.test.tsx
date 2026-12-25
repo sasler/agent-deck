@@ -35,7 +35,7 @@ import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
 import { cardMarkdown, cardOutcome, cardTally, clipMessage, currentStep, describeStep, firstSentence, latestThought, messageOf, outputParts, plainCommand, recentSteps, recordStep, shortPath, stripMarkdown } from '../hooks/harness'
 import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
 import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
-import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
+import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, reconcileCardsIndex, cardsIndexEntryOf, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
 
 test('builds codex exec arguments for new and resumed runs', async () => {
@@ -7234,4 +7234,160 @@ test("a subagent's handed-in report is its result, and Show all adds what it wro
   await ui.redraw()
   expect((await ui.find({ type: 'Markdown' }))?.text).toMatch(/Looking around\.\s+Three callers/)
   await ui.unmount()
+})
+
+test('reconcileCardsIndex finds saved cards the index misses and drops entries whose cards are gone', () => {
+  const index = { a: { savedAt: 1, bytes: 10 }, gone: { savedAt: 1, bytes: 10 } }
+  expect(reconcileCardsIndex(index, ['harnesses', 'cards-index', 'cards:a', 'cards:lost', 'cards:me'], 'me')).toEqual({
+    index: { a: { savedAt: 1, bytes: 10 } },
+    unlisted: ['lost'],
+  })
+  expect(cardsIndexEntryOf({ savedAt: 5, cards: [] })).toEqual({ savedAt: 5, bytes: 24 })
+  expect(cardsIndexEntryOf('broken').savedAt).toBe(0)
+})
+
+test('a store filled by cards the index lost is brought back under the limit, and the save succeeds', async ($, on) => {
+  const now = 50 * 86_400_000
+  mock.clock(on, { now })
+  const big = (sid: string, savedAt: number) => [`cards:${sid}`, { savedAt, cards: Array.from({ length: 40 }, (_, i) => sampleCard({ id: `${sid}-${i}`, output: 'a'.repeat(15_000) })) }] as const
+  const store = new Map<string, unknown>([
+    ['harnesses', []], ['codex-enabled', false], ['cards-index', {}],
+    ...Array.from({ length: 7 }, (_, i) => big(`lost-${i}`, now - (7 - i) * 60_000)),
+    big('expired', now - CARD_TTL_MS - 1),
+    ['cards:sid-full', { savedAt: now - 1000, cards: [sampleCard({ id: 'mine' })] }],
+  ])
+  const size = () => JSON.stringify(Object.fromEntries(store)).length
+  expect(size()).toBeGreaterThan(4_194_304)
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_$, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_$, e) => {
+    const next = JSON.stringify({ ...Object.fromEntries(store), [e.key]: e.value }).length
+    if (next > 4_194_304) return { deny: `the store would be ${next} characters, over the 4194304 limit` }
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    store.delete(e.key)
+    return { value: undefined }
+  })
+  const logs: string[] = []
+  on('ui.log', (_$, e) => {
+    logs.push(String((e as { text?: string }).text ?? e))
+    return { value: undefined } as never
+  })
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  quietSession(on, 'sid-full')
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+
+  expect(size()).toBeLessThan(1_600_000)
+  expect(store.has('cards:expired')).toBe(false)
+  expect(store.has('cards:lost-0')).toBe(false)
+  // The newest other sessions stay, and are listed again.
+  expect(store.has('cards:lost-6')).toBe(true)
+  expect(Object.keys(store.get('cards-index') as object).sort()).toEqual([...store.keys()].filter(k => k.startsWith('cards:')).map(k => k.slice(6)).sort())
+  expect((store.get('cards:sid-full') as { cards: AgentCard[] }).cards.map(c => c.id)).toEqual(['mine'])
+  expect(logs.filter(l => /could not save/.test(l))).toEqual([])
+})
+
+test('a store another session holds is tried again without a warning, unless it keeps failing', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  let isHeld = true
+  let saves = 0
+  on('store.keys', () => ({ value: [] }))
+  on('store.get', (_$, e) => ({ value: e.key === 'harnesses' ? [] : e.key === 'codex-enabled' ? false : undefined }))
+  on('store.set', (_$, e) => {
+    if (!e.key.startsWith('cards:')) return { value: undefined }
+    saves++
+    return isHeld ? { deny: 'Lock file is already being held' } : { value: undefined }
+  })
+  on('store.delete', () => ({ value: undefined }))
+  const logs: string[] = []
+  on('ui.log', (_$, e) => {
+    logs.push(String((e as { text?: string }).text ?? e))
+    return { value: undefined } as never
+  })
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a-lock' }))
+  quietSession(on, 'sid-lock')
+  const warnings = () => logs.filter(l => /could not save/.test(l)).length
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  await $.agent.spawn({
+    tool_use_id: 'tu-lock', prompt: 'p', description: 'd', subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' }, parentModel: 'claude-sonnet-5-5', background: true, fork: false,
+  })
+  await clock.advance(300)
+  expect(saves).toBe(1)
+  expect(warnings()).toBe(0)
+  await clock.advance(10_000)
+  expect(saves).toBe(2)
+  for (let i = 0; i < 5; i++) await clock.advance(10_000)
+  expect(warnings()).toBe(1)
+  isHeld = false
+  await clock.advance(10_000)
+  const settled = saves
+  await clock.advance(30_000)
+  expect(saves).toBe(settled)
+})
+
+test('drawing settings reads nothing that changes while agents work, so an open dropdown stays open', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  mock.store(on, { harnesses: [], 'codex-enabled': false })
+  const reads = new Set<string>()
+  const seeded: Record<string, unknown> = { harnessView: { mode: 'list' }, settingsInline: true }
+  on('state.get', (_$, e, next) => {
+    reads.add(e.key)
+    return e.key in seeded ? ({ value: { value: seeded[e.key], version: 1 } } as never) : next(e)
+  })
+  for (const requestId of ['agent-deck-settings', 'agent-deck']) {
+    for (const section of ['harnesses', 'routing', 'meters']) {
+      seeded.settingsSection = section
+      reads.clear()
+      const ui = await $.ui.mount({
+        plugin: 'agent-deck', surface: 'desktop', component: 'Pane', requestId, viewport: { columns: 80, rows: 40 },
+        props: { title: 'Agent Deck', isFocused: false, bodyColumns: 80, placement: 'docked' },
+      } as never)
+      expect(reads.has('settingsSection')).toBe(true)
+      expect(['agents', 'limits', 'tick', 'cache'].filter(k => reads.has(k))).toEqual([])
+      await ui.unmount()
+    }
+  }
+})
+
+test("cards saved from another session's runs leave the deck and the store; this session's and terminal ones stay", async ($, on) => {
+  const now = 60 * 86_400_000
+  const clock = mock.clock(on, { now })
+  const ext = (thread: string) => sampleCard({ id: `codex-${thread}`, provider: 'codex', isExternal: true, threadId: thread, title: thread, status: 'done', startedAt: now - 10_000, endedAt: now - 5_000 })
+  const store = memStore(on, {
+    harnesses: [],
+    'codex-enabled': true,
+    'cards:sid-own': { savedAt: now - 5_000, cards: [ext('th-theirs'), ext('th-terminal'), sampleCard({ id: 'codex-run-r1', provider: 'codex', runId: 'r1', threadId: 'th-mine', status: 'done' })] },
+  })
+  on('session.id', () => ({ value: 'sid-own' }))
+  on('session.cwd', () => ({ value: 'project' }))
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('fs.list', () => ({ value: [] }))
+  on('session.root', () => ({ value: 'project' }))
+  on('ui.open', () => ({ value: undefined }) as never)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'test-home' : undefined }))
+  on('fs.read', () => ({ deny: 'not found' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.spawn', async function* () {
+    const events = ['th-theirs', 'th-mine', 'th-unknown'].map(thread => ({ t: 'other', thread }))
+    yield { stream: 'stdout', text: events.map(e => JSON.stringify(e)).join('\n') + '\n' } as never
+    return { value: { exitCode: 0 } } as never
+  })
+
+  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
+  await clock.advance(300)
+
+  expect((store.get('cards:sid-own') as { cards: AgentCard[] }).cards.map(c => c.id).sort()).toEqual(['codex-run-r1', 'codex-th-terminal'])
 })

@@ -310,6 +310,8 @@ declare module 'claude-code' {
     'agent-deck': {
       agents: AgentCard[]
       limits: Limits
+      /** Which optional providers have a usage reading; changes only when one gains or loses it. */
+      limitReadings: { copilot: boolean; antigravity: boolean }
       expanded: string[]
       /** Cards whose output shows in full, not just its last lines. */
       fullOutput: string[]
