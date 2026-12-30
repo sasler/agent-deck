@@ -247,9 +247,6 @@ export const SUBAGENT_MODELS: HarnessModel[] = CLAUDE_MODELS.filter(m => m.name)
   .map(m => ({ id: m.name!.split(' ')[0]!.toLowerCase(), name: m.name }))
   .filter((m, i, all) => all.findIndex(x => x.id === m.id) === i)
 
-/** One model as a picker offers it: its display name as the label; its id and note, where they add something, as the detail. */
-export type RouteModelChoice = { value: string; label: string; detail?: string }
-
 /** Maximum options a Select control accepts in the engine (1 to 64). */
 export const MAX_SELECT_OPTIONS = 64
 
@@ -703,12 +700,6 @@ export const pickerLevels = (models: readonly HarnessModel[], opts: PickerLevels
     matchCount: matched.length,
     narrowHint,
   }
-}
-
-const routeChoice = (m: HarnessModel): RouteModelChoice => {
-  const label = m.name || m.id
-  const detail = [label !== m.id ? m.id : '', m.note ?? ''].filter(Boolean).join(' · ')
-  return detail ? { value: m.id, label, detail } : { value: m.id, label }
 }
 
 /** What bin/models.mjs is asked to do; the env and provider can hold a key, so it goes through a file it deletes. */
