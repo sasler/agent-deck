@@ -118,14 +118,23 @@ export type RatingsState = Ratings & {
 export type LimitState = { provider: MeterProvider; level: 'low' | 'usedUp'; window: LimitWindow }
 export type LimitStates = Record<string, LimitState>
 
-/** The delegation settings tab's own view state. */
 /** The settings' view of the usage record. */
 export type UsageRecordState = { isOn: boolean; dir?: string; isConfirming?: boolean; error?: string }
 
+/** The delegation settings tab's own view state: what is open. */
 export type DelegationUi = {
   /** The model whose note, score and match show: "source|model". */
   open?: string
+  /** Whether that model's list of matches shows. */
+  isMatching?: boolean
+  /** The source whose billing and highest effort show. */
+  more?: string
+  /** The source whose long list of models to add shows. */
+  adding?: string
+  /** Whether the field for a first or a new Artificial Analysis key shows. */
   isReplacingKey?: boolean
+  /** Whether the note and the limits message show in full. */
+  isToldOpen?: boolean
 }
 
 /** An unmatched Codex rollout started outside this session's known roots. */

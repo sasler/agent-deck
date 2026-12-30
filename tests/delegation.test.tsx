@@ -28,6 +28,7 @@ import {
   standingKeys,
   type Ctx,
 } from '../hooks/delegation'
+import { priorityAt, priorityLayout, priorityStopAt } from '../hooks/cache'
 import { PRESETS, fromPreset } from '../hooks/harness'
 import type { Delegation, Harness, LimitStates, Limits, RatingRow } from '../types'
 
@@ -364,6 +365,13 @@ const settingsTab = async ($: TestEngine, surface: 'desktop' | 'mobile' = 'deskt
   await ui.redraw()
   return ui
 }
+type Slider = { key: (e: { key: string; in: string }) => Promise<void>; pointer: (e: { type: 'down' | 'move' | 'up'; x: number; y: number; button: 'left'; in: string }) => Promise<void>; resize: (e: { columns: number; rows: number; in: string }) => Promise<unknown>; redraw: () => Promise<unknown> }
+const SLIDER = 'd-priority-slider'
+/** Presses a key in the cost-or-intelligence slider, which only the terminal and the desktop app draw. */
+const key = async (ui: unknown, name: string) => {
+  await (ui as Slider).key({ key: name, in: SLIDER })
+  await (ui as Slider).redraw()
+}
 const RATINGS_FILE = 'C:/fake-home/.claude/agent-deck/ratings.json'
 
 test('the note goes with the first prompt, again after a compaction, and an off note follows; the old routing key goes', async ($, on) => {
@@ -444,6 +452,9 @@ test('Refresh keeps old figures when a source fails, and the AA key reaches only
   const s = session(on, { harnesses: [], 'codex-enabled': false }, { files: new Map([[RATINGS_FILE, old]]) })
   await start($)
   const ui = await settingsTab($)
+  expect(await ui.find({ key: 'd-key' })).toBeUndefined()
+  await ui.press({ key: 'd-key-add' } as never)
+  await ui.redraw()
   await ui.input({ key: 'd-key', text: 'secret-key-123', kind: 'submit' } as never)
   await ui.redraw()
   expect(s.store.get('ratings-key')).toBe('secret-key-123')
@@ -466,6 +477,8 @@ test('Refresh keeps old figures when a source fails, and the AA key reaches only
   await command($, 'delegation on')
   const status = await command($, 'delegation status')
   await ui.redraw()
+  await ui.press({ key: 'd-told-toggle' } as never)
+  await ui.redraw()
   const told = JSON.stringify(await ui.findAll({}))
   expect([s.atoms.join(), s.written.join(), s.toasts.join(), status, told].join()).not.toContain('secret-key-123')
   await ui.press({ key: 'd-key-remove' } as never)
@@ -485,18 +498,28 @@ test('the Delegation tab changes every setting', async ($, on) => {
     await ui.press({ key } as never)
     await ui.redraw()
   }
-  for (const key of ['d-toggle', 'd-priority-4', 'd-low-90', 'd-effort-xhigh', 'd-bill-antigravity-api']) await press(key)
+  await press('d-toggle')
+  await key(ui, 'right')
+  await press('d-low-90')
+  await ui.select({ key: 'd-effort', value: 'xhigh' })
+  await ui.redraw()
+  // Billing and a source's own effort wait behind Options.
+  expect(await ui.find({ key: 'd-bill-antigravity-api' })).toBeUndefined()
+  await press('d-more-antigravity')
+  await press('d-bill-antigravity-api')
   expect(saved()).toMatchObject({ isOn: true, priority: 4, lowAt: 90, maxEffort: 'xhigh', billing: { antigravity: 'api' } })
   await press('d-bill-antigravity-api')
   expect(saved().billing).toBeUndefined()
   await ui.select({ key: 'd-effort-for-antigravity', value: 'medium' })
   await ui.redraw()
   expect(saved().maxEffortFor).toEqual({ antigravity: 'medium' })
+  expect(await ui.find({ text: /^Highest effort for .*Antigravity: medium\.$/ })).toBeDefined()
   await press('d-rm-claude-fable')
   expect(saved().picks.claude).toEqual(['opus', 'sonnet', 'haiku'])
   await ui.select({ key: 'd-add-antigravity', value: 'gemini-4-neon-low' })
   await ui.redraw()
   expect(saved().picks.antigravity).toEqual(['gemini-4-neon-low'])
+  await press('d-more-claude')
   await press('d-reset-claude')
   expect(saved().picks.claude).toBeUndefined()
   await press('d-open-claude-opus')
@@ -511,6 +534,8 @@ test('the Delegation tab changes every setting', async ($, on) => {
   expect(saved().rules).toEqual(['Images always go to Codex.'])
   await press('d-rule-rm-0')
   expect(saved().rules).toEqual([])
+  expect(await ui.find({ text: /agent-deck delegation is on/ })).toBeUndefined()
+  await press('d-told-toggle')
   expect(await ui.find({ text: /agent-deck delegation is on/ })).toBeDefined()
   await ui.unmount()
 })
@@ -547,4 +572,166 @@ test("Copilot's meter keeps trying after a first reading that failed", async ($,
   expect(first).toBeGreaterThan(0)
   await clock.advance(10 * 60_000)
   expect(calls()).toBeGreaterThan(first)
+})
+
+// ---------- the settings tab and the pane, as drawn ----------
+
+test('the slider splits its room into five even stops, and names steps and ends only where they fit', () => {
+  expect(priorityLayout(56)).toEqual({ track: 33, hasName: true, hasEnds: true })
+  expect(priorityLayout(38)).toEqual({ track: 21, hasName: true, hasEnds: true })
+  expect(priorityLayout(32)).toEqual({ track: 13, hasName: true, hasEnds: false })
+  expect(priorityLayout(20)).toEqual({ track: 13, hasName: false, hasEnds: false })
+  // Before its first layout.
+  expect(priorityLayout(0)).toEqual(priorityLayout(38))
+  for (const cols of [13, 20, 26, 32, 38, 56, 200]) {
+    const { track } = priorityLayout(cols)
+    expect(([1, 2, 3, 4, 5] as const).map(p => priorityAt(priorityStopAt(p, track), track))).toEqual([1, 2, 3, 4, 5])
+    expect(priorityStopAt(5, track)).toBe(track - 1)
+  }
+  expect([priorityAt(-4, 21), priorityAt(2, 21), priorityAt(3, 21), priorityAt(99, 21)]).toEqual([1, 1, 2, 5])
+})
+
+test('the slider sets the priority by pointer and keys, on the desktop and in the terminal', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const s = session(on, { harnesses: [], 'codex-enabled': false })
+  await start($)
+  const priority = () => (s.store.get('delegation') as Delegation | undefined)?.priority
+  for (const surface of ['desktop', 'terminal'] as const) {
+    await command($, 'delegation 3')
+    const ui = await settingsTab($, surface as 'desktop')
+    const slider = ui as unknown as Slider
+    await slider.resize({ columns: 38, rows: 2, in: SLIDER })
+    expect(await ui.find({ in: SLIDER, text: 'Balanced' } as never)).toBeDefined()
+    expect(await ui.find({ in: SLIDER, text: /^Cost +Intelligence$/ } as never)).toBeDefined()
+    expect(await ui.find({ key: 'd-priority-3' })).toBeUndefined()
+
+    // A drag shows the step it is over, and saves it on release.
+    const at = (type: 'down' | 'move' | 'up', x: number) => slider.pointer({ type, x, y: 0, button: 'left', in: SLIDER })
+    await at('down', 10)
+    await at('move', 16)
+    expect(await ui.find({ in: SLIDER, text: 'Strong' } as never)).toBeDefined()
+    expect(priority()).toBe(3)
+    await at('move', 30)
+    await at('up', 30)
+    await ui.redraw()
+    expect(priority()).toBe(5)
+    expect(await ui.find({ text: /^The strongest suitable model/ })).toBeDefined()
+
+    // The name beside the track is no target.
+    await command($, 'delegation 2')
+    await ui.redraw()
+    expect(await ui.find({ in: SLIDER, text: 'Save' } as never)).toBeDefined()
+    await at('down', 26)
+    await at('up', 26)
+    expect(priority()).toBe(2)
+
+    for (const [name, step] of [['right', 3], ['up', 4], ['left', 3], ['down', 2], ['end', 5], ['right', 5], ['home', 1], ['4', 4]] as const) {
+      await key(ui, name)
+      expect(priority()).toBe(step)
+    }
+    // Back to an earlier step from outside: the slider follows, and doesn't fall back to its own last pick.
+    for (const [step, name] of [[1, 'Lowest cost'], [4, 'Strong'], [1, 'Lowest cost']] as const) {
+      await command($, `delegation ${step}`)
+      await ui.redraw()
+      expect(await ui.find({ in: SLIDER, text: name } as never)).toBeDefined()
+    }
+    await ui.unmount()
+  }
+})
+
+test('where no slider draws, step buttons name the step, and long lists wait behind one button', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const s = session(on, {
+    harnesses: [preset('copilot', { models: Array.from({ length: 12 }, (_, i) => ({ id: `cop-${i}` })) }), preset('opencode', { models: Array.from({ length: 90 }, (_, i) => ({ id: `a/m-${i}` })) })],
+    'codex-enabled': false,
+  })
+  await start($)
+  for (const surface of ['mobile', 'vscode'] as const) {
+    const ui = await settingsTab($, surface as 'mobile')
+    const press = async (k: string) => {
+      await ui.press({ key: k } as never)
+      await ui.redraw()
+    }
+    expect(await ui.find({ key: SLIDER })).toBeUndefined()
+    await press('d-priority-5')
+    expect(await ui.find({ text: 'Most intelligent' })).toBeDefined()
+    await press('d-priority-3')
+    expect(await ui.find({ text: 'Balanced' })).toBeDefined()
+    await ui.unmount()
+  }
+  const phone = await settingsTab($, 'mobile')
+  const press = async (k: string) => {
+    await phone.press({ key: k } as never)
+    await phone.redraw()
+  }
+  await press('d-effort-medium')
+  expect((s.store.get('delegation') as Delegation).maxEffort).toBe('medium')
+  expect(await phone.find({ key: 'd-addb-copilot-cop-3' })).toBeUndefined()
+  await press('d-adding-copilot')
+  await press('d-addb-copilot-cop-3')
+  expect((s.store.get('delegation') as Delegation).picks.copilot).toContain('cop-3')
+  expect(await phone.find({ text: 'To add one of its 90 models, use the desktop app or the terminal.' })).toBeDefined()
+  await press('d-open-claude-opus')
+  expect(await phone.find({ text: /^To add a note, a coding score or another match, use the desktop app/ })).toBeDefined()
+  await phone.unmount()
+})
+
+test('the tab says what scores mean, what is not rated, and where work goes on a low plan', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  const agy = preset('antigravity', { models: [{ id: 'gemini-4-neon-low' }, { id: 'gemini-4-neon-high' }, { id: 'gemini-4-neon-xhigh' }] })
+  const picks = { claude: ['opus', 'haiku'], antigravity: ['gemini-4-neon-low', 'gemini-4-neon-high', 'gemini-4-neon-xhigh'] }
+  const openRouter = { at: NOW, rows: [row('anthropic/claude-opus-5.6', 41, 40, 3, 9), row('google/gemini-4-neon', 42, 41, 2, 8)] }
+  const files = new Map<string, string>()
+  const s = session(on, { harnesses: [agy], 'codex-enabled': false, delegation: { ...DEFAULT_DELEGATION, isOn: true, picks } }, { percent: () => 85, files })
+  await start($)
+  const none = await settingsTab($)
+  expect(await none.find({ text: /^No scores or prices yet: press Refresh/ })).toBeDefined()
+  expect(await none.find({ text: 'not rated' })).toBeUndefined()
+  expect(await none.find({ text: 'Low now: no score to compare, so Claude judges by name and your notes' })).toBeDefined()
+  await none.unmount()
+
+  files.set(RATINGS_FILE, JSON.stringify({ openRouter }))
+  s.store.set('ratings-at', NOW)
+  await $.prompt.submit({ text: 'go', wait: false, origin: { kind: 'composer' } })
+  const ui = await settingsTab($)
+  const press = async (k: string) => {
+    await ui.press({ key: k } as never)
+    await ui.redraw()
+  }
+  expect(await ui.find({ text: /at each model's highest effort.*Not rated doesn't mean weak/ })).toBeDefined()
+  expect(await ui.find({ text: /^Opus 5\.6 +overall 41 · coding 40 · \$3\/\$9$/ })).toBeDefined()
+  expect(await ui.find({ text: /^Haiku 5\.5 +not rated$/ })).toBeDefined()
+  expect(await ui.find({ text: /^⚠ Weekly limit low · resets in 4d$/ })).toBeDefined()
+  expect(await ui.find({ text: /^Low now: gemini-4-neon-high on .*Antigravity$/ })).toBeDefined()
+  expect(await ui.find({ text: /^gemini-4-neon \(low, high, extra high\)/ })).toBeDefined()
+  expect(await ui.find({ text: 'Extra high not used: above the highest effort (high).' })).toBeDefined()
+  // One effort of a shared row can go by itself.
+  await press('d-open-antigravity-gemini-4-neon-low')
+  await press('d-rm-one-antigravity-gemini-4-neon-xhigh')
+  expect((s.store.get('delegation') as Delegation).picks.antigravity).toEqual(['gemini-4-neon-low', 'gemini-4-neon-high'])
+  // The list of matches shows only once asked for, and a pick is kept.
+  await press('d-open-claude-haiku')
+  expect(await ui.find({ key: 'd-match-claude-haiku' })).toBeUndefined()
+  await press('d-rematch-claude-haiku')
+  await ui.select({ key: 'd-match-claude-haiku', value: 'google/gemini-4-neon' })
+  await ui.redraw()
+  expect(Object.values((s.store.get('delegation') as Delegation).models)).toEqual([{ ratingId: 'google/gemini-4-neon' }])
+  await ui.unmount()
+
+  // The deck: on, the step, and the low plan; a narrow pane keeps the step alone.
+  const text = async (cols: number) => {
+    const deck = await $.ui.mount({ plugin: 'agent-deck', surface: 'desktop', component: 'Pane', requestId: 'agent-deck', props: { title: 'Agent Deck', isFocused: true, bodyColumns: cols, placement: 'dock' } as never })
+    const shown = (await deck.find({ key: 'd-toggle-main' }))?.text
+    expect(await deck.find({ text: /^Claude weekly limit low\. Claude is told to use .* instead\.$/ })).toBeDefined()
+    await deck.press({ key: 'd-toggle-main' } as never)
+    await deck.redraw()
+    expect((await deck.find({ key: 'd-toggle-main' }))?.text).toMatch(/Delegation off/)
+    expect(await deck.find({ text: /^Claude weekly limit low/ })).toBeUndefined()
+    await deck.press({ key: 'd-toggle-main' } as never)
+    await deck.unmount()
+    return shown
+  }
+  expect(await text(80)).toMatch(/Delegation · Balanced/)
+  expect(await text(44)).toMatch(/^\S+ Balanced$/)
 })

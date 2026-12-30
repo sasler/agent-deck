@@ -23,6 +23,7 @@ import {
   effortProblem,
   evaluatePruneFolder,
   fmtSpan,
+  MAX_SELECT_OPTIONS,
   isCodexFindFileName,
   isResetPast,
   isRunFolderName,
@@ -132,28 +133,28 @@ import {
   WARN_MODELS,
   allEntries,
   argsEffort,
+  billingOf,
   catalogue,
   checkStart,
   cleanReason,
   delegationContext,
   delegationNote,
   effortLimit,
+  effortOfId,
   effortToPass,
+  fmtPrice,
   limitFor,
   limitSignature,
   limitedPlans,
   limitsMessage,
   loadDelegation,
   loadRatings,
-  modelAt,
   nextLimitStates,
   paneLimitLines,
   parseAa,
   parseOpenRouter,
   poolName,
   ratingRows,
-  scoreText,
-  settingsKey,
   sourceEfforts,
   sourcesOf,
   spawnReason,
@@ -185,6 +186,7 @@ import {
   keepWarmHoursOf,
   parseDuration,
   pingEvery,
+  priorityLayout,
   priceOf,
   ttlFor,
   warmUsd,
@@ -4243,6 +4245,9 @@ const AGY_VIEW_NOTES: Record<AgyView, string> = {
   all: 'Every Antigravity limit, Claude & GPT too.',
 }
 
+/** What the cost-or-intelligence slider draws from. */
+const prioritySliderProps = (d: Delegation) => ({ priority: d.priority, names: PRIORITIES.map(p => PRIORITY_NAMES[p]), isOn: d.isOn })
+
 /** A settings card: a quiet round border around one thing. */
 const CARD = { flexDirection: 'column', borderStyle: 'round', borderColor: 'subtle', paddingX: 1 } as const
 
@@ -4256,6 +4261,8 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   // Mobile draws no Select or Input yet: it keeps the buttons.
   const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
   const Input = e.surface !== 'mobile' && 'Input' in ui ? ui.Input : undefined
+  // Sliders draw in the terminal and the desktop app only; elsewhere step buttons stand in.
+  const Client = (e.surface === 'terminal' || e.surface === 'desktop') && 'Client' in ui ? ui.Client : undefined
   // Never `agents`, `limits` or `tick` here: they change while agents work, and each redraw closes an open dropdown.
   const hasReading = await read($, limitReadingsAtom)
   const view = await read($, viewAtom)
@@ -4644,7 +4651,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const OTHER_MODEL = '__other__'
 
   /**
-   * Shared model picker used by both the harness edit view and Task routing cards.
+   * Shared model picker used by both the harness edit view and the Delegation tab.
    * Under 64 models it draws one Select; above it, draws a Search models input and
    * prefix/run group Selects so every model is reachable within 64 options per Select.
    */
@@ -4931,12 +4938,12 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     )
   }
 
-  // ---- delegation: plain working controls. Each block of the tab is its own function. ----
+  // ---- delegation: the switch, how Claude chooses, a card per source, rules, scores. Finer settings open on demand. ----
 
   const PRIORITY_HELP: Record<Priority, string> = {
     1: 'The cheapest model likely to manage, at low or medium effort. No second opinions.',
-    2: 'Cheap first, mid-range for real coding, at medium effort.',
-    3: 'The model matched to the difficulty; risky changes get a second opinion.',
+    2: 'Cheap models first, mid-range ones for real coding, at medium effort.',
+    3: 'The model matched to the difficulty. Risky changes get a second opinion.',
     4: 'Strong models by default, and a second opinion on important work.',
     5: 'The strongest suitable model, and a second opinion on costly decisions.',
   }
@@ -4945,9 +4952,10 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     const d = delegationState
     const ctx: Ctx = { delegation: d, harnesses: hs, isCodexOn, codexModels: codexBin.chosen?.models ?? [], codexDefault: codexDefaults.model, rows: ratingRows(ratingsState) }
     const cat = catalogue(ctx)
-    const all = allEntries(ctx)
     const sources = sourcesOf(ctx)
+    const hasRatings = ctx.rows.length > 0
     const set = (change: (cur: Delegation) => Delegation) => void changeDelegation($, change)
+    const setUi = (change: (u: DelegationUi) => DelegationUi) => void update($, delegationUiAtom, change)
 
     /** A row of step buttons, the current one highlighted. */
     const steps = <T extends string | number>(prefix: string, values: readonly T[], current: T | undefined, label: (v: T) => string, press: (v: T) => void) => (
@@ -4958,33 +4966,67 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       </Box>
     )
 
-    const switchCard = () => (
-      <Box key="d-switch" {...CARD}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-          <Text bold>Delegation</Text>
-          <Button key="d-toggle" label={d.isOn ? 'On' : 'Off'} variant={d.isOn ? 'primary' : undefined} onPress={() => set(c => ({ ...c, isOn: !d.isOn }))} />
-        </Box>
-        <Text dimColor wrap="wrap">
-          On: Claude may start agents by itself and choose any model you ticked, up to the highest effort set below. That includes ticked
-          pay-per-use models when they suit the work. It asks you before using one because a subscription is running low.
-        </Text>
-      </Box>
-    )
+    // ---- how Claude chooses: the slider, when a plan is low, the highest effort ----
 
-    const priorityCard = () => (
-      <Box key="d-priority" {...CARD}>
-        <Text bold>{`Priority: ${PRIORITY_NAMES[d.priority]}`}</Text>
-        {steps('d-priority', PRIORITIES, d.priority, v => `${v}`, v => set(c => ({ ...c, priority: v })))}
-        <Text dimColor wrap="wrap">{`1 is lowest cost, 5 most intelligent. ${PRIORITY_HELP[d.priority]}`}</Text>
-        <Text>Move work to another plan at</Text>
-        {steps('d-low', LOW_AT_OPTIONS, d.lowAt, v => `${v}%`, v => set(c => ({ ...c, lowAt: v })))}
-        <Text>Highest effort</Text>
-        {steps('d-effort', EFFORTS, d.maxEffort, effortLabel, v => set(c => ({ ...c, maxEffort: v })))}
-        <Text dimColor wrap="wrap">
-          Claude goes above it only when you ask for more effort in chat. Each source below can have its own.
-        </Text>
-      </Box>
-    )
+    const chooseCard = () => {
+      const own = sources.filter(s => d.maxEffortFor?.[s.id] && d.maxEffortFor[s.id] !== d.maxEffort)
+      return (
+        <Box key="d-priority" {...CARD} rowGap="sm">
+          {Client ? (
+            <Text bold>Cost or intelligence</Text>
+          ) : (
+            <Text wrap="wrap">
+              <Text bold>Cost or intelligence: </Text>
+              <Text bold color={d.isOn ? 'success' : undefined}>
+                {PRIORITY_NAMES[d.priority]}
+              </Text>
+            </Text>
+          )}
+          {Client ? (
+            <Box flexDirection="row">
+              <Client
+                key="d-priority-slider"
+                module="./priority-slider.tsx"
+                width={Math.min(20, cols - 4)}
+                height={priorityLayout(cols - 4).hasEnds ? 2 : 1}
+                flexGrow={1}
+                props={prioritySliderProps(d)}
+              />
+            </Box>
+          ) : (
+            steps('d-priority', PRIORITIES, d.priority, v => `${v}`, v => set(c => ({ ...c, priority: v })))
+          )}
+          <Text key="d-priority-help" dimColor wrap="wrap">
+            {`${Client ? '' : '1 is lowest cost, 5 most intelligent. '}${PRIORITY_HELP[d.priority]}`}
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
+            {fieldBox('d-f-low', 'A plan counts as low at', 24, steps('d-low', LOW_AT_OPTIONS, d.lowAt, v => `${v}%`, v => set(c => ({ ...c, lowAt: v }))))}
+            {fieldBox(
+              'd-f-effort',
+              'Highest effort',
+              18,
+              Select ? (
+                <Select
+                  key="d-effort"
+                  options={EFFORTS.map(l => ({ value: l, label: effortLabel(l) }))}
+                  value={d.maxEffort}
+                  onSelect={v => set(c => ({ ...c, maxEffort: v as Effort }))}
+                />
+              ) : (
+                steps('d-effort', EFFORTS, d.maxEffort, effortLabel, v => set(c => ({ ...c, maxEffort: v })))
+              ),
+            )}
+          </Box>
+          {own.length > 0 && <Text wrap="wrap">{`Highest effort for ${own.map(s => `${s.title}: ${effortLabel(d.maxEffortFor![s.id]!).toLowerCase()}`).join(', ')}.`}</Text>}
+          <Text dimColor wrap="wrap">
+            When a plan is low, Claude moves work to a similar model on another plan. It goes above the highest effort only when you ask for
+            more in chat.
+          </Text>
+        </Box>
+      )
+    }
+
+    // ---- a source: its models, and behind Options its billing and own highest effort ----
 
     /** A source's own highest effort: a picker, or a button that steps through the levels. */
     const sourceEffort = (s: Source) => {
@@ -4996,20 +5038,31 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           const { [s.id]: _old, ...rest } = c.maxEffortFor ?? {}
           return { ...c, maxEffortFor: v ? { ...rest, [s.id]: v as Effort } : rest }
         })
-      const same = `Same as above (${effortLabel(d.maxEffort)})`
+      const same = `Same as above (${effortLabel(d.maxEffort).toLowerCase()})`
       return Select ? (
         <Select key={`d-effort-for-${s.id}`} label="Highest effort" options={[{ value: '', label: same }, ...levels.map(l => ({ value: l, label: effortLabel(l) }))]} value={own ?? ''} onSelect={save} />
       ) : (
-        <Button key={`d-effort-for-${s.id}`} label={`Highest effort: ${own ? effortLabel(own) : same}`} onPress={() => save(own ? (levels[levels.indexOf(own) + 1] ?? '') : levels[0]!)} />
+        <Box flexDirection="column">
+          <Text dimColor>Highest effort (press to step through)</Text>
+          <Box flexDirection="row">
+            <Button key={`d-effort-for-${s.id}`} label={own ? effortLabel(own) : same} onPress={() => save(own ? (levels[levels.indexOf(own) + 1] ?? '') : levels[0]!)} />
+          </Box>
+        </Box>
       )
+    }
+
+    /** How a source is paid for, in a few words. */
+    const billingWords = (s: Source, mine: readonly Entry[]): string => {
+      const own = d.billing?.[s.id]
+      if (own) return own === 'plan' ? 'plan' : 'pay per use'
+      const kinds = new Set(mine.map(e => e.billing))
+      if (kinds.size > 1) return 'plan and pay per use'
+      const [only] = kinds.size ? kinds : [billingOf(d, s.id, s.defaultModel || undefined, hs)]
+      return only === 'plan' ? 'plan' : only === 'api' ? 'pay per use' : 'billing not known'
     }
 
     const billingRow = (s: Source, mine: readonly Entry[]) => {
       const own = d.billing?.[s.id]
-      const kinds = new Set(mine.map(e => e.billing))
-      const shownBilling = own
-        ? own === 'plan' ? 'Plan' : 'Pay per use'
-        : kinds.size > 1 ? 'Plan and pay per use' : kinds.has('plan') || (!kinds.size && (s.id === 'claude' || s.id === 'codex')) ? 'Plan' : kinds.has('api') ? 'Pay per use' : 'Not known'
       const save = (b: 'plan' | 'api') =>
         set(c => {
           const { [s.id]: old, ...rest } = c.billing ?? {}
@@ -5017,12 +5070,14 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         })
       return (
         <Box flexDirection="column">
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
-            <Text>{`Billing: ${shownBilling}${own ? ' (set by you)' : ''}`}</Text>
+          <Text dimColor>{`Billing: ${billingWords(s, mine)}${own ? ', set by you' : ''}`}</Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
             <Button key={`d-bill-${s.id}-plan`} label="Plan" variant={own === 'plan' ? 'primary' : undefined} onPress={() => save('plan')} />
             <Button key={`d-bill-${s.id}-api`} label="Pay per use" variant={own === 'api' ? 'primary' : undefined} onPress={() => save('api')} />
           </Box>
-          <Text dimColor wrap="wrap">Choose Plan if these models cost you nothing extra.</Text>
+          <Text dimColor wrap="wrap">
+            {own ? 'Press it again to let agent-deck decide.' : 'Choose Plan if these models cost you nothing extra. Not known counts as pay per use.'}
+          </Text>
         </Box>
       )
     }
@@ -5036,8 +5091,33 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     const removeModels = (s: Source, ids: readonly string[]) =>
       set(c => ({ ...c, picks: { ...c.picks, [s.id]: ticked(c, s).filter(id => !ids.includes(id)) } }))
 
-    /** A model's own note, coding score and rating match. */
-    const modelDetails = (s: Source, e: Entry, name: string) => {
+    /** "gemini-4-neon-high on Antigravity": a model as the person knows it. */
+    const placed = (e: Entry) => (e.source === 'claude' ? `${e.name ?? e.model} as a Claude subagent` : `${e.model || 'the default model'} on ${sources.find(s => s.id === e.source)?.title ?? e.source}`)
+
+    /** A row's name. Antigravity's effort variants share one: "gemini-4-neon (low, high)". */
+    const modelName = (e: Entry): string => {
+      if (e.source === 'claude') return e.name ?? e.model
+      const efforts = e.allIds.map(effortOfId)
+      if (e.allIds.length > 1 && efforts.every(Boolean)) return `${e.allIds[0]!.replace(/[-_][^-_]+$/, '')} (${efforts.map(x => effortLabel(x!).toLowerCase()).join(', ')})`
+      return e.allIds.join(', ') || 'its default model'
+    }
+
+    const isRated = (e: Entry) => e.int !== undefined || e.coding !== undefined || e.efforts.some(f => f.int !== undefined)
+
+    /** Scores and price in words. The line above the cards says what they measure. */
+    const scoreWords = (e: Entry): string => {
+      const overall = e.efforts.length
+        ? e.efforts.map(f => `${effortLabel(f.effort).toLowerCase()} ${f.int === undefined ? 'not rated' : Math.round(f.int)}${f.cost === undefined ? '' : ` ($${f.cost.toFixed(2)})`}`)
+        : e.int === undefined
+          ? []
+          : [`overall ${Math.round(e.int)}${e.rating?.aaInt !== undefined ? ' (effort not stated)' : ''}`]
+      const scores = [...overall, ...(e.coding === undefined ? [] : [`coding ${Math.round(e.coding)}${e.isCodingYours ? ' (yours)' : ''}`])]
+      const price = e.priceIn !== undefined && e.priceOut !== undefined ? `${fmtPrice(e.priceIn)}/${fmtPrice(e.priceOut)}` : e.priceWord
+      return [...(scores.length ? scores : hasRatings ? ['not rated'] : []), price].filter(Boolean).join(' · ')
+    }
+
+    /** What an open model shows: every stand-in, the note for Claude, the coding score and the match. */
+    const modelDetails = (s: Source, e: Entry) => {
       const id = `${s.id}-${e.allIds[0]}`
       const own = d.models[e.key] ?? {}
       const save = (patch: (m: NonNullable<Delegation['models'][string]>) => Delegation['models'][string]) =>
@@ -5046,68 +5126,139 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           const next = patch(old ?? {})
           return { ...c, models: next && Object.keys(next).length ? { ...rest, [e.key]: next } : rest }
         })
-      const match = own.ratingId === null ? 'No match (yours)' : e.rating ? `${e.rating.name}${own.ratingId ? ' (yours)' : ''}` : 'no match'
+      const listed = standInsFor(ctx, e, cat.entries, states, now).standIns
+      const unticked = allEntries(ctx).filter(x => !cat.entries.some(c => c.source === x.source && c.allIds.some(i => x.allIds.includes(i))))
+      const more = standInsFor(ctx, e, unticked, states, now).standIns
+      const match = own.ratingId === null ? 'none, set by you' : e.rating ? `${e.rating.name}${own.ratingId ? ', set by you' : ''}` : 'none found'
       return (
-        <Box key={`d-details-${id}`} flexDirection="column" paddingLeft={2}>
+        <Box key={`d-details-${id}`} flexDirection="column" paddingLeft={2} paddingBottom={1} rowGap={1}>
+          {e.billing === 'plan' && (
+            <Box flexDirection="column">
+              <Text dimColor wrap="wrap">
+                {listed.length ? `When its plan is low: ${listed.map(placed).join(', or ')}.` : `When its plan is low: ${isRated(e) ? 'nothing similar among the models listed here' : 'no score to compare, so Claude judges by name and your notes'}.`}
+              </Text>
+              {more.length > 0 && <Text dimColor wrap="wrap">{`Also similar, if you add it: ${more.map(placed).join(', ')}.`}</Text>}
+            </Box>
+          )}
+          {e.allIds.length > 1 && (
+            <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+              {e.allIds.map(x => (
+                <Button key={`d-rm-one-${s.id}-${x}`} label={`Remove ${effortOfId(x) ? effortLabel(effortOfId(x)!).toLowerCase() : x}`} dimColor onPress={() => removeModels(s, [x])} />
+              ))}
+            </Box>
+          )}
           {Input ? (
             <Box flexDirection="column">
-              <Input key={`d-note-${id}`} label="Your note for Claude" value={own.note ?? ''} submitLabel="save" onSubmit={v => save(({ note: _n, ...m }) => (v.trim() ? { ...m, note: v.trim() } : m))} />
+              <Input
+                key={`d-note-${id}`}
+                label="Your note for Claude"
+                placeholder="for example: good at UI work"
+                value={own.note ?? ''}
+                submitLabel="save"
+                onSubmit={v => save(({ note: _n, ...m }) => (v.trim() ? { ...m, note: v.trim() } : m))}
+              />
               <Input
                 key={`d-coding-${id}`}
-                label="Coding score, 0-100 (blank: the fetched one)"
+                label="Your coding score, 0-100"
+                placeholder="empty: the fetched one"
                 value={own.coding === undefined ? '' : String(own.coding)}
                 submitLabel="save"
                 onSubmit={v => {
                   const n = Number(v.trim())
-                  if (v.trim() && !(n >= 0 && n <= 100)) return $.ui.toast(`agent-deck: a coding score for ${name} is a number from 0 to 100.`)
+                  if (v.trim() && !(n >= 0 && n <= 100)) return $.ui.toast(`agent-deck: a coding score for ${modelName(e)} is a number from 0 to 100.`)
                   save(({ coding: _c, ...m }) => (v.trim() ? { ...m, coding: n } : m))
                 }}
               />
             </Box>
           ) : (
-            <Text dimColor wrap="wrap">To add a note, a coding score or another match, use the desktop app or the terminal.</Text>
+            <Text dimColor wrap="wrap">{own.note ? `Your note: ${own.note}. To change it` : 'To add a note'}, a coding score or another match, use the desktop app or the terminal.</Text>
           )}
-          <Text wrap="wrap">{`Scores matched to: ${match}`}</Text>
-          {modelPickerControl({
-            pickerId: `m-${e.key}`,
-            selectKey: `d-match-${id}`,
-            models: ctx.rows.map(r => ({ id: r.id, name: r.name })),
-            selected: own.ratingId ?? undefined,
-            defaultLabel: 'Match automatically',
-            isTyping: false,
-            hasOther: false,
-            showLabels: true,
-            onSelectModel: v => save(({ ratingId: _r, ...m }) => (v ? { ...m, ratingId: v } : m)),
-          })}
-          <Box flexDirection="row">
-            <Button key={`d-nomatch-${id}`} label={own.ratingId === null ? 'Match automatically' : 'No match'} onPress={() => save(({ ratingId, ...m }) => (ratingId === null ? m : { ...m, ratingId: null }))} />
+          <Box flexDirection="column">
+            <Text wrap="wrap">
+              <Text dimColor>Scores and price from: </Text>
+              {match}
+            </Text>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+              {Select && ctx.rows.length > 0 && (
+                <Button key={`d-rematch-${id}`} label={delegationUi.isMatching ? 'Done' : 'Change match'} onPress={() => setUi(u => ({ ...u, isMatching: !u.isMatching }))} />
+              )}
+              <Button key={`d-nomatch-${id}`} label={own.ratingId === null ? 'Match automatically' : 'No match'} onPress={() => save(({ ratingId, ...m }) => (ratingId === null ? m : { ...m, ratingId: null }))} />
+            </Box>
           </Box>
+          {delegationUi.isMatching &&
+            ctx.rows.length > 0 &&
+            modelPickerControl({
+              pickerId: `m-${e.key}`,
+              selectKey: `d-match-${id}`,
+              models: ctx.rows.map(r => ({ id: r.id, name: r.name })),
+              selected: own.ratingId ?? undefined,
+              defaultLabel: 'Match automatically',
+              isTyping: false,
+              hasOther: false,
+              showLabels: true,
+              onSelectModel: v => save(({ ratingId: _r, ...m }) => (v ? { ...m, ratingId: v } : m)),
+            })}
         </Box>
+      )
+    }
+
+    /** Where a model's work goes when its plan is low, or now that it is; the source's own line carries the colour. */
+    const standInLine = (e: Entry) => {
+      const limit = limitFor(states, e.source, e.model || undefined, hs, now)
+      if (e.isAbove || (!limit && e.billing !== 'plan')) return null
+      const { standIns, paid } = standInsFor(ctx, e, cat.entries, states, now)
+      const to = standIns[0]
+        ? placed(standIns[0])
+        : paid
+          ? `asks you before ${placed(paid)}, which is pay per use`
+          : !limit
+            ? ''
+            : isRated(e)
+              ? 'nothing similar is free on another plan'
+              : 'no score to compare, so Claude judges by name and your notes'
+      if (!to) return null
+      const when = !limit ? 'If low' : limit.level === 'low' ? 'Low now' : 'Used up'
+      return (
+        <Text size="footnote" dimColor={!limit} wrap="wrap">
+          {`${when}: ${to}`}
+        </Text>
       )
     }
 
     const modelRow = (s: Source, e: Entry) => {
       const id = `${s.id}-${e.allIds[0]}`
-      const name = e.allIds.join(', ') || 'its default model'
+      const name = modelName(e)
       const openKey = `${s.id}|${e.allIds[0]}`
       const isOpen = delegationUi.open === openKey
-      const found = standInsFor(ctx, e, cat.entries, states, now)
-      const unticked = all.filter(x => !cat.entries.some(c => c.source === x.source && c.allIds.some(i => x.allIds.includes(i))))
-      const suggested = standInsFor(ctx, e, unticked, states, now)
+      const words = scoreWords(e)
+      const above = e.allIds.filter(i => !e.ids.includes(i))
       return (
         <Box key={`d-model-${id}`} flexDirection="column">
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
-            <Text bold>{name}</Text>
-            <Text dimColor>{scoreText(e)}</Text>
-            {e.allIds[0] && <Button key={`d-open-${id}`} label={isOpen ? 'Close' : 'Edit'} plain onPress={() => void update($, delegationUiAtom, u => ({ ...u, open: isOpen ? undefined : openKey }))} />}
-            <Button key={`d-rm-${id}`} label="Remove" plain dimColor onPress={() => removeModels(s, e.allIds)} />
+          <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+              <Text wrap="wrap">
+                <Text bold>{name}</Text>
+                {words && <Text dimColor>{`  ${words}`}</Text>}
+              </Text>
+              {standInLine(e)}
+              {above.length > 0 && (
+                <Text size="footnote" color="warning" wrap="wrap">
+                  {`${e.isAbove ? 'Not used' : `${above.map(i => effortLabel(effortOfId(i) ?? i)).join(', ')} not used`}: above the highest effort (${effortLabel(e.limit).toLowerCase()}).`}
+                </Text>
+              )}
+            </Box>
+            <Box flexDirection="row" columnGap={1} flexShrink={0}>
+              {e.allIds[0] && (
+                <Button key={`d-open-${id}`} label={`${isOpen ? 'Close' : 'Open'} ${name}`} plain onPress={() => setUi(u => ({ ...u, open: isOpen ? undefined : openKey, isMatching: undefined }))}>
+                  <Text>{isOpen ? '▾' : '▸'}</Text>
+                </Button>
+              )}
+              <Button key={`d-rm-${id}`} label={`Remove ${name}`} plain dimColor onPress={() => removeModels(s, e.allIds)}>
+                <Text>×</Text>
+              </Button>
+            </Box>
           </Box>
-          {e.isAbove && <Text color="warning" wrap="wrap">{`Above the highest effort (${e.limit}): left out of the note.`}</Text>}
-          {!e.isAbove && e.ids.length < e.allIds.length && <Text color="warning" wrap="wrap">{`Above the highest effort (${e.limit}), left out: ${e.allIds.filter(i => !e.ids.includes(i)).join(', ')}.`}</Text>}
-          {found.standIns.length > 0 && <Text dimColor wrap="wrap">{`Stand-ins: ${found.standIns.map(modelAt).join(', ')}`}</Text>}
-          {found.paid && <Text dimColor wrap="wrap">{`No plan has a stand-in. Pay per use, asked first: ${modelAt(found.paid)}`}</Text>}
-          {suggested.standIns.length > 0 && <Text dimColor wrap="wrap">{`Also similar, not ticked: ${suggested.standIns.map(modelAt).join(', ')}`}</Text>}
-          {isOpen && modelDetails(s, e, name)}
+          {isOpen && modelDetails(s, e)}
         </Box>
       )
     }
@@ -5115,66 +5266,144 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     const addControl = (s: Source, mine: readonly Entry[]) => {
       const taken = new Set(mine.flatMap(e => e.allIds))
       const rest = s.known.filter(m => !taken.has(m.id) && (s.id !== 'claude' || SUBAGENT_MODELS.some(x => x.id === m.id)))
-      if (!Select || !Input) {
-        return s.known.length && s.known.length <= MAX_MODELS ? (
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
-            {rest.map(m => (
-              <Button key={`d-addb-${s.id}-${m.id}`} label={`Add ${m.id}`} onPress={() => addModel(s, m.id)} />
-            ))}
-          </Box>
+      const isPicker = !!Select && !!Input
+      if (!s.known.length) {
+        return Input ? (
+          <Input key={`d-add-${s.id}`} label="Add a model by its id" value="" submitLabel="add" onSubmit={v => addModel(s, v)} />
         ) : (
           <Text dimColor wrap="wrap">To add a model, use the desktop app or the terminal.</Text>
         )
       }
-      if (!s.known.length) return <Input key={`d-add-${s.id}`} label="Add a model by id" value="" submitLabel="add" onSubmit={v => addModel(s, v)} />
       if (!rest.length) return null
-      return modelPickerControl({
-        pickerId: `d-${s.id}`,
-        selectKey: `d-add-${s.id}`,
-        models: rest,
-        selected: undefined,
-        defaultLabel: 'Add a model…',
-        isTyping: false,
-        hasOther: false,
-        showLabels: false,
-        onSelectModel: v => addModel(s, v),
-      })
+      if (!isPicker && s.known.length > MAX_MODELS) return <Text dimColor wrap="wrap">{`To add one of its ${s.known.length} models, use the desktop app or the terminal.`}</Text>
+      // A long list needs a search and several dropdowns, or many buttons: they wait behind one button.
+      const isLong = isPicker ? rest.length >= MAX_SELECT_OPTIONS - 2 : rest.length > 4
+      const isAdding = !isLong || delegationUi.adding === s.id
+      return (
+        <Box flexDirection="column">
+          {isAdding &&
+            (isPicker ? (
+              modelPickerControl({
+                pickerId: `d-${s.id}`,
+                selectKey: `d-add-${s.id}`,
+                models: rest,
+                selected: undefined,
+                defaultLabel: 'Add a model…',
+                isTyping: false,
+                hasOther: false,
+                showLabels: false,
+                onSelectModel: v => addModel(s, v),
+              })
+            ) : (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+                {rest.map(m => (
+                  <Button key={`d-addb-${s.id}-${m.id}`} label={`Add ${m.id}`} onPress={() => addModel(s, m.id)} />
+                ))}
+              </Box>
+            ))}
+          {isLong && (
+            <Box flexDirection="row">
+              <Button key={`d-adding-${s.id}`} label={isAdding ? 'Done adding' : 'Add a model…'} onPress={() => setUi(u => ({ ...u, adding: isAdding ? undefined : s.id }))} />
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    /** The limits that touch a source now, one line each. */
+    const sourceLimits = (s: Source, mine: readonly Entry[]) => {
+      const found = new Map<string, { level: 'low' | 'usedUp'; resetsAt?: number }>()
+      const add = (limit: ReturnType<typeof limitFor>, group = '') => limit && found.set(`${group}${limit.label}`, limit)
+      if (s.id === 'claude') add(limitFor(states, 'claude', undefined, hs, now))
+      for (const e of mine) add(limitFor(states, s.id, e.model || undefined, hs, now), e.pool.startsWith('antigravity:') ? `${poolName(e.pool, hs).replace('Antigravity ', '')} ` : '')
+      return [...found].map(([label, l]) => (
+        <Text key={`d-src-limit-${s.id}-${label}`} color={l.level === 'low' ? 'warning' : 'error'} wrap="wrap">
+          {`⚠ ${label[0]!.toUpperCase()}${label.slice(1)} ${l.level === 'low' ? 'low' : 'used up'}${l.resetsAt !== undefined && l.resetsAt > now ? ` · resets in ${fmtSpan(l.resetsAt - now)}` : ''}`}
+        </Text>
+      ))
     }
 
     const sourceCard = (s: Source) => {
       const mine = [...cat.entries, ...cat.left].filter(e => e.source === s.id)
       const gone = cat.missing.filter(m => m.source === s.id)
+      const isMore = delegationUi.more === s.id
+      const ownEffort = d.maxEffortFor?.[s.id]
       return (
-        <Box key={`d-src-${s.id}`} {...CARD}>
-          <Text bold>{s.title}</Text>
-          {billingRow(s, mine)}
-          {sourceEffort(s)}
+        <Box key={`d-src-${s.id}`} {...CARD} rowGap="sm">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            <Box flexShrink={1} minWidth={0}>
+              <Text wrap="wrap">
+                <Text bold color={s.id === 'claude' ? 'claude' : s.id === 'codex' ? CODEX_ACCENT : s.harness?.color}>
+                  ● {s.title}
+                </Text>
+                <Text dimColor>{` · ${billingWords(s, mine)}${ownEffort ? ` · up to ${effortLabel(ownEffort).toLowerCase()} effort` : ''}`}</Text>
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Button key={`d-more-${s.id}`} label={isMore ? 'Close' : 'Options'} dimColor onPress={() => setUi(u => ({ ...u, more: isMore ? undefined : s.id }))} />
+            </Box>
+          </Box>
+          {sourceLimits(s, mine)}
+          {isMore && (
+            <Box key={`d-options-${s.id}`} flexDirection="column" rowGap={1} paddingLeft={2} paddingY={1}>
+              {sourceEffort(s)}
+              {billingRow(s, mine)}
+              {d.picks[s.id] !== undefined && (
+                <Box flexDirection="row">
+                  <Button
+                    key={`d-reset-${s.id}`}
+                    label={s.id === 'claude' ? 'Back to all families' : 'Back to its default model only'}
+                    onPress={() =>
+                      set(c => {
+                        const { [s.id]: _p, ...picks } = c.picks
+                        return { ...c, picks }
+                      })
+                    }
+                  />
+                </Box>
+              )}
+            </Box>
+          )}
           {mine.map(e => modelRow(s, e))}
-          {mine.length === 0 && <Text dimColor wrap="wrap">No model ticked: Claude uses one only when you name it.</Text>}
+          {mine.length === 0 && <Text dimColor wrap="wrap">No models: Claude uses one from here only when you name it in chat.</Text>}
           {gone.length > 0 && (
             <Box flexDirection="column">
-              <Text color="warning" wrap="wrap">{`No longer listed by its CLI, so left out: ${gone.map(m => m.model).join(', ')}.`}</Text>
+              <Text color="warning" wrap="wrap">{`Not used, because the CLI no longer lists ${gone.length === 1 ? 'it' : 'them'}: ${gone.map(m => m.model).join(', ')}.`}</Text>
               <Box flexDirection="row">
-                <Button key={`d-drop-${s.id}`} label="Remove those" onPress={() => removeModels(s, gone.map(m => m.model))} />
+                <Button key={`d-drop-${s.id}`} label={gone.length === 1 ? 'Remove it' : 'Remove them'} onPress={() => removeModels(s, gone.map(m => m.model))} />
               </Box>
             </Box>
           )}
           {addControl(s, mine)}
-          {d.picks[s.id] !== undefined && (
-            <Box flexDirection="row">
-              <Button
-                key={`d-reset-${s.id}`}
-                label={s.id === 'claude' ? 'Back to all families' : 'Back to the default model'}
-                plain
-                dimColor
-                onPress={() =>
-                  set(c => {
-                    const { [s.id]: _p, ...picks } = c.picks
-                    return { ...c, picks }
-                  })
-                }
-              />
-            </Box>
+        </Box>
+      )
+    }
+
+    // ---- the models' heading: how many, and what the figures mean ----
+
+    const modelsHead = () => {
+      const count = cat.entries.length + cat.left.length
+      const meaning = !hasRatings
+        ? 'No scores or prices yet: press Refresh under Scores and prices. Delegation works without them too.'
+        : `${
+            cat.entries.some(e => e.efforts.length)
+              ? 'A score beside an effort is for that effort, with what one benchmark task costs in brackets. Overall and coding scores are at highest effort.'
+              : "Overall and coding scores are at each model's highest effort, so expect less at a lower one."
+          } Not rated doesn't mean weak. Prices are the API's, in US$ per million tokens in/out.`
+      return (
+        <Box key="d-models" flexDirection="column">
+          <Text>
+            <Text bold>Models Claude may use</Text>
+            <Text dimColor>{` ${count}`}</Text>
+          </Text>
+          <Text key="d-meaning" dimColor wrap="wrap">
+            {meaning}
+          </Text>
+          {cat.entries.length > WARN_MODELS && !cat.left.length && (
+            <Text color="warning" wrap="wrap">{`Above ${WARN_MODELS} models, what Claude reads gets long. Remove the ones you don't need.`}</Text>
+          )}
+          {cat.left.length > 0 && (
+            <Text color="warning" wrap="wrap">{`Claude is told about ${MAX_MODELS} models at most. Left out: ${cat.left.map(e => e.model).join(', ')}.`}</Text>
           )}
         </Box>
       )
@@ -5183,13 +5412,19 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     const rulesCard = () => (
       <Box key="d-rules" {...CARD}>
         <Text bold>Your rules</Text>
-        <Text dimColor wrap="wrap">Plain sentences, which come before Claude's own choice. For example: Images always go to Codex.</Text>
+        <Text dimColor wrap="wrap">
+          {d.rules.length ? "They come before Claude's own choice." : "Plain sentences that come before Claude's own choice, for example: Images always go to Codex."}
+        </Text>
         {d.rules.map((rule, i) => (
-          <Box key={`d-rule-${i}`} flexDirection="row" columnGap={1}>
+          <Box key={`d-rule-${i}`} flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
             <Box flexGrow={1} flexShrink={1} minWidth={0}>
               <Text wrap="wrap">{rule}</Text>
             </Box>
-            <Button key={`d-rule-rm-${i}`} label="Remove" plain dimColor onPress={() => set(c => ({ ...c, rules: c.rules.filter(r => r !== rule) }))} />
+            <Box flexShrink={0}>
+              <Button key={`d-rule-rm-${i}`} label={`Remove rule: ${rule}`} plain dimColor onPress={() => set(c => ({ ...c, rules: c.rules.filter(r => r !== rule) }))}>
+                <Text>×</Text>
+              </Button>
+            </Box>
           </Box>
         ))}
         {Input ? (
@@ -5209,11 +5444,15 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       </Box>
     )
 
+    // ---- scores and prices: where they come from, Refresh, and the optional key ----
+
     const day = (at: number) => new Date(at).toISOString().slice(0, 10)
     const ratingsCard = () => {
-      const unmatched = cat.entries.filter(e => !e.rating && e.allIds[0])
+      // A match the person switched off is no gap to report.
+      const unmatched = cat.entries.filter(e => !e.rating && e.allIds[0] && d.models[e.key]?.ratingId !== null)
       const { openRouter, aa, hasKey, isRefreshing, errors } = ratingsState
-      const isAsking = !hasKey || delegationUi.isReplacingKey
+      const isAsking = delegationUi.isReplacingKey === true
+      const toggleAsking = () => setUi(u => ({ ...u, isReplacingKey: !u.isReplacingKey }))
       return (
         <Box key="d-ratings" {...CARD}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
@@ -5221,52 +5460,75 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
             <Button key="d-refresh" label={isRefreshing ? 'Refreshing…' : 'Refresh'} onPress={() => void refreshRatings($)} />
           </Box>
           <Text dimColor wrap="wrap">
-            {openRouter ? `Artificial Analysis via OpenRouter, fetched ${day(openRouter.at)}. OpenRouter's scores are at highest effort.` : 'Not fetched yet: press Refresh. Nothing is fetched until you do.'}
+            {openRouter ? `From Artificial Analysis via OpenRouter, fetched ${day(openRouter.at)}.` : 'From Artificial Analysis via OpenRouter. Nothing is fetched until you press Refresh.'}
           </Text>
-          {aa && <Text dimColor wrap="wrap">{`Artificial Analysis (your key), fetched ${day(aa.at)}: overall score and cost per task for each effort.`}</Text>}
+          {aa && <Text dimColor wrap="wrap">{`From Artificial Analysis with your key, fetched ${day(aa.at)}: overall score and cost per task for each effort.`}</Text>}
           {(errors ?? []).map((error, i) => (
             <Text key={`d-ratings-error-${i}`} color="error" wrap="wrap">{`Refresh failed for ${error}. The earlier figures stay.`}</Text>
           ))}
-          {unmatched.length > 0 && openRouter && <Text dimColor wrap="wrap">{`No scores matched: ${unmatched.map(e => `${e.allIds[0]} (${e.source})`).join(', ')}.`}</Text>}
-          <Text wrap="wrap">Artificial Analysis key (optional): adds scores and cost per task for each effort.</Text>
-          {hasKey && (
-            <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
-              <Text>Key saved</Text>
-              <Button key="d-key-replace" label={delegationUi.isReplacingKey ? 'Cancel' : 'Replace'} onPress={() => void update($, delegationUiAtom, u => ({ ...u, isReplacingKey: !u.isReplacingKey }))} />
-              <Button key="d-key-remove" label="Remove" onPress={() => void setRatingsKey($, '')} />
-            </Box>
+          {unmatched.length > 0 && openRouter && (
+            <Text dimColor wrap="wrap">{`No scores found for ${unmatched.map(placed).join(', ')}. Open a model above to match it by hand.`}</Text>
           )}
-          {isAsking &&
-            (Input ? (
-              <Input key="d-key" label={hasKey ? 'New key' : 'API key'} value="" submitLabel="save" onSubmit={v => (v.trim() ? void setRatingsKey($, v.trim()) : undefined)} />
+          <Box key="d-key-area" flexDirection="column" marginTop={1}>
+            {hasKey ? (
+              <Box flexDirection="column">
+                <Text dimColor>Artificial Analysis key</Text>
+                <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
+                  <Text color="success">Key saved</Text>
+                  {Input && <Button key="d-key-replace" label={isAsking ? 'Cancel' : 'Replace'} onPress={toggleAsking} />}
+                  <Button key="d-key-remove" label="Remove" onPress={() => void setRatingsKey($, '')} />
+                </Box>
+                {!aa && !isRefreshing && <Text dimColor wrap="wrap">Press Refresh to fetch scores and cost for each effort.</Text>}
+              </Box>
             ) : (
-              <Text dimColor wrap="wrap">To enter a key, use the desktop app or the terminal.</Text>
-            ))}
+              <Box flexDirection="column">
+                <Text dimColor wrap="wrap">Optional: with an Artificial Analysis API key, Refresh also gets scores and cost per task for each effort.</Text>
+                {Input && (
+                  <Box flexDirection="row">
+                    <Button key="d-key-add" label={isAsking ? 'Cancel' : 'Add a key'} onPress={toggleAsking} />
+                  </Box>
+                )}
+              </Box>
+            )}
+            {Input && isAsking && <Input key="d-key" label={hasKey ? 'New key' : 'API key'} value="" submitLabel="save" onSubmit={v => (v.trim() ? void setRatingsKey($, v.trim()) : undefined)} />}
+            {!Input && <Text dimColor wrap="wrap">{`To ${hasKey ? 'replace the' : 'enter a'} key, use the desktop app or the terminal.`}</Text>}
+          </Box>
         </Box>
       )
     }
 
-    const toldCard = () => (
-      <Box key="d-told" {...CARD}>
-        <Text bold>What Claude is told</Text>
-        {d.isOn ? (
-          <Box flexDirection="column" gap={1}>
-            <Text key="d-told-note" dimColor wrap="wrap">{delegationNote(ctx, cat.entries)}</Text>
-            <Text key="d-told-limits" dimColor wrap="wrap">{limitsMessage(ctx, cat.entries, states, now) ?? 'No plan with a reading is low, so no limits message.'}</Text>
+    const toldCard = () => {
+      const isOpen = d.isOn && delegationUi.isToldOpen === true
+      return (
+        <Box key="d-told" {...CARD}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            <Text bold>What Claude is told</Text>
+            {d.isOn && <Button key="d-told-toggle" label={isOpen ? 'Hide' : 'Show'} dimColor onPress={() => setUi(u => ({ ...u, isToldOpen: !u.isToldOpen }))} />}
           </Box>
-        ) : (
-          <Text dimColor wrap="wrap">Delegation is off: Claude is told nothing.</Text>
-        )}
-      </Box>
-    )
+          {!isOpen && (
+            <Text dimColor wrap="wrap">
+              {d.isOn ? 'A note with these settings, and a list of low plans. Changes reach Claude with your next message.' : 'Nothing while delegation is off.'}
+            </Text>
+          )}
+          {isOpen && (
+            <Box flexDirection="column" gap={1}>
+              <Text key="d-told-limits" dimColor wrap="wrap">{limitsMessage(ctx, cat.entries, states, now) ?? 'No plan with a reading is low, so there is no list of low plans.'}</Text>
+              <Text key="d-told-note" dimColor wrap="wrap">{delegationNote(ctx, cat.entries)}</Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
 
     return (
       <Box flexDirection="column" gap={1}>
-        {sectionHead('Delegation', 'Claude starts agents by itself, choosing among the models you tick here.')}
-        {switchCard()}
-        {priorityCard()}
-        {cat.entries.length > WARN_MODELS && <Text color="warning" wrap="wrap">{`${cat.entries.length} models are ticked: above ${WARN_MODELS} the note to Claude gets long.`}</Text>}
-        {cat.left.length > 0 && <Text color="warning" wrap="wrap">{`Left out of the note (${MAX_MODELS} at most): ${cat.left.map(e => e.model).join(', ')}.`}</Text>}
+        {sectionHead(
+          'Delegation',
+          'On: Claude may start agents by itself and choose any model listed here, up to the highest effort you set. That includes pay-per-use models when they suit the work. It asks you before using one because a plan is running low.',
+          <Button key="d-toggle" label={d.isOn ? 'On' : 'Off'} variant={d.isOn ? 'primary' : undefined} onPress={() => set(c => ({ ...c, isOn: !d.isOn }))} />,
+        )}
+        {chooseCard()}
+        {modelsHead()}
         {sources.map(sourceCard)}
         {rulesCard()}
         {ratingsCard()}
@@ -5297,19 +5559,29 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         <Button key="u-toggle" label={usageState.isOn ? 'On' : 'Off'} variant={usageState.isOn ? 'primary' : undefined} onPress={() => void setUsageRecord($, !usageState.isOn)} />
       </Box>
       <Text dimColor wrap="wrap">
-        Tokens, times and limit readings, never prompts, reports or file names, for better estimates later. It stays on this computer.
+        {usageState.isOn
+          ? 'Tokens, times and limit readings of each run, so a later version can estimate what work costs you. Never prompts, reports or file names. It stays on this computer.'
+          : 'Off: nothing new is kept. Earlier files stay until you delete them.'}
       </Text>
-      {usageState.dir && <Text dimColor wrap="wrap">{usageState.dir}</Text>}
+      {usageState.dir && (
+        <Text key="u-dir" size="footnote" dimColor wrap="wrap">
+          {usageState.dir}
+        </Text>
+      )}
       {usageState.error && <Text color="error" wrap="wrap">{usageState.error}</Text>}
       {usageState.isConfirming ? (
-        <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
-          <Text color="warning">Delete the whole record? This cannot be undone.</Text>
-          <Button key="u-delete-yes" label="Delete" onPress={() => void deleteUsageRecord($)} />
-          <Button key="u-delete-no" label="Cancel" onPress={() => void showUsageRecord($)} />
+        <Box flexDirection="column">
+          <Text color="warning" wrap="wrap">
+            Delete the record of every session? This can't be undone.
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Button key="u-delete-yes" label="Delete" onPress={() => void deleteUsageRecord($)} />
+            <Button key="u-delete-no" label="Cancel" onPress={() => void showUsageRecord($)} />
+          </Box>
         </Box>
       ) : (
         <Box flexDirection="row">
-          <Button key="u-delete" label="Delete the record" plain dimColor onPress={() => void showUsageRecord($, { isConfirming: true })} />
+          <Button key="u-delete" label="Delete the record" dimColor onPress={() => void showUsageRecord($, { isConfirming: true })} />
         </Box>
       )}
     </Box>
@@ -5674,6 +5946,13 @@ export const register: Register = on => {
         const now = await $.clock.now()
         const cv = cacheView(s, now)
         return { props: { hours, leftText: cv.keepwarm ? fmtDuration(cv.keepwarm.leftMs) : '' } }
+      }
+    }
+    if (e.element === 'd-priority-slider' && e.data && typeof e.data === 'object' && 'priority' in e.data) {
+      const priority = PRIORITIES.find(p => p === (e.data as { priority?: unknown }).priority)
+      if (priority) {
+        await changeDelegation($, d => ({ ...d, priority }))
+        return { props: prioritySliderProps(delegation) }
       }
     }
     return next(e)
@@ -6405,9 +6684,9 @@ export const register: Register = on => {
       </Box>
     )
 
-    // ---- the top row: keep-warm, routing, settings ----
+    // ---- the top row: keep-warm, delegation, settings ----
 
-    // The keep-warm control shares one row with Routing and Settings: the slider takes the
+    // The keep-warm control shares one row with Delegation and Settings: the slider takes the
     // room the buttons leave (from a 10-cell minimum), and the words "Keep warm" show only
     // where the pane is wide; ♨ alone labels it in a narrow one.
     const kwHours = keepWarmHoursOf(kw?.leftMs)
@@ -6553,12 +6832,6 @@ export const register: Register = on => {
           </Box>
         )
       }
-
-      const reasonBlock = !!c.reason && (
-        <Text key={`why-${c.id}`} dimColor wrap="wrap">
-          Why: {c.reason}
-        </Text>
-      )
 
       // ---- now: the one thing a running agent is on ----
 
@@ -6720,17 +6993,24 @@ export const register: Register = on => {
       return (
         <Box key={c.id} flexDirection="column" borderStyle="round" borderColor={isRunning ? accent : c.status === 'error' ? 'error' : 'subtle'} paddingX={1} rowGap="md">
           {head(
-            <Text wrap="wrap">
-              {who}
-              <Text dimColor>{[agentType, model, c.effort ? `${effortLabel(c.effort).toLowerCase()} effort` : '', c.isExternal ? 'started outside agent-deck' : ''].filter(Boolean).map(x => ` · ${x}`).join('')}</Text>
-            </Text>,
+            <Box flexDirection="column">
+              <Text wrap="wrap">
+                {who}
+                <Text dimColor>{[agentType, model, c.effort ? `${effortLabel(c.effort).toLowerCase()} effort` : '', c.isExternal ? 'started outside agent-deck' : ''].filter(Boolean).map(x => ` · ${x}`).join('')}</Text>
+              </Text>
+              {c.reason && (
+                <Text key={`why-${c.id}`} wrap="wrap">
+                  <Text dimColor>Why: </Text>
+                  {c.reason}
+                </Text>
+              )}
+            </Box>,
           )}
           {c.error && (
             <Text color="error" wrap="wrap">
               {c.error}
             </Text>
           )}
-          {reasonBlock}
           {nowBlock}
           {doneBlock}
           {messageBlock}
@@ -6837,7 +7117,13 @@ export const register: Register = on => {
     )
 
     const paneCtx: Ctx = { delegation: delegationState, harnesses: hs, isCodexOn, codexModels: codexFound?.chosen?.models ?? [], codexDefault: codexDefaults.model, rows: ratingRows(ratings) }
-    const limitLines = delegationState.isOn ? paneLimitLines(paneCtx, catalogue(paneCtx).entries, states, now) : []
+    // One line per limited plan, in the order of `limitedPlans`, which knows how bad each is.
+    const paneEntries = delegationState.isOn ? catalogue(paneCtx).entries : []
+    const lowPlans = delegationState.isOn ? limitedPlans(paneCtx, paneEntries, states, now) : []
+    const limitLines = lowPlans.length ? paneLimitLines(paneCtx, paneEntries, states, now) : []
+    const stepName = PRIORITY_NAMES[delegationState.priority]
+    // A narrow pane drops the word while it is on, as Keep warm does: the step and the highlight say it.
+    const delegationText = !delegationState.isOn ? 'Delegation off' : cols >= KEEP_WARM_WORDS_FROM ? `Delegation · ${stepName}` : stepName
 
     return (
       <Box flexDirection="column" gap={0}>
@@ -6845,10 +7131,12 @@ export const register: Register = on => {
           {keepWarmControls}
           <Button
             key="d-toggle-main"
-            label={`${ICON.delegation} Delegation ${delegationState.isOn ? `· ${PRIORITY_NAMES[delegationState.priority]}` : 'off'}`}
+            label={delegationState.isOn ? `Delegation is on, ${stepName}: turn it off` : 'Delegation is off: turn it on'}
             variant={delegationState.isOn ? 'primary' : undefined}
             onPress={() => void changeDelegation($, d => ({ ...d, isOn: !delegationState.isOn }))}
-          />
+          >
+            {`${ICON.delegation} ${delegationText}`}
+          </Button>
           <Button
             key="h-open"
             label={`${ICON.settings} Settings`}
@@ -6858,12 +7146,25 @@ export const register: Register = on => {
         {cacheBox}
         {limitsBlock}
         {limitLines.length > 0 && (
-          <Box key="delegation-limits" flexDirection="column" paddingX={1}>
-            {limitLines.map((line, i) => (
-              <Text key={`d-limit-${i}`} dimColor wrap="wrap">
-                {line}
-              </Text>
-            ))}
+          <Box key="delegation-limits" flexDirection="column" marginBottom={1}>
+            {limitLines.map((line, i) => {
+              // The plan and its state stand out; what Claude does about it follows quietly.
+              const head = line.slice(0, line.indexOf('.') + 1)
+              const color = lowPlans[i]?.level === 'usedUp' ? 'error' : 'warning'
+              return (
+                <Box key={`d-limit-row-${i}`} flexDirection="row">
+                  <Box width={2} flexShrink={0}>
+                    <Text color={color}>⚠</Text>
+                  </Box>
+                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                    <Text key={`d-limit-${i}`} wrap="wrap">
+                      <Text color={color}>{head}</Text>
+                      <Text dimColor>{line.slice(head.length)}</Text>
+                    </Text>
+                  </Box>
+                </Box>
+              )
+            })}
           </Box>
         )}
         {list.length === 0 && <Text dimColor>No subagents yet. Codex, Claude and harness runs appear here.</Text>}

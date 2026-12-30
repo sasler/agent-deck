@@ -65,6 +65,38 @@ export const sliderThumbAt = (hours: number, columns: number): number => {
   return Math.round((clampKeepWarmHours(hours) / MAX_KEEPWARM_HOURS) * (columns - 1))
 }
 
+// ---------- the delegation slider: five steps from lowest cost to most intelligent ----------
+
+export const PRIORITY_STEPS = 5
+/** Room for the longest step name, "Most intelligent". */
+export const PRIORITY_LABEL_COLS = 16
+const PRIORITY_MIN_TRACK_COLS = 9
+const PRIORITY_MAX_TRACK_COLS = 33
+
+/** The nearest whole step, 1 to 5. */
+export const clampPriority = (step: number): number =>
+  Number.isFinite(step) ? Math.min(PRIORITY_STEPS, Math.max(1, Math.round(step))) : 3
+
+/**
+ * How the delegation slider splits a region `columns` wide. The track is always a multiple of four
+ * cells plus one, so the five stops are evenly spaced. A region too narrow for the step's name
+ * shows "3/5"; one with a wide enough track names the two ends under it.
+ */
+export const priorityLayout = (columns: number): { track: number; hasName: boolean; hasEnds: boolean } => {
+  const cols = Number.isFinite(columns) && columns > 0 ? Math.floor(columns) : 38
+  const hasName = cols >= PRIORITY_MIN_TRACK_COLS + 1 + PRIORITY_LABEL_COLS
+  const room = cols - 1 - (hasName ? PRIORITY_LABEL_COLS : 3)
+  const track = Math.min(PRIORITY_MAX_TRACK_COLS, Math.max(PRIORITY_MIN_TRACK_COLS, room))
+  return { track: Math.floor((track - 1) / 4) * 4 + 1, hasName, hasEnds: hasName && track >= 21 }
+}
+
+/** The step nearest a pointer position on the track. */
+export const priorityAt = (x: number, track: number): number => clampPriority((x / (track - 1)) * (PRIORITY_STEPS - 1) + 1)
+
+/** The cell a step's stop sits on. */
+export const priorityStopAt = (step: number, track: number): number =>
+  Math.round(((clampPriority(step) - 1) / (PRIORITY_STEPS - 1)) * (track - 1))
+
 const FIVE_MIN = 5 * 60_000
 
 /**
