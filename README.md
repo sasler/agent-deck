@@ -150,7 +150,7 @@ While it is on, Claude may start agents without asking you first, on any model y
 
 - **Cost or intelligence.** A slider with five steps: 1 uses the cheapest model likely to get the work right, 5 the strongest one, with second opinions on decisions that are costly to get wrong.
 - **Highest effort.** Claude doesn't go above it unless you ask for more effort in chat. It starts at **High**, and each source can have its own under **Options**.
-- **Models Claude may use.** One card for each source: Claude subagents, Codex and every harness that is switched on. Add the models you want and remove the rest. A model that isn't listed still runs when you name it in chat. Open a model to add a note for Claude, enter your own coding score, or correct which rated model it is matched with.
+- **Models Claude may use.** One card for each source: Claude subagents, Codex and every harness that is switched on. Add the models you want and remove the rest. A model that isn't listed runs only when you name it in chat: agent-deck stops the first start and asks Claude to check that you did. Open a model to add a note for Claude, enter your own coding score, or correct which rated model it is matched with.
 - **Rules.** Plain sentences, such as `Images always go to Codex`. They come before Claude's own choice.
 - **What Claude is told** shows the exact text Claude gets.
 
