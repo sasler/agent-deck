@@ -2490,8 +2490,11 @@ test('agent_run passes an effort to a CLI that takes one, and a CLI without one 
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   const call = async (input: Record<string, unknown>) =>
     JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: `e-${specs.length}`, prompt: 'draw it', ...input } as never))
-  expect(await call({ harness: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' })).toMatch(/Antigravity run \S+ started in the background \(model gemini-4-neon-high, effort high\)/)
-  expect(specs.at(-1)).toEqual(expect.arrayContaining(['--effort', 'high', '--model', 'gemini-4-neon-high']))
+  expect(await call({ harness: 'antigravity', model: 'gemini-4-neon', effort: 'high' })).toMatch(/Antigravity run \S+ started in the background \(model gemini-4-neon, effort high\)/)
+  expect(specs.at(-1)).toEqual(expect.arrayContaining(['--effort', 'high', '--model', 'gemini-4-neon']))
+  // An id that ends in an effort takes no separate one: agy refuses the two together.
+  expect(await call({ harness: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' })).toMatch(/\(model gemini-4-neon-high\)/)
+  expect(specs.at(-1)).not.toContain('--effort')
   const before = specs.length
   expect(await call({ harness: 'gemini', effort: 'high' })).toMatch(/not started\. Gemini's CLI takes no effort setting/)
   expect(specs.length).toBe(before)

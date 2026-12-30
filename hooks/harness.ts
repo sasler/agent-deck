@@ -942,12 +942,15 @@ export const harnessCommand = (h: Harness, v: HarnessArgValues): { args: string[
   if (error) throw new Error(error)
   const { model, tier } = copilotRouting(h, v)
   // An effort the CLI doesn't take is left out; one the arguments place themselves goes through {effort}.
-  const effort = v.effort && harnessEfforts(h).includes(v.effort) ? v.effort : undefined
+  // Antigravity refuses an effort beside a model id that already ends in one.
+  const isInId = h.parser === 'antigravity' && /[-_](?:minimal|low|medium|high|xhigh|max)$/i.test(model ?? '')
+  const effort = !isInId && v.effort && harnessEfforts(h).includes(v.effort) ? v.effort : undefined
   const hasEffortSlot = /\{effort\}/.test(h.args)
   const promptMark = '\0agent-deck-prompt\0'
   if (h.parser !== 'copilot') {
     const args = expandArgs(h.args, { ...v, model, effort, prompt: v.prompt ? promptMark : v.prompt })
     if (effort && !hasEffortSlot) placeEffort(args, h.parser, effort, promptMark)
+    if (isInId) removeArg(args, '--effort')
     return { args: args.map(a => a.split(promptMark).join(v.prompt)) }
   }
   const values = { prompt: v.prompt, model: tier ? 'auto' : model, session: v.session, cwd: v.cwd, effort }

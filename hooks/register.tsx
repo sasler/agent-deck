@@ -140,7 +140,9 @@ import {
   delegationContext,
   delegationNote,
   effortLimit,
+  agyModelFor,
   effortOfId,
+  isAgy,
   effortToPass,
   fmtPrice,
   limitFor,
@@ -453,6 +455,8 @@ const winPath = (p: string) => p.replace(/\//g, '\\')
 
 type RunMeta = {
   id: string
+  /** Started before a /clear; its report says so. */
+  isFromBeforeClear?: boolean
   title: string
   cwd: string
   sessionId: string
@@ -1602,8 +1606,8 @@ const finishRun = async ($: $T, run: Run, outcome: RunOutcome) => {
   const elapsed = fmtElapsed((card?.endedAt ?? (await $.clock.now())) - run.startedAt)
   const head =
     outcome.status === 'done'
-      ? `Background Codex run ${run.id} ("${run.title}") finished after ${elapsed}. Its report:`
-      : `Background Codex run ${run.id} ("${run.title}") failed after ${elapsed}: ${outcome.error ?? 'unknown error'}${outcome.report ? '\n\nIts last message:' : ''}`
+      ? `Background Codex run ${run.id} ("${run.title}")${sinceClear(run)} finished after ${elapsed}. Its report:`
+      : `Background Codex run ${run.id} ("${run.title}")${sinceClear(run)} failed after ${elapsed}: ${outcome.error ?? 'unknown error'}${outcome.report ? '\n\nIts last message:' : ''}`
   const text = `[agent-deck] ${head}\n\n${outcome.report}\n\n${footerOf(run, card)}`.trim()
   run.isDelivered = await deliverReport(
     $,
@@ -1694,6 +1698,8 @@ const AGENT_RESULT_TOOL = `mcp__${PLUGIN}__agent_result`
 
 type HarnessRunMeta = {
   id: string
+  /** Started before a /clear; its report says so. */
+  isFromBeforeClear?: boolean
   harness: string
   name: string
   color: string
@@ -2432,6 +2438,9 @@ const finishHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard, code: n
   await deliverHarnessRun($, run, card)
 }
 
+/** What a report says of a run that was started before the conversation was cleared. */
+const sinceClear = (run: { isFromBeforeClear?: boolean }) => (run.isFromBeforeClear ? ', started before /clear,' : '')
+
 const deliverHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard) => {
   if (run.sessionId !== sessionId) {
     run.isDelivered = true
@@ -2442,8 +2451,8 @@ const deliverHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard) => {
   const elapsed = fmtElapsed((card.endedAt ?? (await $.clock.now())) - run.startedAt)
   const report = harnessReport(run, card)
   const head = isOk
-    ? `Background ${run.name} run ${run.id} ("${run.title}") finished after ${elapsed}. Its report:`
-    : `Background ${run.name} run ${run.id} ("${run.title}") failed after ${elapsed}: ${card.error ?? 'unknown error'}${report ? '\n\nIts last output:' : ''}`
+    ? `Background ${run.name} run ${run.id} ("${run.title}")${sinceClear(run)} finished after ${elapsed}. Its report:`
+    : `Background ${run.name} run ${run.id} ("${run.title}")${sinceClear(run)} failed after ${elapsed}: ${card.error ?? 'unknown error'}${report ? '\n\nIts last output:' : ''}`
   const text = `[agent-deck] ${head}\n\n${report}\n\n${harnessFooter(run, card)}`.trim()
   run.isDelivered = await deliverReport(
     $,
@@ -4046,6 +4055,7 @@ const registerCache = (on: On) => {
   // /clear, a resume or a fork: the resume fields say how old the cache is.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
+    await followSession($, e.source).catch(() => undefined)
     gen++
     if (e.source === 'clear' || e.source === 'compact') forgetSent()
     if (e.source === 'clear') {
@@ -4057,6 +4067,13 @@ const registerCache = (on: On) => {
       return r
     }
     if (e.source === 'resume' || e.source === 'fork') {
+      const sid = await $.session.id()
+      if (s.sid && s.sid !== sid) {
+        disarm()
+        const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
+        const deadline = typeof saved === 'number' && saved > (await $.clock.now()) ? saved : 0
+        s = { ...freshCache(sid), guard: s.guard, ttlMs: s.ttlMs, deadline }
+      }
       if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
       if (typeof e.seconds_since_last_response === 'number') s.lastRequestAt = (await $.clock.now()) - e.seconds_since_last_response * 1000
       if (typeof e.model === 'string') s.model = e.model
@@ -4121,6 +4138,8 @@ const registerCache = (on: On) => {
   // The guard: only the first character of the prompt is read, for a slash.
   // A prompt that goes through also carries the delegation note and limits when the model doesn't have them yet.
   on('prompt.submit', async ($, e, next) => {
+    // Should the new conversation's start go unheard, the first prompt takes the new id up.
+    if (leftBy) await followSession($, leftBy).catch(() => undefined)
     const reportKey = e.origin.kind === 'plugin' ? reportRunKey(e.text) : undefined
     if (reportKey && (await isRunDelivered($, reportKey))) {
       return { drop: 'agent-deck: report already delivered' }
@@ -4190,6 +4209,98 @@ const registerCache = (on: On) => {
     }
     return r
   })
+}
+
+/** Fills the pane's cards for this session: from the live atom after a reload, else from the store. */
+const restoreCards = async ($: $T, isSameProcess: boolean, legacyCards?: unknown) => {
+  const now = await $.clock.now()
+  const fromAtom = isSameProcess ? await read($, agents) : []
+  cards.clear()
+  threadToCard.clear()
+  restoredWatermark.clear()
+  const perSessionRaw = isSameProcess ? undefined : await $.store.get(cardsKey(sessionId)).catch(() => undefined)
+  const initial = isSameProcess
+    ? fromAtom
+    : perSessionRaw !== undefined
+      ? loadSingleSessionCards(perSessionRaw, MAX_OUTPUT)
+      : loadSessionCards(legacyCards, sessionId, MAX_OUTPUT)
+  for (const raw of initial) {
+    // On a hot reload (cards came from $.state), running Claude subagents are still alive;
+    // on a fresh start (loaded from $.store), they aren't. Stale external Codex cards still stop.
+    const c = restoreCard(raw, now, STALE_MS, isSameProcess)
+    cards.set(c.id, c)
+    if (c.threadId) threadToCard.set(c.threadId, c.id)
+    // Keep a timestamp watermark only for restored Codex cards that had no saved byte offset.
+    if (c.provider === 'codex' && c.rolloutOffset === undefined && c.lastEventAt !== undefined) {
+      restoredWatermark.set(c.id, c.lastEventAt)
+    }
+  }
+}
+
+/**
+ * /clear and resume end a session while the process goes on under another id, and no session.start
+ * follows. session.end notes why; this takes the new id up and carries on, or loads the resumed one.
+ */
+let leftBy: 'clear' | 'resume' | undefined
+let following: Promise<void> | undefined
+
+const followSession = ($: $T, source: string): Promise<void> => {
+  following ??= (async () => {
+    if (!sessionId) return
+    const sid = await $.session.id()
+    const isResume = source === 'resume' || leftBy === 'resume'
+    if (sid === sessionId && !leftBy) return
+    leftBy = undefined
+    const from = sessionId
+    const oldControl = await watchControlPath($)
+    sessionId = sid
+    stopWatcher()
+    lastLimitRecords.clear()
+    memory.clear()
+    sent = {}
+    if (isResume) {
+      // Another conversation: its own cards and runs.
+      await restoreCards($, false)
+      const root = await runsRoot($)
+      if (root) await loadRuns($, root)
+      await loadHarnessRuns($)
+      await update($, foreignCodexAtom, () => [])
+    } else if (from !== sid) {
+      await carryRuns($, from, sid)
+      const control = await watchControlPath($)
+      const claims = oldControl ? await readText($, oldControl) : undefined
+      if (control && claims && !(await $.fs.exists(control))) await $.fs.write(control, claims).catch(() => undefined)
+    }
+    await persist($, true)
+    if (anyRunning()) startTicking($)
+    if (codexOn) await startCodexWatcher($)
+    // What the pane reads is written again, and the limits are read at once.
+    await update($, delegationAtom, () => delegation)
+    await update($, limitStatesAtom, () => limitStates)
+    await loadMeters($).catch(() => undefined)
+    await loadRatingsFile($).catch(() => undefined)
+    await showUsageRecord($).catch(() => undefined)
+    void refreshClaudeLimits($)
+    void startCopilotLimits($)
+    startAgyLimits($)
+    startCodexLimits($)
+  })().finally(() => {
+    following = undefined
+  })
+  return following
+}
+
+/** Runs still to report when /clear came report to the conversation that follows it, and say so. */
+const carryRuns = async ($: $T, from: string, to: string) => {
+  for (const run of [...runs.values(), ...hruns.values()]) {
+    if (run.sessionId !== from || run.isDelivered) continue
+    run.sessionId = to
+    run.isFromBeforeClear = true
+    const file = `${run.dir}/meta.json`
+    const raw = await readText($, file)
+    if (!raw) continue
+    await $.fs.write(file, JSON.stringify({ ...JSON.parse(raw), sessionId: to, isFromBeforeClear: true })).catch(() => undefined)
+  }
 }
 
 /** `/agent-deck delegation [on | off | status | 1-5]`. */
@@ -5856,23 +5967,7 @@ export const register: Register = on => {
         await $.store.delete(KEY_CARDS)
       } catch {}
     }
-    const perSessionRaw = isSameProcess ? undefined : await $.store.get(cardsKey(sessionId)).catch(() => undefined)
-    const initial = isSameProcess
-      ? fromAtom
-      : perSessionRaw !== undefined
-        ? loadSingleSessionCards(perSessionRaw, MAX_OUTPUT)
-        : loadSessionCards(legacyCards, sessionId, MAX_OUTPUT)
-    for (const raw of initial) {
-      // On a hot reload (cards came from $.state), running Claude subagents are still alive;
-      // on a fresh start (loaded from $.store), they aren't. Stale external Codex cards still stop.
-      const c = restoreCard(raw, now, STALE_MS, isSameProcess)
-      cards.set(c.id, c)
-      if (c.threadId) threadToCard.set(c.threadId, c.id)
-      // Keep a timestamp watermark only for restored Codex cards that had no saved byte offset.
-      if (c.provider === 'codex' && c.rolloutOffset === undefined && c.lastEventAt !== undefined) {
-        restoredWatermark.set(c.id, c.lastEventAt)
-      }
-    }
+    await restoreCards($, isSameProcess, legacyCards)
     await $.command.register({
       name: 'agent-deck',
       description: 'Open the Agents pane; delegation on|off|status|1-5 sets delegation (agent-deck)',
@@ -5934,13 +6029,24 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    isSessionOver = true
+    // /clear and resume leave the process running: its pollers and watcher stay on.
+    const goesOn = e.reason === 'clear' || e.reason === 'resume'
+    if (!goesOn) isSessionOver = true
     if (flushPending || cardSaveTimer) await persist($, true)
     else await cardSavePromise?.catch(() => undefined)
     cardSaveTimer?.cancel()
     cardSaveTimer = undefined
     await releaseUnsentClaims($).catch(() => undefined)
     await flushUsage($).catch(() => undefined)
+    if (goesOn) {
+      leftBy = e.reason as 'clear' | 'resume'
+      cacheSessionEnd()
+      // The left conversation's runs wait for it: they are picked up again when it is resumed.
+      if (e.reason === 'resume') {
+        for (const map of [runs, hruns]) for (const [id, run] of map) if (run.sessionId === e.sessionId) map.delete(id)
+      }
+      return next(e)
+    }
     stopWatcher()
     cacheTicker?.cancel()
     cacheSessionEnd()
@@ -6040,7 +6146,7 @@ export const register: Register = on => {
     if (!e.fork && !e.workflow && !e.resume && !e.isTeammate) {
       await syncSettings($).catch(() => undefined)
       const call = agentCalls.get(e.tool_use_id)
-      const check = await gate($, { source: 'claude', model: e.model ?? e.parentModel, effort: call?.effort }).catch(() => undefined)
+      const check = await gate($, { source: 'claude', model: e.model ?? e.parentModel, isInherited: !e.model, effort: call?.effort }).catch(() => undefined)
       if (check?.deny) return { deny: `agent-deck: ${check.deny}` }
       if (call) call.mention = check?.mention
     }
@@ -6237,7 +6343,8 @@ export const register: Register = on => {
 
     const check = await gate($, {
       source: 'codex',
-      model,
+      // As given: with none, the check takes the default and says so.
+      model: input.model,
       effort: input.effort,
       isResume: !!input.resume,
     })
@@ -6334,24 +6441,39 @@ export const register: Register = on => {
       return { deny: `agent-deck: no harness "${input.harness}". ${ids.length ? `Enabled: ${ids.join(', ')}.` : 'None is enabled: add one under ⚙ Settings in the Agents pane.'}` }
     }
     if (!h.isEnabled) return { deny: `agent-deck: the ${h.name} harness is switched off in the Agents pane.` }
+    // An Antigravity id that ends in an effort is how that effort is chosen: no separate one goes with it.
+    let byId: string | undefined
+    const named = input.model ?? h.model
+    const own = isAgy(h) && named ? effortOfId(named) : undefined
+    if (own && named) {
+      const asked = input.effort
+      delete input.effort
+      if (!input.resume && asked && asked !== own) {
+        const runs = agyModelFor(named, asked, (h.models ?? []).map(m => m.id), delegation.isOn ? effortLimit(delegation, h.id) : undefined)
+        input.model = runs
+        byId = runs === named ? `${named} sets its own effort, so it runs at ${own}, not ${asked}.` : `${runs} runs, not ${named}: that model's name sets the effort.`
+      }
+    }
     const effortError = effortProblem(h, input.effort)
     if (effortError) return { deny: `agent-deck: not started. ${effortError}` }
-    const model = input.model ?? (input.autoTier && h.parser === 'copilot' ? 'auto' : h.model)
+    const asked = input.model ?? (input.autoTier && h.parser === 'copilot' ? 'auto' : undefined)
+    const model = asked ?? h.model
     const check = await gate($, {
       source: h.id,
-      model,
+      model: asked,
       effort: input.effort,
       isResume: !!input.resume,
     })
     if (check.deny) return { deny: `agent-deck: ${check.deny}` }
     // The harness's arguments ask for more effort than allowed: the limit goes instead. Fusion keeps its CLI's own.
-    if (delegation.isOn && !input.effort && !(h.parser === 'copilot' && isFusionModel(model))) {
+    if (delegation.isOn && !own && !input.effort && !(h.parser === 'copilot' && isFusionModel(model))) {
       input.effort = effortToPass(input.effort, argsEffort(h), harnessEfforts(h), effortLimit(delegation, h.id))
     }
     const run = await launchHarnessRun($, h, input)
     return {
       result:
         `${h.name} run ${run.id} started in the background (model ${run.model ?? 'default'}${run.effort ? `, effort ${run.effort}` : ''}). ` +
+        (byId ? `${byId} ` : '') +
         (check.mention ? `${check.mention} ` : '') +
         `Its report will arrive as a new message when it finishes; don't wait or poll for it. ` +
         `Continue with other work, or end your turn if there is nothing else to do. agent_result with id "${run.id}" shows its progress.`,

@@ -117,6 +117,17 @@ export const effortLimit = (d: Delegation, source: string): Effort => d.maxEffor
 export const effortOfId = (id: string): Effort | undefined =>
   id.toLowerCase().match(/[-_](minimal|low|medium|high|xhigh|max)$/)?.[1] as Effort | undefined
 
+/**
+ * The Antigravity id that runs for the effort asked. An id that ends in an effort takes no other one, so
+ * the sibling with that effort runs when the CLI lists it and it is within `limit`, else the id named.
+ */
+export const agyModelFor = (model: string, effort: string | undefined, known: readonly string[], limit: Effort | undefined): string => {
+  const own = effortOfId(model)
+  if (!own || !effort || effort === own || (limit && isAboveEffort(effort, limit))) return model
+  const sibling = `${model.slice(0, -own.length)}${effort}`
+  return known.find(id => id.toLowerCase() === sibling.toLowerCase()) ?? model
+}
+
 /** The efforts a source's CLI takes. */
 export const sourceEfforts = (source: string, harnesses: readonly Harness[]): readonly string[] => {
   if (source === 'claude') return SUBAGENT_EFFORTS
@@ -861,15 +872,27 @@ When to delegate: work that stands on its own, can run beside yours, needs a fre
 
 const NOTE_REST = `Limits: the person has several subscriptions and wants them to last. When a plan is marked low, use a similar model on another plan: the same model elsewhere first, then one of similar strength that can do the job. Stay on a low plan if nothing similar is free on another plan, a rule of the person's says so, or you are resuming an agent there. Don't use a plan marked used up unless the person agrees: going on may cost extra. If every plan is low, or every plan except Claude is used up, say so in your reply before starting anything large, do only the delegated work that is needed and keep it small.
 
-Pay per use: you may choose a listed pay-per-use model when it is the right one for the work, but take a plan when both would do equally well. Never move work to one because a plan is low or used up without asking the person first. The test: would you have chosen it if no plan were low? If not, ask. Say which model, why, and its price, and offer: yes for this work, yes until the limit resets, or no. A yes covers only what they agreed to. If nobody answers, leave that work undone and say so. A model the person names in chat needs no further question.
+Pay per use: you may choose a listed pay-per-use model when it is the right one for the work, but take a plan when both would do equally well. Never move work to one because a plan is low or used up without asking the person first. The test: would you have chosen it if no plan were low? If not, ask. Say which model, why, and its price, and offer: yes for this work, yes until the limit resets, or no. A yes covers only what they agreed to. If nobody answers, leave that work undone and say so. A model the person names in chat needs no further question.`
 
-How to start one:
-- Claude subagent: the Agent tool with \`model\` and \`effort\`. Start its prompt with one line, "Why this agent (review): …", with the kind of work in the bracket: ${USAGE_KINDS.join(', ')}.
-- Codex: the codex tool, not \`codex exec\` in a shell.
-- The others: agent_run with \`harness\`, \`model\` and \`effort\`.
-- Give codex and agent_run a \`reason\`, one short line the person sees on the card (if a limit made you choose it, name the limit), and a \`kind\`, one of the same words.
-Write a complete brief and run it in the background. Check its report before you call the work done. If an agent fails, choose another and say so in one line.
-An agent that plans changes no files and ends with its open questions. Put those to the person, then resume the same agent with the answers.`
+/** How to start each kind that has a listed model, and which sources have none. */
+const howToStart = (ctx: Ctx, listed: readonly Entry[]): string => {
+  const has = (id: string) => listed.some(e => e.source === id)
+  const sources = sourcesOf(ctx)
+  const none = sources.filter(s => !has(s.id)).map(s => (s.id === 'claude' || s.id === 'codex' ? s.title : s.id))
+  const hasOthers = sources.some(s => s.harness && has(s.id))
+  const isByName = listed.some(e => isAgy(ctx.harnesses.find(h => h.id === e.source)) && e.ids.some(effortOfId))
+  return [
+    'How to start one:',
+    ...(has('claude') ? [`- Claude subagent: the Agent tool with \`model\` and \`effort\`. Start its prompt with one line, "Why this agent (review): …", with the kind of work in the bracket: ${USAGE_KINDS.join(', ')}.`] : []),
+    ...(has('codex') ? ['- Codex: the codex tool, not `codex exec` in a shell.'] : []),
+    ...(hasOthers ? ['- The others: agent_run with `harness`, `model` and `effort`.'] : []),
+    ...(isByName ? ['- A model whose name ends in its effort (such as -medium) is chosen by that name: give no separate `effort` with it.'] : []),
+    ...(has('codex') || hasOthers ? ['- Give codex and agent_run a `reason`, one short line the person sees on the card (if a limit made you choose it, name the limit), and a `kind`, one of the same words.'] : []),
+    ...(none.length ? [`- No model is listed for ${none.join(', ')}: use ${none.length === 1 ? 'it' : 'them'} only when the person names one.`] : []),
+    `Write a complete brief and run it in the background. Check its report before you call the work done. If an agent fails, choose another and say so in one line.
+An agent that plans changes no files and ends with its open questions. Put those to the person, then resume the same agent with the answers.`,
+  ].join('\n')
+}
 
 export const OFF_NOTE = 'agent-deck delegation is now off: ignore the earlier agent-deck note and limits, and place work as usual.'
 
@@ -951,6 +974,7 @@ export const delegationNote = (ctx: Ctx, entries: readonly Entry[] = catalogue(c
     NOTE_INTRO,
     PRIORITY_BLOCKS[ctx.delegation.priority],
     NOTE_REST,
+    howToStart(ctx, listed),
     [catalogueHeading(listed), '', ...(lines.length ? lines : ['(No model is ticked: use one only when the person names it.)'])].join('\n'),
     ...(rules.length ? [["The person's rules, which come before your own choice:", ...rules.map(r => `- ${r}`)].join('\n')] : []),
     effortLine(ctx),
@@ -985,8 +1009,10 @@ export type StartRequest = {
   source: string
   model?: string
   effort?: string
-  /** A resume is never refused over effort, and only a used-up plan stops it. */
+  /** A resume is never refused over effort or the list, and only a used-up plan stops it. */
   isResume?: boolean
+  /** A Claude subagent with no model given: it runs the main model or its type's, which is not held to the list. */
+  isInherited?: boolean
 }
 
 export type StartCheck = {
@@ -1067,16 +1093,39 @@ const limitRefusal = (req: StartRequest, ctx: Ctx, states: LimitStates, now: num
   }
 }
 
-/** The checks at a start, the effort limit and the plan's limits, in one refusal. */
+/** A model the person has not listed for this source: refused once for each, as they may have named it in chat. */
+const unlistedRefusal = (req: StartRequest, ctx: Ctx, memory: ReadonlySet<string>): { text?: string; remember?: string } => {
+  if (req.isResume || req.isInherited) return {}
+  const source = sourcesOf(ctx).find(s => s.id === req.source)
+  if (!source) return {}
+  const { entries, left } = catalogue(ctx)
+  const mine = [...entries, ...left].filter(e => e.source === source.id)
+  const model = req.model || source.defaultModel
+  // Claude's families and Antigravity's effort variants go by their key, other sources by the exact id.
+  const byKey = source.id === 'claude' || isAgy(source.harness)
+  const isListed = model ? mine.some(e => e.allIds.includes(model) || (byKey && e.key === settingsKey(source.id, model, ctx.harnesses))) : mine.length > 0
+  const key = `unlisted:${source.id}:${model}`
+  if (isListed || memory.has(key)) return {}
+  const names = mine.filter(e => !e.isAbove).flatMap(e => e.ids).filter(Boolean)
+  const what = req.model ? req.model : model ? `the default model, ${model},` : 'the default model'
+  const instead = names.length ? `Listed there: ${names.slice(0, 8).join(', ')}. Use one of those` : 'No model is listed there. Use a listed one elsewhere'
+  return {
+    remember: key,
+    text: `${what} on ${source.id} isn't on the person's list. ${instead}, or, if the person named it, call again with the same model.`,
+  }
+}
+
+/** The checks at a start, the effort limit, the list and the plan's limits, in one refusal. */
 export const checkStart = (req: StartRequest, ctx: Ctx, states: LimitStates, now: number, memory: ReadonlySet<string>): StartCheck => {
   if (!ctx.delegation.isOn) return { remember: [], forget: [] }
   const effort = effortRefusal(req, ctx, now, memory)
   const limit = limitRefusal(req, ctx, states, now, memory)
-  const reasons = [limit.text, effort.text].filter(Boolean)
+  const unlisted = unlistedRefusal(req, ctx, memory)
+  const reasons = [unlisted.text, limit.text, effort.text].filter(Boolean)
   return {
     ...(reasons.length ? { deny: `Not started: ${reasons.join(' Also, ')}` } : {}),
     ...(limit.mention ? { mention: limit.mention } : {}),
-    remember: [...limit.remember, ...(effort.remember ? [effort.remember] : [])],
+    remember: [...limit.remember, ...(unlisted.remember ? [unlisted.remember] : []), ...(effort.remember ? [effort.remember] : [])],
     // An allowance is kept while something else still refuses the start.
     forget: effort.used && !reasons.length ? [effort.used] : [],
   }

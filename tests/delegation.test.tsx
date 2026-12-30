@@ -7,6 +7,7 @@ import {
   LIMITS_HEAD,
   MAX_MODELS,
   OFF_NOTE,
+  agyModelFor,
   catalogue,
   checkStart,
   delegationContext,
@@ -351,7 +352,7 @@ type TestBody = Extract<Parameters<typeof test>[1], (...args: never[]) => unknow
 type TestEngine = Parameters<TestBody>[0]
 type TestOn = Parameters<TestBody>[1]
 
-const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?: () => number; files?: Map<string, string>; argv?: string[][]; onRun?: (argv: readonly string[]) => string | undefined | Promise<string | undefined>; windows?: () => object[] } = {}) => {
+const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?: () => number; files?: Map<string, string>; argv?: string[][]; onRun?: (argv: readonly string[]) => string | undefined | Promise<string | undefined>; windows?: () => object[]; sid?: () => string } = {}) => {
   const store = new Map(Object.entries(entries))
   const files = opts.files ?? new Map<string, string>()
   const written: string[] = []
@@ -370,7 +371,7 @@ const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?:
     atoms.push(JSON.stringify(e))
     return next(e)
   })
-  on('session.id', () => ({ value: 'sid-delegation' }))
+  on('session.id', () => ({ value: opts.sid?.() ?? 'sid-delegation' }))
   on('session.cwd', () => ({ value: 'project' }))
   on('session.root', () => ({ value: 'project' }))
   on('session.model', () => ({ value: 'claude-sonnet-5-6' }))
@@ -955,4 +956,162 @@ test('a score with no effort stated is labelled so, is never compared, and the p
   const low = states({ codex: [weekly(85)] })
   expect(limitsMessage(c, list(c), low, NOW)).toContain('no scores to compare')
   expect(paneLimitLines(c, list(c), low, NOW)[0]).toContain('There is no score to compare')
+})
+
+// ---------- Antigravity's effort in the id, and models that aren't listed ----------
+
+const NEONS = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh'].map(id => ({ id }))
+
+test('the sibling id runs for another effort, when it is listed and within the limit', () => {
+  const ids = NEONS.map(m => m.id)
+  expect(agyModelFor('gemini-4-neon-medium', 'low', ids, 'high')).toBe('gemini-4-neon-low')
+  expect(agyModelFor('gemini-4-neon-medium', 'xhigh', ids, 'high')).toBe('gemini-4-neon-medium')
+  expect(agyModelFor('gemini-4-neon-medium', 'xhigh', ids, undefined)).toBe('gemini-4-neon-xhigh')
+  expect(agyModelFor('gemini-4-neon-medium', 'max', ids, undefined)).toBe('gemini-4-neon-medium')
+  expect(agyModelFor('gemini-4-neon', 'low', ids, 'high')).toBe('gemini-4-neon')
+})
+
+test('the note names only the ways that have a listed model, and says how an id with its effort is chosen', () => {
+  const agy = preset('antigravity', { models: NEONS })
+  const none = delegationNote({ ...ctx({ picks: { claude: ['opus'], codex: [], antigravity: [] } }, [agy]), codexDefault: 'gpt-6.1-terra' })
+  expect(none).toContain('- Claude subagent: the Agent tool')
+  expect(none).not.toContain('- Codex: the codex tool')
+  expect(none).not.toContain('agent_run with')
+  expect(none).not.toContain('ends in its effort')
+  expect(none).toContain('No model is listed for Codex, antigravity: use them only when the person names one.')
+  const some = delegationNote(ctx({ picks: { claude: [], antigravity: ['gemini-4-neon-medium'] } }, [agy]))
+  expect(some).not.toContain('- Claude subagent: the Agent tool')
+  expect(some).toContain('- The others: agent_run with')
+  expect(some).toContain('give no separate `effort` with it')
+})
+
+test('a model that is not listed is refused once per source and model, together with the other rules', () => {
+  const agy = preset('antigravity', { models: NEONS })
+  const oc = preset('opencode', { models: [{ id: 'openai/gpt-6.1-terra' }, { id: 'azure/gpt-6.1-terra' }] })
+  const c = { ...ctx({ picks: { claude: ['opus'], codex: [], antigravity: ['gemini-4-neon-medium'], opencode: ['openai/gpt-6.1-terra'] } }, [agy, oc]), codexDefault: 'gpt-6.1-terra' }
+  const { attempt } = starter(c)
+  const ask = (req: StartRequest) => attempt({}, req).deny
+  expect(ask({ source: 'codex' })).toMatch(/the default model, gpt-6\.1-terra, on codex isn't on the person's list\. No model is listed there.*if the person named it, call again/)
+  expect(ask({ source: 'codex' })).toBeUndefined()
+  expect(ask({ source: 'claude', model: 'haiku', effort: 'max' })).toMatch(/haiku on claude isn't on the person's list\. Listed there: opus\..*Also, effort max/)
+  expect(ask({ source: 'claude', model: 'haiku', effort: 'max' })).toBeUndefined()
+  expect(ask({ source: 'claude', model: 'claude-opus-5-6' })).toBeUndefined()
+  expect(ask({ source: 'claude', model: 'claude-fable-5-2', isInherited: true })).toBeUndefined()
+  expect(ask({ source: 'claude', model: 'sonnet', isResume: true })).toBeUndefined()
+  // Antigravity's variants go with their family; another provider's copy of a model is another model.
+  expect(ask({ source: 'antigravity', model: 'gemini-4-neon-low' })).toBeUndefined()
+  expect(ask({ source: 'opencode', model: 'azure/gpt-6.1-terra' })).toMatch(/isn't on the person's list/)
+  // A default that isn't known counts as listed only where something is.
+  const bare = preset('gemini', { id: 'bare', model: undefined, models: [] })
+  const b = ctx({ picks: { claude: [], bare: [] } }, [bare])
+  expect(starter(b).attempt({}, { source: 'bare' }).deny).toMatch(/the default model on bare isn't on/)
+  expect(starter(ctx({ picks: {} }, [bare])).attempt({}, { source: 'bare' }).deny).toBeUndefined()
+  expect(checkStart({ source: 'codex' }, ctx({ isOn: false, picks: { codex: [] } }), {}, NOW, new Set()).deny).toBeUndefined()
+})
+
+test('agent_run picks the Antigravity id by the effort asked, and passes no effort flag beside it', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const agy = preset('antigravity', { models: NEONS })
+  const s = session(on, { harnesses: [agy], 'codex-enabled': false, delegation: { ...DEFAULT_DELEGATION, isOn: true, picks: { antigravity: ['gemini-4-neon-medium'] } } })
+  await start($)
+  const run = async (model: string, effort: string) => {
+    const before = s.written.length
+    const out = JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: `n-${before}`, harness: 'antigravity', prompt: 'go', model, effort } as never))
+    const spec = s.written.slice(before).find(w => w.includes('/spec.json\n'))
+    return { out, argv: (JSON.parse(spec!.slice(spec!.indexOf('\n') + 1)) as { argv: string[] }).argv }
+  }
+  const sibling = await run('gemini-4-neon-medium', 'low')
+  expect(sibling.out).toContain('gemini-4-neon-low runs, not gemini-4-neon-medium')
+  expect(sibling.argv).toEqual(expect.arrayContaining(['--model', 'gemini-4-neon-low']))
+  expect(sibling.argv).not.toContain('--effort')
+  // Above the highest effort: the model named runs.
+  const kept = await run('gemini-4-neon-medium', 'max')
+  expect(kept.out).toContain('gemini-4-neon-medium sets its own effort, so it runs at medium, not max.')
+  expect(kept.argv).toEqual(expect.arrayContaining(['--model', 'gemini-4-neon-medium']))
+  expect(kept.argv).not.toContain('--effort')
+})
+
+test('a subagent with an unlisted model is refused once; one with no model given is not', async ($, on) => {
+  const run = await subagents($, on, { picks: { claude: ['opus'] } })
+  expect((await run()).deny).toBeUndefined()
+  expect((await run({}, { parentModel: 'claude-fable-5-2' })).deny).toBeUndefined()
+  expect((await run({}, { model: 'haiku', isTeammate: true })).deny).toBeUndefined()
+  expect((await run({}, { model: 'haiku' })).deny).toMatch(/haiku on claude isn't on the person's list/)
+  expect((await run({}, { model: 'haiku' })).deny).toBeUndefined()
+})
+
+// ---------- after /clear and resume ----------
+
+const switching = async ($: TestEngine, on: TestOn) => {
+  const clock = mock.clock(on, { now: NOW })
+  let sid = 'sid-delegation'
+  let percent = 10
+  let reads = 0
+  const sent: { text: string; context: string[] }[] = []
+
+  on('session.end', () => ({ sessionId: sid }))
+  on('classic.SessionStart', () => ({}) as never)
+  on('prompt.submit', (_$, e) => {
+    sent.push({ text: e.text, context: [...(e.context ?? [])] })
+    return { text: e.text }
+  })
+  const s = session(on, { harnesses: [preset('gemini')], 'codex-enabled': false, delegation: { ...DEFAULT_DELEGATION, isOn: true } }, {
+    sid: () => sid,
+    windows: () => (reads++, [{ kind: 'seven_day', percentUsed: percent, resetsAt: RESETS }]),
+  })
+  await start($)
+  const begin = async (prompt: string) => {
+    const out = JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: prompt, harness: 'gemini', prompt } as never))
+    return /run (\S+) started/.exec(out)![1]!
+  }
+  const runFile = (id: string, name: string) => `C:/fake-home/.claude/agent-deck/harness-runs/${id}/${name}`
+  const end = (reason: string) => $.session.end({ reason, sessionId: sid, resume: { id: sid } } as never)
+  const switchTo = async (reason: 'clear' | 'resume', next: string) => {
+    await end(reason)
+    sid = next
+    await $.classic.SessionStart({ source: reason } as never)
+    await clock.settle()
+  }
+  const say = async (text: string) => {
+    await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } } as never)
+  }
+  return { clock, s, sent, begin, runFile, end, switchTo, say, reads: () => reads, use: (p: number) => (percent = p) }
+}
+
+test('after /clear the limits are still read, earlier runs report to the new conversation, and the note goes again', async ($, on) => {
+  const t = await switching($, on)
+  await t.say('one')
+  const id = await t.begin('work')
+  await t.switchTo('clear', 'sid-two')
+  expect(JSON.parse(t.s.files.get(t.runFile(id, 'meta.json'))!)).toMatchObject({ sessionId: 'sid-two' })
+  expect((t.s.store.get('cards:sid-two') as unknown)).toBeDefined()
+  const before = t.reads()
+  t.use(90)
+  await t.clock.advance(61_000)
+  expect(t.reads()).toBeGreaterThan(before)
+  // The usage record goes on under the new session.
+  await t.clock.advance(31_000)
+  expect([...t.s.files.keys()].some(k => k.includes('/usage/') && k.includes('sid-two'))).toBe(true)
+  t.s.files.set(t.runFile(id, 'exit.txt'), '0')
+  await t.clock.advance(5_000)
+  expect(t.sent.map(m => m.text).join('\n')).toMatch(/run \S+ \("work"\), started before \/clear, /)
+  await t.say('two')
+  expect(t.sent.at(-1)!.context.join('\n')).toContain('agent-deck delegation is on')
+})
+
+test('a resume leaves the other conversation’s runs for when it is resumed, and a real exit stops the readings', async ($, on) => {
+  const t = await switching($, on)
+  const id = await t.begin('work')
+  await t.switchTo('resume', 'sid-other')
+  t.s.files.set(t.runFile(id, 'exit.txt'), '0')
+  await t.clock.advance(5_000)
+  expect(t.sent).toEqual([])
+  expect(JSON.parse(t.s.files.get(t.runFile(id, 'meta.json'))!)).toMatchObject({ sessionId: 'sid-delegation' })
+  let before = t.reads()
+  await t.clock.advance(61_000)
+  expect(t.reads()).toBeGreaterThan(before)
+  await t.end('prompt_input_exit')
+  before = t.reads()
+  await t.clock.advance(3_600_000)
+  expect(t.reads()).toBe(before)
 })
