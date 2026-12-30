@@ -44,6 +44,8 @@ export const REASON_MAX = 160
 export const WARN_MODELS = 12
 export const MAX_MODELS = 24
 export const USED_UP_AT = 99
+/** A used-up window stays so until usage falls this far below, or it resets: readings wobble. */
+const USED_UP_HOLD = 2
 
 export const PRIORITY_NAMES: Record<Priority, string> = { 1: 'Lowest cost', 2: 'Save', 3: 'Balanced', 4: 'Strong', 5: 'Most intelligent' }
 
@@ -146,18 +148,22 @@ export const effortToPass = (asked: string | undefined, cliDefault: string | und
 
 // ---------- model keys and ratings ----------
 
-/** A model's id as ratings are matched: without provider, cloud prefix, version and date suffixes. */
-export const modelKey = (id: string): string =>
-  (id.split('/').pop() ?? id)
-    .trim()
-    .toLowerCase()
+/**
+ * A model's id as ratings are matched: without provider, cloud prefix and date suffixes. A "-v1" is
+ * dropped only where it is Bedrock's version (with ":0", after a date, or under "anthropic."):
+ * elsewhere it names the model (deepseek-v3).
+ */
+export const modelKey = (id: string): string => {
+  const raw = (id.split('/').pop() ?? id).trim().toLowerCase().replace(/^aa:/, '')
+  const isBedrock = /:\d+$/.test(raw) || /^(?:(?:us|eu|apac|global)\.)?anthropic\./.test(raw)
+  const key = raw
     .replace(/^(?:(?:us|eu|apac|global)\.)?(?:anthropic|openai|google|meta|mistral|amazon)\./, '')
     .replace(/:\d+$/, '')
     .replace(/(\d)p(\d)/g, '$1-$2')
     .replace(/[._\s]+/g, '-')
-    .replace(/-v\d+$/, '')
-    .replace(/[-@](?:20\d{6}|20\d\d-\d\d-\d\d)$/, '')
-    .replace(/-v\d+$/, '')
+    .replace(/([-@](?:20\d{6}|20\d\d-\d\d-\d\d))-v\d+$/, '$1')
+  return (isBedrock ? key.replace(/-v\d+$/, '') : key).replace(/[-@](?:20\d{6}|20\d\d-\d\d-\d\d)$/, '')
+}
 
 const stripEffortKey = (key: string): string => key.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, '')
 
@@ -304,8 +310,10 @@ export const mergeRatings = (openRouter: readonly RatingRow[], aa: readonly AaRo
   const groups = new Map<string, AaRow[]>()
   for (const r of aa) {
     const nameKey = modelKey(r.name)
-    const slugKey = r.slug ? stripEffortKey(modelKey(r.slug)) : ''
-    const key = !byKey.has(nameKey) && byKey.has(slugKey) ? slugKey : nameKey
+    const slug = r.slug ? modelKey(r.slug) : ''
+    // Only the row's own effort comes off: "-max" may be part of the model's name.
+    const bare = r.effort && slug.endsWith(`-${r.effort}`) ? slug.slice(0, -r.effort.length - 1) : slug
+    const key = byKey.has(nameKey) ? nameKey : ([slug, bare].find(k => byKey.has(k)) ?? nameKey)
     groups.set(key, [...(groups.get(key) ?? []), r])
   }
   const figures = (list: readonly AaRow[]) => {
@@ -605,7 +613,8 @@ export const nextLimitStates = (prev: LimitStates, limits: Limits, lowAt: number
       const isUsable = age <= MAX_FUTURE_RESET_READING_MS && (age <= FRESH_USAGE_READING_MS || w.resetsAt !== undefined)
       if (!isUsable) continue
       const was = prev[key]
-      const level = w.percent >= USED_UP_AT ? 'usedUp' : w.percent >= lowAt || (was && w.percent > lowAt - 10) ? 'low' : undefined
+      const isStillUsedUp = was?.level === 'usedUp' && w.percent > USED_UP_AT - USED_UP_HOLD
+      const level = w.percent >= USED_UP_AT || isStillUsedUp ? 'usedUp' : w.percent >= lowAt || (was && w.percent > lowAt - 10) ? 'low' : undefined
       if (level) out[key] = { provider, level, window: w }
       else delete out[key]
     }
@@ -773,7 +782,7 @@ export const limitsMessage = (ctx: Ctx, entries: readonly Entry[], states: Limit
         ? `${standInText(entry, standIn)}.`
         : paid
           ? `nothing similar is free on a plan; ${modelAt(paid)} is similar but pay per use, so ask the person first.`
-          : entry.int === undefined && entry.coding === undefined
+          : entry.int === undefined && entry.coding === undefined && !entry.efforts.some(f => f.int !== undefined)
             ? 'no scores to compare, so judge from names and notes.'
             : 'nothing similar is free on another plan.'
       return `Instead of ${from}: ${to}`
@@ -952,9 +961,8 @@ export type StartRequest = {
   source: string
   model?: string
   effort?: string
+  /** A resume is never refused over effort, and only a used-up plan stops it. */
   isResume?: boolean
-  /** Identifies this exact call, so that the same call again goes through. */
-  call: string
 }
 
 export type StartCheck = {
@@ -963,19 +971,28 @@ export type StartCheck = {
   /** A limit to say in the reply of a run that starts. */
   mention?: string
   remember: string[]
+  /** Allowances this start used up. */
+  forget: string[]
 }
 
-export const effortRefusal = (req: StartRequest, ctx: Ctx, memory: ReadonlySet<string>): { text: string; key: string } | undefined => {
+/** How long after an effort refusal the same source, model and effort may go through, once. */
+export const EFFORT_OK_MS = 10 * 60_000
+
+/** An effort above the limit: the refusal and what to remember, or the allowance an earlier one left. */
+const effortRefusal = (req: StartRequest, ctx: Ctx, now: number, memory: ReadonlySet<string>): { text?: string; remember?: string; used?: string } => {
+  if (req.isResume) return {}
   const limit = effortLimit(ctx.delegation, req.source)
   const agy = isAgy(ctx.harnesses.find(h => h.id === req.source))
   const model = req.model || ctx.harnesses.find(h => h.id === req.source)?.model
   const effort = [req.effort, agy && model ? effortOfId(model) : undefined].find(e => isAboveEffort(e, limit))
-  const key = `effort:${req.call}`
-  if (!effort || memory.has(key)) return undefined
+  if (!effort) return {}
+  const key = `effort:${req.source}:${model ?? ''}:${effort}@`
+  const used = [...memory].find(k => k.startsWith(key) && now - Number(k.slice(key.length)) <= EFFORT_OK_MS)
+  if (used) return { used }
   const who = req.source === 'claude' ? 'Claude subagents' : req.source
   return {
-    key,
-    text: `effort ${effort} is above the highest the person allows for ${who} (${limit}). Use ${limit} or lower. If they asked for more effort in chat, make the same call again.`,
+    remember: `${key}${now}`,
+    text: `effort ${effort} is above the highest the person allows for ${who} (${limit}). Use ${limit} or lower. If they asked for more effort in chat, call again with the same model and effort.`,
   }
 }
 
@@ -996,19 +1013,21 @@ const limitRefusal = (req: StartRequest, ctx: Ctx, states: LimitStates, now: num
     const mention = `${name}'s ${limit.label} is ${limit.level === 'low' ? 'low' : 'used up'}.`
     const { standIns } = standInsFor(ctx, entry, entries, states, now)
     const instead = standIns[0] ? `Use ${standInText(entry, standIns[0])} instead.` : 'Nothing similar is free on another plan.'
+    // Refused once for this source and model while the state lasts; a prompt reworded for the retry is the same start.
+    const told = toldKey(entry.pool, limit)
+    const key = `${told}|${req.source}|${entry.model}`
     if (limit.level === 'usedUp') {
-      const key = `used:${req.call}`
       if (memory.has(key)) return { mention, remember: [] }
       const resets = limit.resetsAt !== undefined && limit.resetsAt > now ? ` and resets in ${spanWords(limit.resetsAt - now)}` : ''
       return {
-        text: `${name}'s ${limit.label} is used up${resets}. ${instead} To use ${name} anyway, ask the person first, because it may fail or cost extra. If they agreed, make the same call again.`,
-        remember: [key, toldKey(entry.pool, limit)],
+        text: `${name}'s ${limit.label} is used up${resets}. ${instead} To use ${name} anyway, ask the person first, because it may fail or cost extra. If they agreed, call again with the same model.`,
+        remember: [key],
       }
     }
-    const key = toldKey(entry.pool, limit)
-    if (req.isResume || memory.has(key)) return { mention, remember: [] }
+    // The limits message tells Claude for every source and model at once.
+    if (req.isResume || memory.has(told) || memory.has(key)) return { mention, remember: [] }
     return {
-      text: `${name}'s ${limit.label} is low. ${instead} To run it on ${name} anyway (a rule of the person's, say), make the same call again.`,
+      text: `${name}'s ${limit.label} is low. ${instead} To run it on ${name} anyway (a rule of the person's, say), call again with the same model.`,
       remember: [key],
     }
   }
@@ -1019,28 +1038,23 @@ const limitRefusal = (req: StartRequest, ctx: Ctx, states: LimitStates, now: num
   const key = `paid:${limitSignature(plans)}:${req.source}:${entry.model}`
   if (memory.has(key)) return { remember: [] }
   return {
-    text: `${entry.model || 'the default model'} on ${req.source} is pay per use, and ${first.name} is ${first.level === 'low' ? 'low' : 'used up'}. If you chose it because of that limit, ask the person first. If they already agreed, or you would have chosen it anyway, make the same call again.`,
+    text: `${entry.model || 'the default model'} on ${req.source} is pay per use, and ${first.name} is ${first.level === 'low' ? 'low' : 'used up'}. If you chose it because of that limit, ask the person first. If they already agreed, or you would have chosen it anyway, call again with the same model.`,
     remember: [key],
   }
 }
 
 /** The checks at a start, the effort limit and the plan's limits, in one refusal. */
-export const checkStart = (
-  req: StartRequest,
-  ctx: Ctx,
-  states: LimitStates,
-  now: number,
-  memory: ReadonlySet<string>,
-  checks: { effort?: boolean; limits?: boolean } = { effort: true, limits: true },
-): StartCheck => {
-  if (!ctx.delegation.isOn) return { remember: [] }
-  const effort = checks.effort ? effortRefusal(req, ctx, memory) : undefined
-  const limit = checks.limits ? limitRefusal(req, ctx, states, now, memory) : { remember: [] as string[] }
-  const reasons = [limit.text, effort?.text].filter(Boolean)
+export const checkStart = (req: StartRequest, ctx: Ctx, states: LimitStates, now: number, memory: ReadonlySet<string>): StartCheck => {
+  if (!ctx.delegation.isOn) return { remember: [], forget: [] }
+  const effort = effortRefusal(req, ctx, now, memory)
+  const limit = limitRefusal(req, ctx, states, now, memory)
+  const reasons = [limit.text, effort.text].filter(Boolean)
   return {
     ...(reasons.length ? { deny: `Not started: ${reasons.join(' Also, ')}` } : {}),
     ...(limit.mention ? { mention: limit.mention } : {}),
-    remember: [...limit.remember, ...(effort ? [effort.key] : [])],
+    remember: [...limit.remember, ...(effort.remember ? [effort.remember] : [])],
+    // An allowance is kept while something else still refuses the start.
+    forget: effort.used && !reasons.length ? [effort.used] : [],
   }
 }
 

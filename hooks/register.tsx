@@ -2813,7 +2813,7 @@ const syncLimits = async ($: $T, lim?: Limits) => {
   limitStates = next
   if (isChanged) await update($, limitStatesAtom, () => next)
   const standing = standingKeys(next)
-  for (const key of memory) if (key.startsWith('told:') && !standing.has(key)) memory.delete(key)
+  for (const key of memory) if (key.startsWith('told:') && !standing.has(key.split('|')[0]!)) memory.delete(key)
   if (!delegation.isOn) {
     toastedLimits.clear()
     return
@@ -2850,13 +2850,17 @@ const delegationWant = async ($: $T): Promise<{ want: Sent; told: string[] }> =>
 }
 
 /** The checks at a start: the effort limit and the plan's limits. Nothing while delegation is off. */
-const gate = async ($: $T, req: StartRequest, checks?: { effort?: boolean; limits?: boolean }) => {
-  if (!delegation.isOn) return { remember: [] as string[], deny: undefined, mention: undefined }
+const gate = async ($: $T, req: StartRequest) => {
+  if (!delegation.isOn) return { deny: undefined, mention: undefined }
   await syncLimits($)
-  const result = checkStart(req, ctxOf(), limitStates, await $.clock.now(), memory, checks)
+  const result = checkStart(req, ctxOf(), limitStates, await $.clock.now(), memory)
+  for (const key of result.forget) memory.delete(key)
   for (const key of result.remember) memory.add(key)
   return result
 }
+
+/** An Agent tool call under way: its effort, which only the call carries, and what its spawn's check found. */
+const agentCalls = new Map<string, { effort?: string; mention?: string }>()
 
 const ratingsFile = async ($: $T): Promise<string | undefined> => {
   const home = await homeDir($)
@@ -2933,6 +2937,19 @@ const fetchAa = async ($: $T, key: string): Promise<NonNullable<Ratings['aa']>> 
 }
 
 let ratingsRefresh: Promise<void> | undefined
+let ratingsQueue: Promise<unknown> = Promise.resolve()
+
+/** Changes ratings.json from what it holds now, one change at a time. */
+const changeRatings = ($: $T, change: (current: Ratings) => Promise<Ratings | undefined>): Promise<void> => {
+  const run = ratingsQueue.then(async () => {
+    const file = await ratingsFile($)
+    // Another session may have written newer rows meanwhile.
+    const next = await change({ ...ratings, ...loadRatings(file ? await readText($, file) : undefined) })
+    if (next) await saveRatings($, next)
+  })
+  ratingsQueue = run.catch(() => undefined)
+  return run
+}
 
 /** Refresh: each source by itself, so one that fails keeps its old rows while the other updates. */
 const refreshRatings = ($: $T): Promise<void> => {
@@ -2950,10 +2967,12 @@ const refreshRatings = ($: $T): Promise<void> => {
       key ? fetchAa($, key).catch(failed('Artificial Analysis')) : Promise.resolve(undefined),
     ])
     if (openRouter || aa) {
-      // Another session may have written the other source's rows meanwhile.
-      const file = await ratingsFile($)
-      const onDisk = loadRatings(file ? await readText($, file) : undefined)
-      await saveRatings($, { ...ratings, ...onDisk, ...(openRouter ? { openRouter } : {}), ...(aa ? { aa } : {}) }).catch(failed('ratings.json'))
+      await changeRatings($, async current => {
+        const next = { ...current, ...(openRouter ? { openRouter } : {}), ...(aa ? { aa } : {}) }
+        // The key may have been removed while the figures were on their way: they go with it.
+        if (!(await $.store.get(KEY_RATINGS_KEY))) delete next.aa
+        return next
+      }).catch(failed('ratings.json'))
     }
     await showRatings($, { isRefreshing: false, errors: errors.length ? errors : undefined })
   })().finally(() => {
@@ -2967,10 +2986,7 @@ const setRatingsKey = async ($: $T, key: string) => {
   if (key) await $.store.set(KEY_RATINGS_KEY, key)
   else {
     await $.store.delete(KEY_RATINGS_KEY)
-    if (ratings.aa) {
-      const { aa: _aa, ...rest } = ratings
-      await saveRatings($, rest).catch(() => undefined)
-    }
+    await changeRatings($, async ({ aa, ...rest }) => (aa ? rest : undefined)).catch(() => undefined)
   }
   await update($, delegationUiAtom, ({ isReplacingKey: _k, ...rest }) => rest)
   await showRatings($, { errors: undefined })
@@ -3046,7 +3062,10 @@ async function refreshSourceModels($: $T, opts: { only?: string; force?: boolean
     if (!how || !('query' in how)) continue
     modelsAskedAt.set(id, now)
     const r = await queryModels($, how.query, h)
-    if ('models' in r) await saveHarnesses($, harnessList.map(x => (x.id === id ? { ...x, models: r.models } : x)))
+    if (!('models' in r)) continue
+    // The query took a while: start from what the store holds now, so another session's edits stay.
+    const latest = storedHarnesses(await $.store.get(KEY_HARNESSES)) ?? harnessList
+    if (latest.some(x => x.id === id)) await saveHarnesses($, latest.map(x => (x.id === id ? { ...x, models: r.models } : x)))
   }
 }
 
@@ -3084,6 +3103,7 @@ const flushUsage = ($: $T): Promise<unknown> => {
   usageWrite = usageWrite.then(async () => {
     const batch = usageQueue.splice(0)
     if (!batch.length) return
+    let unwritten: QueuedUsage[] = batch
     try {
       if ((await $.store.get(KEY_USAGE)) === false) return
       const dir = await usageDir($)
@@ -3095,15 +3115,17 @@ const flushUsage = ($: $T): Promise<unknown> => {
         const file = `${dir}/${usageFileName(record.at, sid)}`
         files.set(file, [...(files.get(file) ?? []), record])
       }
+      unwritten = [...files.values()].flat()
       for (const [file, records] of files) {
         // A file that is there but can't be read is left alone rather than written over.
         const existing = (await $.fs.exists(file)) ? await $.fs.read(file) : ''
         if (typeof existing !== 'string') throw new Error('unreadable')
         const text = mergeUsage(existing, records)
         if (text !== undefined) await $.fs.write(file, text)
+        unwritten = unwritten.filter(r => !records.includes(r as UsageRecord))
       }
     } catch {
-      usageQueue = [...batch, ...usageQueue].slice(-USAGE_QUEUE_MAX)
+      usageQueue = [...unwritten, ...usageQueue].slice(-USAGE_QUEUE_MAX)
     }
   })
   return usageWrite
@@ -3263,6 +3285,8 @@ let isStartingCopilot = false
 const scheduleCopilot = ($: $T, isRead: boolean) => {
   copilotPoller?.cancel()
   copilotPoller = undefined
+  // A reading can come back after the session ended.
+  if (isSessionOver) return
   copilotFails = isRead ? 0 : copilotFails + 1
   hasReadCopilot ||= isRead
   if (!hasReadCopilot && copilotFails >= COPILOT_GIVE_UP) return
@@ -4104,8 +4128,12 @@ const registerCache = (on: On) => {
     const pass = async () => {
       const r = extra.add.length ? await next({ ...e, context: [...(e.context ?? []), ...extra.add] }) : await next(e)
       if (!r.drop) {
-        sent = extra.sent
-        for (const key of told) memory.add(key)
+        // A slash command may be answered without Claude reading what went with it, and nothing says which.
+        // So what it carried is not counted as told: it goes again with the next typed prompt.
+        if (!e.command) {
+          sent = extra.sent
+          for (const key of told) memory.add(key)
+        }
         if (e.origin.kind === 'plugin') {
           if (reportKey) await markRunDelivered($, reportKey)
           for (const [dir, d] of deliveries) {
@@ -6009,9 +6037,10 @@ export const register: Register = on => {
   on('agent.spawn', async ($, e, next) => {
     if (!e.fork && !e.workflow && !e.resume && !e.isTeammate) {
       await syncSettings($).catch(() => undefined)
-      const req = { source: 'claude', model: e.model ?? e.parentModel, call: JSON.stringify(['spawn', e.subagentType, e.model, e.prompt]) }
-      const check = await gate($, req, { limits: true }).catch(() => undefined)
+      const call = agentCalls.get(e.tool_use_id)
+      const check = await gate($, { source: 'claude', model: e.model ?? e.parentModel, effort: call?.effort }).catch(() => undefined)
       if (check?.deny) return { deny: `agent-deck: ${check.deny}` }
+      if (call) call.mention = check?.mention
     }
     const spawned = await next(e)
     if (spawned.agentId) {
@@ -6035,18 +6064,18 @@ export const register: Register = on => {
     return spawned
   }).catch(($, e, next) => next(e))
 
-  // The Agent tool alone carries a subagent's effort, so the effort limit is checked here, and a low plan said.
+  // The Agent tool call alone carries a subagent's effort. It is noted here and checked at the spawn, which
+  // knows the parent's model and whether this is a fork, a resumed agent or a teammate.
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
-    await syncSettings($).catch(() => undefined)
-    const input = e as unknown as { subagent_type?: string; model?: string; effort?: string; prompt?: string }
-    if (!delegation.isOn || input.subagent_type === 'fork') return next(e)
-    const req = { source: 'claude', model: input.model, effort: input.effort, call: JSON.stringify(['Agent', input.subagent_type, input.model, input.effort, input.prompt]) }
-    const check = await gate($, req, { effort: true })
-    if (check.deny) return { deny: `agent-deck: ${check.deny}` }
-    const limit = limitFor(limitStates, 'claude', input.model, harnessList, await $.clock.now())
-    const ran = await next(e)
-    if (!limit || ran.deny !== undefined) return ran
-    return { ...ran, context: [...(ran.context ?? []), `agent-deck: Claude's ${limit.label} is ${limit.level === 'low' ? 'low' : 'used up'}.`] }
+    const call: { effort?: string; mention?: string } = { effort: (e as unknown as { effort?: string }).effort }
+    agentCalls.set(e.tool_use_id, call)
+    try {
+      const ran = await next(e)
+      if (!call.mention || ran.deny !== undefined) return ran
+      return { ...ran, context: [...(ran.context ?? []), `agent-deck: ${call.mention}`] }
+    } finally {
+      agentCalls.delete(e.tool_use_id)
+    }
   }).catch(($, e, next) => next(e))
 
   on('turn.step', async function* ($, e, next) {
@@ -6164,7 +6193,6 @@ export const register: Register = on => {
   // ---- Codex ----
 
   on('tool.call', { tool: 'mcp__agent-deck__codex' }, async ($, e) => {
-    if (!codexOn) return { deny: 'agent-deck: the built-in Codex is switched off under ⚙ Settings in the Agents pane.' }
     const input = e as unknown as {
       prompt: string
       title?: string
@@ -6177,6 +6205,7 @@ export const register: Register = on => {
       kind?: string
     }
     await syncSettings($).catch(() => undefined)
+    if (!codexOn) return { deny: 'agent-deck: the built-in Codex is switched off under ⚙ Settings in the Agents pane.' }
     const root = await runsRoot($)
     if (!root) return { deny: 'agent-deck: no home directory (USERPROFILE/HOME) to keep Codex runs in.' }
     if (!sessionId) sessionId = await $.session.id()
@@ -6209,7 +6238,6 @@ export const register: Register = on => {
       model,
       effort: input.effort,
       isResume: !!input.resume,
-      call: JSON.stringify(['codex', input.model, input.effort, input.resume, input.prompt]),
     })
     if (check.deny) return { deny: `agent-deck: ${check.deny}` }
     // config.toml's own effort above the limit: the limit goes instead.
@@ -6312,7 +6340,6 @@ export const register: Register = on => {
       model,
       effort: input.effort,
       isResume: !!input.resume,
-      call: JSON.stringify(['agent_run', h.id, input.model, input.effort, input.resume, input.prompt]),
     })
     if (check.deny) return { deny: `agent-deck: ${check.deny}` }
     // The harness's arguments ask for more effort than allowed: the limit goes instead. Fusion keeps its CLI's own.

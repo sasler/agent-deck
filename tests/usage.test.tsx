@@ -61,7 +61,7 @@ const preset = (id: string): Harness => fromPreset(PRESETS.find(p => p.id === id
 const session = (on: TestOn, entries: Record<string, unknown>, seed: Record<string, string> = {}) => {
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(seed))
-  const state = { isWriteFailing: false, percent: 10, turn: 0 }
+  const state = { isWriteFailing: false, percent: 10, failing: '' }
   const norm = (p: string) => p.replace(/\\/g, '/')
   on('store.get', (_$, e) => ({ value: store.get(e.key) }) as never)
   on('store.set', (_$, e) => {
@@ -88,7 +88,7 @@ const session = (on: TestOn, entries: Record<string, unknown>, seed: Record<stri
     return (text === undefined ? { deny: 'not found' } : { value: text }) as never
   })
   on('fs.write', (_$, e) => {
-    if (state.isWriteFailing && norm(e.path).startsWith(USAGE)) return { deny: 'disk full' } as never
+    if ((state.isWriteFailing && norm(e.path).startsWith(USAGE)) || (state.failing && e.path.includes(state.failing))) return { deny: 'disk full' } as never
     files.set(norm(e.path), e.text)
     return { value: undefined }
   })
@@ -206,4 +206,20 @@ test('a running agent says how far it got when its pool’s limit moves', async 
     expect.objectContaining({ runId: 'agent-u', pool: 'claude', tokens: { input: 7, output: 8, cacheWrite: 2 } }),
   ])
   await $.session.end({ reason: 'prompt_input_exit' } as never)
+})
+
+test('after a write that failed in part, what did reach its file is not written again', async ($, on) => {
+  const end = Date.UTC(2026, 10, 30, 23, 59, 50)
+  const clock = mock.clock(on, { now: end })
+  const s = session(on, { harnesses: [], 'codex-enabled': false })
+  s.state.failing = '2026-12-'
+  await start($)
+  await complete($, 'november')
+  await clock.advance(20_000)
+  await complete($, 'december')
+  await clock.advance(40_000)
+  s.state.failing = ''
+  await complete($, 'again')
+  await clock.advance(40_000)
+  expect(s.records().filter(r => r.type === 'main')).toHaveLength(3)
 })

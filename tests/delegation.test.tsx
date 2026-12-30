@@ -27,6 +27,7 @@ import {
   standInsFor,
   standingKeys,
   type Ctx,
+  type StartRequest,
 } from '../hooks/delegation'
 import { priorityAt, priorityLayout, priorityStopAt } from '../hooks/cache'
 import { PRESETS, fromPreset } from '../hooks/harness'
@@ -231,55 +232,93 @@ test('when every plan is low, or all but Claude used up, the message says to tel
   expect(message({ codex: [weekly(85)] })).toContain('All other plans with a reading have room.')
 })
 
-test('a start on a low plan is refused once, a used-up one asks, pay per use once per limit change, resuming goes', () => {
-  const api = preset('opencode', { models: [{ id: 'openai/gpt-6.1-terra' }] })
-  const c = { ...ctx({ picks: { codex: ['gpt-6.1-terra'], claude: ['opus'], opencode: ['openai/gpt-6.1-terra'] } }, [api]), codexDefault: 'gpt-6.1-terra' }
+const starter = (c: Ctx) => {
   const memory = new Set<string>()
-  const attempt = (s: LimitStates, source: string, extra: { model?: string; isResume?: boolean; call?: string } = {}) => {
-    const r = checkStart({ source, model: extra.model, isResume: extra.isResume, call: extra.call ?? source }, c, s, NOW, memory)
+  const attempt = (s: LimitStates, req: StartRequest, now = NOW) => {
+    const r = checkStart(req, c, s, now, memory)
+    for (const k of r.forget) memory.delete(k)
     for (const k of r.remember) memory.add(k)
     return r
   }
+  return { memory, attempt }
+}
+
+test('a start on a low plan is refused once per source and model, a used-up one asks, pay per use too, resuming goes', () => {
+  const api = preset('opencode', { models: [{ id: 'openai/gpt-6.1-terra' }] })
+  const c = { ...ctx({ picks: { codex: ['gpt-6.1-terra'], claude: ['opus'], opencode: ['openai/gpt-6.1-terra'] } }, [api]), codexDefault: 'gpt-6.1-terra' }
+  const { memory, attempt } = starter(c)
   const low = states({ codex: [weekly(85)] })
-  expect(attempt(low, 'codex').deny).toMatch(/Codex's weekly limit is low\. Use opus as a Claude subagent/)
-  expect(attempt(low, 'codex')).toMatchObject({ mention: "Codex's weekly limit is low." })
-  expect(attempt(low, 'codex').deny).toBeUndefined()
-  // Told in the message: it starts.
+  expect(attempt(low, { source: 'codex' }).deny).toMatch(/Codex's weekly limit is low\. Use opus as a Claude subagent.*call again with the same model\./)
+  expect(attempt(low, { source: 'codex' })).toMatchObject({ mention: "Codex's weekly limit is low." })
+  expect(attempt(low, { source: 'codex' }).deny).toBeUndefined()
+  expect(attempt(low, { source: 'codex', model: 'gpt-6.1-luna' }).deny).toMatch(/is low/)
+  // Told in the limits message: every model starts.
   memory.clear()
   memory.add('told:codex:weekly limit:low')
-  expect(attempt(low, 'codex').deny).toBeUndefined()
+  expect(attempt(low, { source: 'codex' }).deny).toBeUndefined()
   memory.clear()
-  expect(attempt(low, 'codex', { isResume: true }).deny).toBeUndefined()
-  // Used up: once per call, also when resuming.
+  expect(attempt(low, { source: 'codex', isResume: true }).deny).toBeUndefined()
+  // Used up: once, also when resuming.
   const up = states({ codex: [weekly(100)] })
-  expect(attempt(up, 'codex', { isResume: true }).deny).toMatch(/used up and resets in 4 days\..*ask the person first/)
-  expect(attempt(up, 'codex').deny).toBeUndefined()
+  expect(attempt(up, { source: 'codex', isResume: true }).deny).toMatch(/used up and resets in 4 days\..*ask the person first/)
+  expect(attempt(up, { source: 'codex' }).deny).toBeUndefined()
   // Pay per use while a plan is low.
   memory.clear()
-  const paid = (s: LimitStates, extra: { isResume?: boolean; call?: string } = {}) => attempt(s, 'opencode', { model: 'openai/gpt-6.1-terra', ...extra }).deny
+  const paid = (s: LimitStates, isResume = false) => attempt(s, { source: 'opencode', model: 'openai/gpt-6.1-terra', isResume }).deny
   expect(paid(low)).toMatch(/is pay per use, and Codex is low/)
-  expect(paid(low, { call: 'another' })).toBeUndefined()
+  expect(paid(low)).toBeUndefined()
   expect(paid(up)).toMatch(/pay per use/)
   memory.clear()
-  expect(paid(low, { isResume: true })).toBeUndefined()
+  expect(paid(low, true)).toBeUndefined()
   expect(paid({})).toBeUndefined()
   expect(standingKeys(low).has('told:codex:weekly limit:low')).toBe(true)
 })
 
-test('effort above the limit is refused once, a per-source limit counts, and nothing is checked while off', () => {
+test('effort above the limit is refused, the same source, model and effort then goes once within 10 minutes', () => {
   const c = ctx({ maxEffortFor: { codex: 'medium' } })
-  const memory = new Set<string>()
-  const attempt = (source: string, effort?: string, model?: string) => {
-    const r = checkStart({ source, effort, model, call: `${source}${effort}${model}` }, c, {}, NOW, memory)
-    for (const k of r.remember) memory.add(k)
-    return r.deny
-  }
-  expect(attempt('codex', 'high')).toMatch(/effort high is above the highest the person allows for codex \(medium\)/)
-  expect(attempt('codex', 'high')).toBeUndefined()
-  expect(attempt('claude', 'high')).toBeUndefined()
-  expect(attempt('antigravity', undefined, 'gemini-4-neon-xhigh')).toMatch(/effort xhigh/)
-  expect(checkStart({ source: 'codex', effort: 'max', call: 'x' }, ctx({ isOn: false }), {}, NOW, new Set()).deny).toBeUndefined()
+  const { attempt } = starter(c)
+  const codex = (effort: string, now = NOW, model = 'm') => attempt({}, { source: 'codex', effort, model }, now).deny
+  expect(codex('high')).toMatch(/effort high is above the highest the person allows for codex \(medium\).*same model and effort/)
+  expect(codex('xhigh')).toMatch(/effort xhigh/)
+  expect(codex('high', NOW, 'other')).toMatch(/effort high/)
+  expect(codex('high', NOW + 9 * 60_000)).toBeUndefined()
+  // That was the one start it allowed.
+  expect(codex('high', NOW + 9 * 60_000)).toMatch(/effort high/)
+  expect(codex('high', NOW + 20 * 60_000)).toMatch(/effort high/)
+  expect(attempt({}, { source: 'claude', effort: 'high' }).deny).toBeUndefined()
+  expect(attempt({}, { source: 'antigravity', model: 'gemini-4-neon-xhigh' }).deny).toMatch(/effort xhigh/)
+  expect(attempt({}, { source: 'codex', effort: 'max', isResume: true }).deny).toBeUndefined()
+  expect(checkStart({ source: 'codex', effort: 'max' }, ctx({ isOn: false }), {}, NOW, new Set()).deny).toBeUndefined()
   expect(delegationNote(c)).toContain('Highest effort: high (codex: medium). Go above it only when the person asks for more effort in chat.')
+})
+
+test('a start that breaks both rules is refused once, and the refusal names both', () => {
+  const { attempt } = starter({ ...ctx(), codexDefault: 'gpt-6.1-terra' })
+  const low = states({ codex: [weekly(85)] })
+  const start = { source: 'codex', effort: 'max' }
+  expect(attempt(low, start).deny).toMatch(/weekly limit is low.*Also, effort max is above/)
+  expect(attempt(low, start).deny).toBeUndefined()
+})
+
+test('AA-only models match by name, a "-max" model keeps its own figures, and only Bedrock versions are dropped', () => {
+  const aa = (name: string, slug: string) => ({ id: slug, name, slug, effort: 'high' as const, int: 9 })
+  expect(matchRating('only-aa', mergeRatings(ROWS, [aa('Only AA', 'only-aa')]))?.efforts?.high?.int).toBe(9)
+  const rows = mergeRatings([row('openai/gpt-5.1-codex', 1), row('openai/gpt-5.1-codex-max', 2)], [aa('Codex Max 5.1', 'gpt-5-1-codex-max')])
+  expect(rows.map(r => r.efforts?.high?.int)).toEqual([undefined, 9])
+  expect(mergeRatings(ROWS, [aa('Terra', 'gpt-6-1-terra-high')]).find(r => r.id === 'openai/gpt-6.1-terra')?.efforts?.high?.int).toBe(9)
+  expect([modelKey('deepseek/deepseek-v2'), modelKey('deepseek/deepseek-v3')]).toEqual(['deepseek-v2', 'deepseek-v3'])
+  expect([modelKey('us.deepseek.v3-v1:0'), modelKey('us.anthropic.claude-opus-4-6-v1'), modelKey('claude-3-5-sonnet-20241022-v2')]).toEqual(['us-deepseek-v3', 'claude-opus-4-6', 'claude-3-5-sonnet'])
+})
+
+test('a model with only per-effort scores is not said to have none, and used up holds through a small drop', () => {
+  const rows = mergeRatings([], [{ id: 'a', name: 'gpt-6.1-terra', effort: 'high', int: 9 }])
+  const c = ctx({ picks: { codex: ['gpt-6.1-terra'], claude: [] } }, [], rows)
+  expect(limitsMessage(c, list(c), states({ codex: [weekly(85)] }), NOW)).toContain('nothing similar is free on another plan')
+  const level = (s: LimitStates) => Object.values(s)[0]?.level
+  const up = states({ codex: [weekly(99)] })
+  expect(level(states({ codex: [weekly(98)] }, up))).toBe('usedUp')
+  expect(level(states({ codex: [weekly(97)] }, up))).toBe('low')
+  expect(states({ codex: [weekly(98, NOW - 1)] }, up)).toEqual({})
 })
 
 test('the note has a block for each priority, and lists 24 models at most, some from every source', () => {
@@ -299,7 +338,7 @@ type TestBody = Extract<Parameters<typeof test>[1], (...args: never[]) => unknow
 type TestEngine = Parameters<TestBody>[0]
 type TestOn = Parameters<TestBody>[1]
 
-const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?: () => number; files?: Map<string, string>; argv?: string[][] } = {}) => {
+const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?: () => number; files?: Map<string, string>; argv?: string[][]; onRun?: (argv: readonly string[]) => string | undefined | Promise<string | undefined>; windows?: () => object[] } = {}) => {
   const store = new Map(Object.entries(entries))
   const files = opts.files ?? new Map<string, string>()
   const written: string[] = []
@@ -324,7 +363,7 @@ const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?:
   on('session.model', () => ({ value: 'claude-sonnet-5-6' }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.usage', () => ({
-    value: { startedAt: NOW, context: { tokens: 0 }, rateLimits: opts.percent ? [{ kind: 'seven_day', percentUsed: opts.percent(), resetsAt: new Date(NOW + 4 * 86_400_000).toISOString() }] : [] } as never,
+    value: { startedAt: NOW, context: { tokens: 0 }, rateLimits: opts.windows ? opts.windows() : opts.percent ? [{ kind: 'seven_day', percentUsed: opts.percent(), resetsAt: new Date(NOW + 4 * 86_400_000).toISOString() }] : [] } as never,
   }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('ui.toast', (_$, e) => {
@@ -346,10 +385,10 @@ const session = (on: TestOn, entries: Record<string, unknown>, opts: { percent?:
     written.push(`${path}\n${e.text}`)
     return { value: undefined }
   })
-  on('process.run', (_$, e) => {
+  on('process.run', async (_$, e) => {
     written.push(e.argv.join(' '))
     opts.argv?.push([...e.argv])
-    return { value: { exitCode: e.argv[0] === 'node' ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: e.argv[0] === 'node' ? 0 : 1, stdout: (await opts.onRun?.(e.argv)) ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return { store, files, written, atoms, toasts }
 }
@@ -734,4 +773,161 @@ test('the tab says what scores mean, what is not rated, and where work goes on a
   }
   expect(await text(80)).toMatch(/Delegation · Balanced/)
   expect(await text(44)).toMatch(/^\S+ Balanced$/)
+})
+
+// ---------- Claude subagents: one check, at the spawn ----------
+
+const RESETS = new Date(NOW + 4 * 86_400_000).toISOString()
+
+const subagents = async ($: TestEngine, on: TestOn, delegation: Partial<Delegation>, windows: object[] = []) => {
+  mock.clock(on, { now: NOW })
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'agent-x' }))
+  let spawn: Record<string, unknown> = {}
+  const denials: string[] = []
+  // The Agent tool as the engine runs it: its call raises the spawn.
+  on('tool.call', { tool: 'Agent' }, async (_$, e) => {
+    const input = e as unknown as Record<string, unknown>
+    const r = (await $.agent.spawn({ tool_use_id: e.tool_use_id, subagentType: 'general-purpose', description: 'work', prompt: input.prompt, parentModel: 'claude-opus-5-6', ...spawn } as never)) as { deny?: string }
+    if (r.deny) denials.push(r.deny)
+    return { result: 'done' } as never
+  })
+  session(on, { harnesses: [], 'codex-enabled': false, delegation: { ...DEFAULT_DELEGATION, isOn: true, ...delegation } }, { windows: () => windows })
+  await start($)
+  let n = 0
+  const run = async (input: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+    spawn = extra
+    const before = denials.length
+    const ran = await $.tool.call({ tool: 'Agent', tool_use_id: `a-${n++}`, description: 'work', prompt: `p${n}`, ...input } as never)
+    return { deny: denials[before], context: JSON.stringify((ran as { context?: string[] }).context ?? []) }
+  }
+  return run
+}
+
+test('a subagent over both rules is refused once, naming both, and a reworded retry starts', async ($, on) => {
+  const run = await subagents($, on, {}, [{ kind: 'seven_day', percentUsed: 85, resetsAt: RESETS }])
+  expect((await run({ effort: 'max' })).deny).toMatch(/weekly limit is low.*Also, effort max is above/)
+  const again = await run({ effort: 'max' })
+  expect(again.deny).toBeUndefined()
+  expect(again.context).toContain("Claude's weekly limit is low.")
+})
+
+test('resumed agents, teammates and forks are not refused over effort', async ($, on) => {
+  const run = await subagents($, on, {})
+  expect((await run({ effort: 'max' }, { resume: { agentId: 'agent-x' } })).deny).toBeUndefined()
+  expect((await run({ effort: 'max' }, { isTeammate: true })).deny).toBeUndefined()
+  expect((await run({ effort: 'max' }, { fork: true })).deny).toBeUndefined()
+  expect((await run({ effort: 'max' })).deny).toMatch(/effort max/)
+})
+
+test("with no model given, the low-plan check covers the parent model's own window", async ($, on) => {
+  const run = await subagents($, on, {}, [{ kind: 'seven_day_opus', percentUsed: 85, resetsAt: RESETS }])
+  expect((await run()).deny).toMatch(/limit is low/)
+  expect((await run()).context).toMatch(/limit is low/)
+})
+
+test('a slash command does not count as telling Claude: the note goes again with the next prompt', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const seen: number[] = []
+  on('prompt.submit', (_$, e) => {
+    seen.push((e.context ?? []).length)
+    return { text: e.text }
+  })
+  session(on, { harnesses: [], 'codex-enabled': false, delegation: { ...DEFAULT_DELEGATION, isOn: true } })
+  await start($)
+  const send = (text: string, command?: string) =>
+    $.prompt.submit({ text, wait: false, origin: { kind: 'composer' }, ...(command ? { command: { name: command, args: '' } } : {}) } as never)
+  await send('/review', 'review')
+  await send('one')
+  await send('two')
+  expect(seen).toEqual([1, 1, 0])
+})
+
+test('the codex tool sees a switch made in another session before it refuses', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const s = session(on, { harnesses: [], 'codex-enabled': false })
+  await start($)
+  const call = async () => JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__codex', tool_use_id: 'c', prompt: 'go' } as never).catch(e => String(e)))
+  expect(await call()).toMatch(/switched off/)
+  s.store.set('codex-enabled', true)
+  expect(await call()).not.toMatch(/switched off/)
+})
+
+test('asking a CLI for its models keeps harness edits made meanwhile, and brings no deleted harness back', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  let store: Map<string, unknown> | undefined
+  const agy = preset('antigravity', { models: [] })
+  const oc = preset('opencode', { models: [] })
+  const s = session(on, { harnesses: [agy, oc], 'codex-enabled': false }, {
+    onRun: argv => {
+      if (!argv.some(a => a.endsWith('/bin/models.mjs'))) return undefined
+      // Another session renames one harness and deletes the other while the CLI answers.
+      store?.set('harnesses', [{ ...agy, name: 'Renamed' }])
+      return JSON.stringify({ models: [{ id: 'fresh-model' }] })
+    },
+  })
+  store = s.store
+  await start($)
+  const ui = await settingsTab($)
+  await clock.settle()
+  expect(s.store.get('harnesses')).toEqual([expect.objectContaining({ id: 'antigravity', name: 'Renamed', models: [{ id: 'fresh-model' }] })])
+  await ui.unmount()
+})
+
+test('removing the AA key keeps newer figures on disk, and a refresh under way does not bring its figures back', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  let release: (() => void) | undefined
+  on('http.fetch', async (_$, e) => {
+    const url = (e as unknown as { url: string }).url
+    if (url.includes('openrouter')) return { value: { ok: true, status: 200, text: orList, headers: {} } } as never
+    await new Promise<void>(done => (release = done))
+    return { value: { ok: true, status: 200, text: aaList, headers: {} } } as never
+  })
+  const s = session(on, { harnesses: [], 'codex-enabled': false, 'ratings-key': 'k' })
+  await start($)
+  const ui = await settingsTab($)
+  await ui.press({ key: 'd-refresh' } as never)
+  await clock.settle()
+  await ui.redraw()
+  await ui.press({ key: 'd-key-remove' } as never)
+  await clock.settle()
+  release!()
+  await clock.settle()
+  expect(s.files.get(RATINGS_FILE)).toContain('claude-opus-5.6')
+  expect(s.files.get(RATINGS_FILE)).not.toContain('"aa"')
+  // Another session's newer rows survive removing a key.
+  await ui.redraw()
+  await ui.press({ key: 'd-key-add' } as never)
+  await ui.redraw()
+  await ui.input({ key: 'd-key', text: 'k2', kind: 'submit' } as never)
+  await clock.settle()
+  release?.()
+  await clock.settle()
+  s.files.set(RATINGS_FILE, JSON.stringify({ openRouter: { at: NOW, rows: [row('newer/model', 1, 1)] }, aa: { at: NOW, rows: [] } }))
+  await ui.redraw()
+  await ui.press({ key: 'd-key-remove' } as never)
+  await clock.settle()
+  expect(s.files.get(RATINGS_FILE)).toContain('newer/model')
+  expect(s.files.get(RATINGS_FILE)).not.toContain('"aa"')
+  await ui.unmount()
+})
+
+test('a Copilot reading that returns after the session ended starts no timer', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  let release: (() => void) | undefined
+  let calls = 0
+  on('session.end', () => ({ sessionId: 'sid-delegation' }))
+  session(on, { harnesses: [preset('copilot')], 'codex-enabled': false }, {
+    onRun: async argv => {
+      if (!argv.includes('copilot_internal/user')) return undefined
+      calls++
+      await new Promise<void>(done => (release = done))
+      return undefined
+    },
+  })
+  await start($)
+  await clock.settle()
+  await $.session.end({ reason: 'prompt_input_exit' } as never)
+  release!()
+  await clock.advance(60 * 60_000)
+  expect(calls).toBe(1)
 })
