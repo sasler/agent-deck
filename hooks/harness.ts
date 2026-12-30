@@ -1,6 +1,6 @@
 import type { ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, Limits, MeterProvider, RouteFallback, RouteTarget, Routing, StepCounts, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CodexLimitSource, CopilotModelUsage, Harness, HarnessModel, HarnessParser, HarnessProvider, LimitWindow, Limits, MeterProvider, StepCounts, Tokens } from '../types'
 
 // ---------- presets ----------
 
@@ -230,7 +230,7 @@ export const providerEnv = (h: Pick<Harness, 'parser' | 'provider' | 'model'>, m
 // ---------- which models a harness can run ----------
 
 /** Claude Code takes these aliases and full ids; it has no command that lists them. A family's newest version comes first. */
-const CLAUDE_MODELS: HarnessModel[] = [
+export const CLAUDE_MODELS: HarnessModel[] = [
   { id: 'opus', note: 'alias' },
   { id: 'sonnet', note: 'alias' },
   { id: 'haiku', note: 'alias' },
@@ -247,15 +247,7 @@ export const SUBAGENT_MODELS: HarnessModel[] = CLAUDE_MODELS.filter(m => m.name)
   .map(m => ({ id: m.name!.split(' ')[0]!.toLowerCase(), name: m.name }))
   .filter((m, i, all) => all.findIndex(x => x.id === m.id) === i)
 
-/** The raw models a task's route can pick from: a harness's last list, the chosen Codex's, or Claude's families. */
-export const routeModels = (target: string, h: Harness | undefined, codexModels: readonly string[] = []): HarnessModel[] =>
-  target === 'claude' ? SUBAGENT_MODELS : target === 'codex' ? codexModels.map(id => ({ id })) : (h?.models ?? [])
-
-/** The models a task's route can pick from: a harness's last list, the chosen Codex's, or Claude's families. */
-export const routeModelChoices = (target: string, h: Harness | undefined, codexModels: readonly string[] = []): RouteModelChoice[] =>
-  routeModels(target, h, codexModels).map(routeChoice)
-
-/** One model a route offers: its display name as the label; its id and note, where they add something, as the detail. */
+/** One model as a picker offers it: its display name as the label; its id and note, where they add something, as the detail. */
 export type RouteModelChoice = { value: string; label: string; detail?: string }
 
 /** Maximum options a Select control accepts in the engine (1 to 64). */
@@ -822,17 +814,6 @@ const TEMPLATE_EFFORTS: readonly string[] = ['minimal', 'low', 'medium', 'high',
 export const harnessEfforts = (h: Pick<Harness, 'parser' | 'args'>): readonly string[] =>
   EFFORT_FLAGS[h.parser]?.levels ?? (/\{effort\}/.test(h.args) ? TEMPLATE_EFFORTS : [])
 
-/** The efforts a task's route offers, or why it offers none; undefined while it has no agent. */
-export const routeEffortChoices = (target: string, h: Harness | undefined): { levels: readonly string[] } | { reason: string } | undefined => {
-  if (!target) return undefined
-  if (target === 'codex') return { levels: CODEX_EFFORTS }
-  if (target === 'claude') return { levels: SUBAGENT_EFFORTS }
-  if (!h) return undefined
-  const levels = harnessEfforts(h)
-  if (levels.length) return { levels }
-  return { reason: h.parser === 'text' ? `Put {effort} in ${h.name}'s arguments where its CLI takes one.` : `${h.name}'s CLI has none.` }
-}
-
 const EFFORT_LABELS: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 
 /** An effort level as the pickers show it, in sentence case ("xhigh" → "Extra high"); the stored value stays as it is. */
@@ -1034,6 +1015,7 @@ export const harnessError = (h: Harness, others: readonly Harness[]): string | u
   if (!h.name.trim()) return 'Give it a name.'
   if (!/^[a-z0-9][a-z0-9-]*$/.test(h.id)) return 'The id takes lowercase letters, digits and dashes.'
   if (h.id === 'codex') return '"codex" is the built-in Codex harness; pick another id.'
+  if (h.id === 'claude') return '"claude" stands for Claude subagents; pick another id.'
   if (others.some(o => o.id === h.id)) return `Another harness already has the id "${h.id}".`
   if (!h.command.trim()) return 'Name the command to run, for example copilot.'
   if (/\s/.test(h.command.trim())) return 'The command is one word; put its arguments under Arguments.'
@@ -2325,235 +2307,54 @@ export const restoreCard = (card: AgentCard, now: number, staleMs = CARD_STALE_M
 
 const MAX_HINTED_MODELS = 15
 
-const modelsHint = (h: Harness) => {
-  const ids = (h.models ?? []).map(m => m.id)
+/** The ticked models a harness's line names; its default model is named already. */
+const modelsHint = (picks: readonly string[] | undefined) => {
+  const ids = (picks ?? []).filter(Boolean)
   if (!ids.length) return ''
   const more = ids.length > MAX_HINTED_MODELS ? ` and ${ids.length - MAX_HINTED_MODELS} more` : ''
   return `, models ${ids.slice(0, MAX_HINTED_MODELS).join(', ')}${more}`
 }
 
-/** Every configured task that can resolve to an enabled harness (primary or any fallback), so the tool schema stays stable across quota shifts. */
-export const harnessTaskNames = (routing: Routing, harnesses: readonly Harness[]): string[] => {
-  if (!routing.isOn) return []
-  const enabledIds = new Set(harnesses.filter(h => h.isEnabled).map(h => h.id))
-  const out: string[] = []
-  for (const r of routing.routes) {
-    const targets = [r.target, ...(r.fallbacks ?? []).map(f => f.target)]
-    if (targets.some(t => enabledIds.has(t))) out.push(r.task)
-  }
-  return out
-}
-
-export const agentRunSpec = (
-  enabled: readonly Harness[],
-  routes: readonly RoutedTask[] = [],
-  configuredHarnessTasks: readonly string[] = [],
-): ToolSpec => {
-  const tasks = routes.filter((r): r is Extract<RoutedTask, { kind: 'harness' }> => r.kind === 'harness')
-  const taskEnum = [...new Set([...tasks.map(r => r.task), ...configuredHarnessTasks])]
-  return {
-    name: 'agent_run',
-    description:
-      'Start a task with another coding agent CLI (a harness set up in the Agents pane) in the background; returns at once with a run id. ' +
-      'The run is its own process and survives session drops; its live output, model and tokens show in the Agents pane. ' +
-      "When it finishes, its final report arrives as a new message: don't poll, sleep or wait for it. agent_result reads a run on demand. " +
-      (enabled.length
-        ? `Harnesses: ${enabled.map(h => `${h.id} (${h.name}${h.model ? `, default model ${h.model}` : ''}${h.autoTier ? `, Auto profile ${h.autoTier}` : ''}${h.maxAiCredits !== undefined ? `, limit ${h.maxAiCredits} AI credits` : ''}${harnessEfforts(h).length ? `, effort ${harnessEfforts(h).join('|')}` : ''}${modelsHint(h)})`).join('; ')}. `
-        : 'No harness is enabled yet: the person adds them under ⚙ Settings in the Agents pane. ') +
-      (tasks.length
-        ? `Task routing is on: pass \`task\` instead of harness and model to use the person's pick (${tasks.map(r => `${r.task} → ${r.harness}${r.model ? ` ${r.model}` : ''}${r.effort ? ` effort ${r.effort}` : ''}`).join('; ')}). `
-        : '') +
-      'For OpenAI Codex use the codex tool instead. Pass `resume` with a session id from an earlier report to continue that conversation.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        harness: enabled.length
-          ? { type: 'string', enum: enabled.map(h => h.id), description: taskEnum.length ? 'Which harness runs the task; `task` picks it when left out.' : 'Which harness runs the task.' }
-          : { type: 'string', description: 'Which harness runs the task.' },
-        ...(taskEnum.length
-          ? { task: { type: 'string', enum: taskEnum, description: 'The kind of task: it runs on the harness and model the person routed it to. An explicit harness or model wins.' } }
-          : {}),
-        prompt: { type: 'string', description: 'The task.' },
-        title: { type: 'string', description: 'A few words shown on the card.' },
-        model: { type: 'string', description: "Model override; the harness's default when unset." },
-        effort: { type: 'string', description: "Reasoning effort, for a harness whose CLI takes one (the levels are listed with each harness). With `task`, the route's effort applies unless this is set." },
-        autoTier: { type: 'string', description: 'Copilot Auto routing profile, such as efficiency, balance, intelligence, hydrafusion or hydrafusion-max. Requires Auto and account support; not BYOK.' },
-        maxAiCredits: { type: 'number', minimum: 30, description: 'Copilot session-wide soft AI credit limit, including subagents. Overrides the harness limit; at least 30.' },
-        cwd: { type: 'string', description: 'Working directory; defaults to the session cwd.' },
-        resume: { type: 'string', description: "The harness's session id to continue." },
-      },
-      required: taskEnum.length ? ['prompt'] : ['harness', 'prompt'],
-      additionalProperties: false,
+export const agentRunSpec = (enabled: readonly Harness[], picks: Readonly<Record<string, string[]>> = {}): ToolSpec => ({
+  name: 'agent_run',
+  description:
+    'Start a task with another coding agent CLI (a harness set up in the Agents pane) in the background; returns at once with a run id. ' +
+    'The run is its own process and survives session drops; its live output, model and tokens show in the Agents pane. ' +
+    "When it finishes, its final report arrives as a new message: don't poll, sleep or wait for it. agent_result reads a run on demand. " +
+    (enabled.length
+      ? `Harnesses: ${enabled.map(h => `${h.id} (${h.name}${h.model ? `, default model ${h.model}` : ''}${h.autoTier ? `, Auto profile ${h.autoTier}` : ''}${h.maxAiCredits !== undefined ? `, limit ${h.maxAiCredits} AI credits` : ''}${harnessEfforts(h).length ? `, effort ${harnessEfforts(h).join('|')}` : ''}${modelsHint(picks[h.id])})`).join('; ')}. `
+      : 'No harness is enabled yet: the person adds them under ⚙ Settings in the Agents pane. ') +
+    'For OpenAI Codex use the codex tool instead. Pass `resume` with a session id from an earlier report to continue that conversation.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      harness: enabled.length
+        ? { type: 'string', enum: enabled.map(h => h.id), description: 'Which harness runs the task.' }
+        : { type: 'string', description: 'Which harness runs the task.' },
+      prompt: { type: 'string', description: 'The task.' },
+      title: { type: 'string', description: 'A few words shown on the card.' },
+      reason: { type: 'string', description: 'Why this agent and model, in one short line the person sees on the card.' },
+      model: { type: 'string', description: "Model override; the harness's default when unset." },
+      effort: { type: 'string', description: 'Reasoning effort, for a harness whose CLI takes one (the levels are listed with each harness).' },
+      autoTier: { type: 'string', description: 'Copilot Auto routing profile, such as efficiency, balance, intelligence, hydrafusion or hydrafusion-max. Requires Auto and account support; not BYOK.' },
+      maxAiCredits: { type: 'number', minimum: 30, description: 'Copilot session-wide soft AI credit limit, including subagents. Overrides the harness limit; at least 30.' },
+      cwd: { type: 'string', description: 'Working directory; defaults to the session cwd.' },
+      resume: { type: 'string', description: "The harness's session id to continue." },
     },
-  }
-}
+    required: ['harness', 'prompt'],
+    additionalProperties: false,
+  },
+})
 
-// ---------- task routing: who does which kind of task ----------
-
-/** The kinds of task offered at first, with what each covers; the person can add more. */
-export const DEFAULT_TASKS: { task: string; hint: string }[] = [
-  { task: 'planning', hint: 'planning a change before it is built: the approach, the steps and the open questions' },
-  { task: 'implement', hint: 'writing or changing code' },
-  { task: 'review', hint: 'reviewing a diff, branch or pull request' },
-  { task: 'research', hint: 'finding things out from docs, the web or a codebase' },
-  { task: 'image', hint: 'generating or editing images' },
-  { task: 'ui', hint: 'UI and visual design' },
-]
-
-export const DEFAULT_ROUTING: Routing = { isOn: false, routes: DEFAULT_TASKS.map(t => ({ task: t.task, target: '' })) }
-
-export const DEFAULT_FALLBACK_AT = 90
-export const FALLBACK_AT_OPTIONS: readonly number[] = [80, 90, 95]
-
-/** The longest description a task keeps. */
-export const TASK_HINT_MAX = 500
-
-/** What a task covers: the person's own description, else the built-in one for a default task. */
-export const taskHint = (task: string, hint?: string): string | undefined =>
-  hint?.trim() || DEFAULT_TASKS.find(t => t.task === task)?.hint
-
-/** A description as stored: one line of plain text, trimmed and capped; undefined when empty. */
-export const cleanTaskHint = (hint: unknown): string | undefined => {
-  if (typeof hint !== 'string') return undefined
-  const one = hint.replace(/\s+/g, ' ').trim().slice(0, TASK_HINT_MAX).trim()
-  return one || undefined
-}
-
-/**
- * The routes with the built-in tasks they lack added back, each in its built-in place:
- * right after the last built-in task that comes before it (first when there is none), so `planning` lands
- * first and the person's own tasks stay after the built-in ones.
- */
-export const withDefaultTasks = (routes: readonly TaskRoute[]): TaskRoute[] => {
-  const order = (task: string) => DEFAULT_TASKS.findIndex(t => t.task === task)
-  const out = [...routes]
-  for (const [i, t] of DEFAULT_TASKS.entries()) {
-    if (out.some(r => r.task === t.task)) continue
-    const before = out.findLastIndex(r => order(r.task) >= 0 && order(r.task) < i)
-    out.splice(before + 1, 0, { task: t.task, target: '' })
-  }
-  return out
-}
-
-/** A task name as Claude passes it: lowercase words joined by dashes. */
-export const taskSlug = (name: string): string => slugId(name)
-
-/** Picks the next stable fallback id not already used in `existing`. */
-export const newFallbackId = (existing: readonly RouteFallback[]): string => {
-  const used = new Set(existing.map(f => f.id).filter(Boolean))
-  for (let n = 1; ; n++) {
-    const id = `fb${n}`
-    if (!used.has(id)) return id
-  }
-}
-
-const cleanRouteFallback = (raw: unknown, usedIds: Set<string>): RouteFallback | undefined => {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const o = obj(raw)
-  const target = typeof o.target === 'string' ? o.target : ''
-  const rawId = str(o.id)?.trim()
-  let id = rawId && !usedIds.has(rawId) ? rawId : undefined
-  if (!id) {
-    for (let n = 1; ; n++) {
-      const candidate = `fb${n}`
-      if (!usedIds.has(candidate)) {
-        id = candidate
-        break
-      }
-    }
-  }
-  usedIds.add(id)
-  return {
-    id,
-    target,
-    ...(str(o.model) ? { model: o.model as string } : {}),
-    ...(str(o.effort) ? { effort: o.effort as string } : {}),
-  }
-}
-
-/** The stored routing, with anything unreadable left out; the defaults when nothing is stored. */
-export const loadRouting = (stored: unknown): Routing => {
-  if (!stored || typeof stored !== 'object') return DEFAULT_ROUTING
-  const o = stored as Partial<Routing>
-  const seen = new Set<string>()
-  const routes: TaskRoute[] = []
-  for (const raw of Array.isArray(o.routes) ? o.routes : []) {
-    const r = obj(raw)
-    const task = typeof r.task === 'string' ? taskSlug(r.task) : ''
-    if (!task || seen.has(task)) continue
-    seen.add(task)
-    const usedFbIds = new Set<string>()
-    const fallbacks = Array.isArray(r.fallbacks)
-      ? r.fallbacks.map(item => cleanRouteFallback(item, usedFbIds)).filter((f): f is RouteFallback => !!f)
-      : []
-    const hint = cleanTaskHint(r.hint)
-    routes.push({
-      task,
-      ...(hint ? { hint } : {}),
-      target: typeof r.target === 'string' ? r.target : '',
-      ...(str(r.model) ? { model: r.model as string } : {}),
-      ...(str(r.effort) ? { effort: r.effort as string } : {}),
-      ...(fallbacks.length ? { fallbacks } : {}),
-    })
-  }
-  const fallbackAt =
-    typeof o.fallbackAt === 'number' && Number.isFinite(o.fallbackAt) && o.fallbackAt >= 1 && o.fallbackAt <= 100
-      ? Math.round(o.fallbackAt)
-      : undefined
-  return {
-    isOn: o.isOn === true,
-    routes,
-    ...(fallbackAt !== undefined ? { fallbackAt } : {}),
-  }
-}
-
-/** Why a route switched away from its primary agent. */
-export type RouteFallbackFrom = {
-  name: string
-  percent?: number
-  label?: string
-  problem?: string
-}
-
-/** The primary agent is at or above the fallback threshold and no fallback is free. */
-export type RouteNearLimit = {
-  name: string
-  percent: number
-  label: string
-}
-
-/** A route that can run now, as Claude is told about it. */
-export type RoutedTask = (
-  | { kind: 'harness'; task: string; harness: string; name: string; model?: string; effort?: string }
-  | { kind: 'codex'; task: string; model?: string; effort?: string }
-  | { kind: 'claude'; task: string; model?: string; effort?: string }
-) & {
-  /** The person's description of the task, when they wrote one. */
-  hint?: string
-  fallbackFrom?: RouteFallbackFrom
-  nearLimit?: RouteNearLimit
-}
-
-/** A route's effort, when its agent takes that effort; a stale pick (another harness, another CLI) is left out. */
-export const routeEffort = (r: RouteTarget, harnesses: readonly Harness[]): string | undefined => {
-  const effort = r.effort?.trim()
+/** Why an effort can't go to a harness; undefined when it can, or none was asked. */
+export const effortProblem = (h: Pick<Harness, 'name' | 'parser' | 'args'>, effort: string | undefined): string | undefined => {
   if (!effort) return undefined
-  const choices = routeEffortChoices(r.target, harnesses.find(h => h.id === r.target))
-  return choices && 'levels' in choices && choices.levels.includes(effort) ? effort : undefined
+  const levels = harnessEfforts(h)
+  if (!levels.length) return `${h.name}'s CLI takes no effort setting; leave effort out.`
+  return levels.includes(effort) ? undefined : `${h.name} takes effort ${levels.join(', ')}, not "${effort}".`
 }
 
-/** Why a route can't run now; undefined when it can, or has no target. */
-export const routeProblem = (r: RouteTarget, harnesses: readonly Harness[], isCodexOn: boolean): string | undefined => {
-  if (!r.target || r.target === 'claude') return undefined
-  if (r.target === 'codex') return isCodexOn ? undefined : 'the built-in Codex is off'
-  const h = harnesses.find(x => x.id === r.target)
-  if (!h) return `there is no harness "${r.target}"`
-  return h.isEnabled ? undefined : `${h.name} is switched off`
-}
-
-/** Human name for a route target, used in fallback notes and toasts. */
-export const routeTargetName = (target: string, harnesses: readonly Harness[]): string =>
-  target === 'codex' ? 'Codex' : target === 'claude' ? 'Claude' : (harnesses.find(h => h.id === target)?.name ?? target)
+// ---------- usage limits: which plan a model draws on ----------
 
 /** Readings older than 30 minutes are ignored unless resetsAt is still in the future and the reading is under 6 hours old. */
 export const FRESH_USAGE_READING_MS = 30 * 60_000
@@ -2563,7 +2364,7 @@ export const MAX_FUTURE_RESET_READING_MS = 6 * 60 * 60_000
 export const isByokHarness = (h: Pick<Harness, 'provider'>): boolean =>
   !!(h.provider && (h.provider.baseUrl?.trim() || h.provider.apiKey?.trim()))
 
-/** Which usage-meter provider a route target draws from, and Antigravity's model group when relevant. */
+/** Which usage-meter provider a source (claude, codex or a harness id) draws from, and Antigravity's model group when relevant. */
 export const routeMeterProvider = (
   target: string,
   model: string | undefined,
@@ -2591,279 +2392,18 @@ export const routeMeterProvider = (
 const CLAUDE_MODEL_WINDOW_RE = /\b(opus|sonnet|haiku|fable|mythos)\b/i
 
 /** Whether a Claude limit window applies to `model`: general windows (5h, 7d, spend) always apply; model-specific ones only when matching. */
-const claudeWindowApplies = (w: LimitWindow, model: string | undefined): boolean => {
+export const claudeWindowApplies = (w: LimitWindow, model: string | undefined): boolean => {
   const family = CLAUDE_MODEL_WINDOW_RE.exec(`${w.label} ${w.name ?? ''}`)?.[1]?.toLowerCase()
   if (!family) return true
   return !!model && model.toLowerCase().includes(family)
 }
 
-const limitWindowLabel = (w: LimitWindow): string => {
+export const limitWindowLabel = (w: LimitWindow): string => {
   if (w.label === '5h') return '5-hour limit'
   if (w.label === '7d') return 'weekly limit'
   if (w.label === 'mo') return 'monthly limit'
   if (w.name) return w.name.replace(/^(Weekly|Monthly|Spend)\b/, m => m.toLowerCase())
   return `${w.label} limit`
-}
-
-/** Highest live usage percent among the windows for `target`/`model`; undefined when no live reading applies. */
-export const targetUsage = (
-  target: string,
-  model: string | undefined,
-  harnesses: readonly Harness[],
-  limits: Limits | undefined,
-  now: number,
-): { provider: MeterProvider; percent: number; label: string } | undefined => {
-  if (!limits) return undefined
-  const info = routeMeterProvider(target, model, harnesses)
-  if (!info) return undefined
-  const readAt = limits.readAt?.[info.provider]
-  const age = readAt !== undefined && now > 0 ? now - readAt : 0
-  if (age > MAX_FUTURE_RESET_READING_MS) return undefined
-  const requireFutureReset = age > FRESH_USAGE_READING_MS
-  const h = target !== 'codex' && target !== 'claude' ? harnesses.find(x => x.id === target) : undefined
-  const effModel = model?.trim() || h?.model?.trim() || undefined
-  const raw: readonly LimitWindow[] =
-    info.provider === 'codex'
-      ? limits.codex
-      : info.provider === 'claude'
-        ? limits.claude.filter(w => claudeWindowApplies(w, effModel))
-        : info.provider === 'copilot'
-          ? (limits.copilot ?? [])
-          : (limits.antigravity ?? []).filter(w => agyFamily(w) === (info.agyGroup ?? 'gemini'))
-  const live = raw.filter(w => {
-    if (isResetPast(w, now)) return false
-    if (requireFutureReset && (w.resetsAt === undefined || w.resetsAt <= now)) return false
-    return true
-  })
-  if (!live.length) return undefined
-  const worst = live.reduce((best, w) => (w.percent > best.percent ? w : best))
-  return { provider: info.provider, percent: worst.percent, label: limitWindowLabel(worst) }
-}
-
-const toRoutedTask = (
-  task: string,
-  pick: RouteTarget,
-  harnesses: readonly Harness[],
-  extra: { fallbackFrom?: RouteFallbackFrom; nearLimit?: RouteNearLimit } = {},
-): RoutedTask => {
-  const model = pick.model?.trim() || undefined
-  const effort = routeEffort(pick, harnesses)
-  const base: RoutedTask =
-    pick.target === 'codex'
-      ? { kind: 'codex', task, model, effort }
-      : pick.target === 'claude'
-        ? { kind: 'claude', task, model, effort }
-        : { kind: 'harness', task, harness: pick.target, name: harnesses.find(h => h.id === pick.target)?.name ?? pick.target, model, effort }
-  return {
-    ...base,
-    ...(extra.fallbackFrom ? { fallbackFrom: extra.fallbackFrom } : {}),
-    ...(extra.nearLimit ? { nearLimit: extra.nearLimit } : {}),
-  }
-}
-
-/** Resolves one configured TaskRoute against current availability and usage limits. */
-export const effectiveRouteFor = (
-  r: TaskRoute,
-  harnesses: readonly Harness[],
-  isCodexOn: boolean,
-  limits: Limits | undefined,
-  now: number,
-  fallbackAt = DEFAULT_FALLBACK_AT,
-): RoutedTask | undefined => {
-  if (!r.target) return undefined
-  const primaryProblem = routeProblem(r, harnesses, isCodexOn)
-  const primaryUsage = primaryProblem ? undefined : targetUsage(r.target, r.model, harnesses, limits, now)
-  const needsFallback = !!primaryProblem || (primaryUsage !== undefined && primaryUsage.percent >= fallbackAt)
-  if (!needsFallback) return toRoutedTask(r.task, r, harnesses)
-  const primaryName = routeTargetName(r.target, harnesses)
-  for (const fb of r.fallbacks ?? []) {
-    if (!fb.target) continue
-    if (routeProblem(fb, harnesses, isCodexOn)) continue
-    const fbUsage = targetUsage(fb.target, fb.model, harnesses, limits, now)
-    if (fbUsage !== undefined && fbUsage.percent >= fallbackAt) continue
-    const fallbackFrom: RouteFallbackFrom = primaryUsage
-      ? { name: primaryName, percent: Math.round(primaryUsage.percent), label: primaryUsage.label }
-      : { name: primaryName, problem: primaryProblem }
-    return toRoutedTask(r.task, fb, harnesses, { fallbackFrom })
-  }
-  if (primaryProblem) return undefined
-  return toRoutedTask(r.task, r, harnesses, {
-    nearLimit: primaryUsage ? { name: primaryName, percent: Math.round(primaryUsage.percent), label: primaryUsage.label } : undefined,
-  })
-}
-
-/** Effective routes taking usage limits and fallbacks into account. */
-export const effectiveRoutes = (
-  routing: Routing,
-  harnesses: readonly Harness[],
-  isCodexOn: boolean,
-  limits: Limits | undefined,
-  now: number,
-): RoutedTask[] => {
-  if (!routing.isOn) return []
-  const threshold = routing.fallbackAt ?? DEFAULT_FALLBACK_AT
-  const out: RoutedTask[] = []
-  for (const r of routing.routes) {
-    const resolved = effectiveRouteFor(r, harnesses, isCodexOn, limits, now, threshold)
-    if (resolved) out.push(r.hint ? { ...resolved, hint: r.hint } : resolved)
-  }
-  return out
-}
-
-/** The routes Claude can follow: routing on, a target set, there and switched on. */
-export const routedTasks = (routing: Routing, harnesses: readonly Harness[], isCodexOn: boolean): RoutedTask[] => {
-  if (!routing.isOn) return []
-  const out: RoutedTask[] = []
-  for (const r of routing.routes) {
-    if (!r.target || routeProblem(r, harnesses, isCodexOn)) continue
-    const routed = toRoutedTask(r.task, r, harnesses)
-    out.push(r.hint ? { ...routed, hint: r.hint } : routed)
-  }
-  return out
-}
-
-/** Plain reason a fallback was used (with exact percent), for the pane, toasts and agent_run replies. */
-export const fallbackReason = (from: RouteFallbackFrom): string =>
-  from.percent !== undefined
-    ? `${from.name} is at ${Math.round(from.percent)}% of its ${from.label ?? 'limit'}`
-    : from.problem
-      ? `${from.name} is unavailable (${from.problem})`
-      : `${from.name} is unavailable`
-
-/** Stable fallback reason without exact percentages, so small quota changes don't resend the routing note. */
-const fallbackNoteReason = (from: RouteFallbackFrom): string =>
-  from.percent !== undefined
-    ? `${from.name} is near its ${from.label ?? 'limit'}`
-    : from.problem
-      ? `${from.name} is unavailable (${from.problem})`
-      : `${from.name} is unavailable`
-
-const routeLine = (r: RoutedTask): string => {
-  const hint = taskHint(r.task, r.hint)
-  const what = `${r.task}${hint ? ` (${hint})` : ''}`
-  const picks = `${r.model ? `, model ${r.model}` : ''}${r.effort ? `, effort ${r.effort}` : ''}`
-  const base =
-    r.kind === 'codex'
-      ? `- ${what}: the codex tool (not \`codex exec\` through a shell, so the run shows in Agent Deck)${picks}`
-      : r.kind === 'claude'
-        ? `- ${what}: a Claude subagent (the Agent tool${picks})`
-        : `- ${what}: agent_run with task "${r.task}" (${r.name}${picks})`
-  if (r.fallbackFrom) return `${base} — fallback: ${fallbackNoteReason(r.fallbackFrom)}.`
-  if (r.nearLimit) {
-    return `${base} — ${r.nearLimit.name} is near its ${r.nearLimit.label} and no fallback is free; warn the person before starting large work.`
-  }
-  return `${base}.`
-}
-
-/** How planning runs when it is routed: the planner asks, the person answers here, the same planner carries on. */
-export const PLANNING_LOOP =
-  'Planning: brief the planning agent to change no files (the codex tool: sandbox read-only) and not to guess. ' +
-  'It ends its report with the plan so far, then its open questions and recommendations, each with the options and its pick. ' +
-  'When that report comes back, put those questions to the person here (AskUserQuestion where you have it, one question per decision, its pick first), ' +
-  "then send the person's answers, in their words, back to the same planning agent so it finishes the plan: " +
-  "the codex tool with `resume` set to the report's thread id, agent_run with `resume` set to its session id, or SendMessage to the Claude subagent. " +
-  'Repeat until it has no open questions, then show the person the final plan before any work on it starts.'
-
-/** The note that tells the main thread who does what; undefined when routing is off or nothing is routed. */
-export const routingNote = (routes: readonly RoutedTask[]): string | undefined =>
-  routes.length
-    ? [
-        'agent-deck task routing is on. The person picked who does each kind of task:',
-        ...routes.map(routeLine),
-        ...(routes.some(r => r.fallbackFrom) ? ['Use the fallback until the note changes.'] : []),
-        ...(routes.some(r => r.task === 'planning') ? [PLANNING_LOOP] : []),
-        'Hand matching work to that agent in the background with a complete brief, then carry on or end your turn while it runs. ' +
-          'Keep quick questions and small edits yourself. Check a report before you tell the person the work is done. ' +
-          'If the routed agent fails or is unavailable, say so and ask before using another. Place tasks not listed as usual.',
-      ].join('\n')
-    : undefined
-
-export const ROUTING_OFF_NOTE = 'agent-deck task routing is now off: ignore the earlier routing note and place work as usual.'
-
-/** What to tell the model with the next prompt, given the routing note it already has (`last`) and the one it should have. */
-export const routingContext = (want: string | undefined, last: string | undefined): string | undefined =>
-  want === last ? undefined : (want ?? (last ? ROUTING_OFF_NOTE : undefined))
-
-/**
- * The harness and model an agent_run call runs on:
- * - an explicit harness resolves against its own matching route entry (primary or fallback) with that entry's model/effort;
- * - an explicit model override applies to the primary destination, is checked for quota there, and is never carried onto a different fallback harness;
- * - otherwise uses the task's effective route (primary or first free fallback).
- */
-export const resolveRun = (
-  input: { harness?: string; task?: string; model?: string; effort?: string },
-  routing: Routing,
-  harnesses: readonly Harness[],
-  isCodexOn: boolean,
-  limits?: Limits,
-  now = 0,
-): { harness: string; model?: string; effort?: string; fallbackFrom?: RouteFallbackFrom; nearLimit?: RouteNearLimit } | { error: string } => {
-  const asked = { harness: input.harness!, model: input.model, effort: input.effort }
-  if (!input.task) return input.harness ? asked : { error: 'Name a harness, or a routed task.' }
-  const task = taskSlug(input.task)
-  const r = routing.routes.find(x => x.task === task)
-  if (!routing.isOn || !r?.target) {
-    if (input.harness) return asked
-    return { error: `No route for the task "${input.task}"${routing.isOn ? '' : ': task routing is off'}. Name a harness instead.` }
-  }
-  const effortFor = (entry: RouteTarget | undefined, harnessId: string, model: string | undefined): string | undefined => {
-    if (input.effort !== undefined) return input.effort
-    if (!entry) return undefined
-    const h = harnesses.find(x => x.id === harnessId)
-    const effectiveModel = model ?? h?.model
-    // Plans may restrict Copilot Fusion effort to the CLI's default, so don't inherit a route's effort onto Fusion unless set explicitly.
-    return !(h?.parser === 'copilot' && isFusionModel(effectiveModel)) ? routeEffort(entry, harnesses) : undefined
-  }
-  if (input.harness) {
-    const matchedEntry: RouteTarget | undefined =
-      r.target === input.harness ? r : (r.fallbacks ?? []).find(fb => fb.target === input.harness)
-    const model = input.model ?? (matchedEntry?.model?.trim() || undefined)
-    const effort = effortFor(matchedEntry, input.harness, model)
-    return { harness: input.harness, model, effort }
-  }
-  const threshold = routing.fallbackAt ?? DEFAULT_FALLBACK_AT
-  // Check primary quota with the caller's explicit model override when given (e.g. an Argon model on an Antigravity route).
-  const primaryCandidate: TaskRoute = input.model ? { ...r, model: input.model } : r
-  const eff = effectiveRouteFor(primaryCandidate, harnesses, isCodexOn, limits, now, threshold)
-  if (!eff) {
-    const problem = routeProblem(r, harnesses, isCodexOn) ?? 'unavailable'
-    return { error: `The "${task}" route can't run: ${problem}. Tell the person, and ask before using another agent.` }
-  }
-  const effTarget = eff.kind === 'harness' ? eff.harness : eff.kind
-  // Never carry a primary-targeted model override onto a different fallback harness.
-  const model = !eff.fallbackFrom && input.model ? input.model : eff.model
-  const effort =
-    input.effort ??
-    (eff.kind === 'harness'
-      ? (() => {
-          const h = harnesses.find(x => x.id === eff.harness)
-          const effectiveModel = model ?? h?.model
-          return !(h?.parser === 'copilot' && isFusionModel(effectiveModel)) ? eff.effort : undefined
-        })()
-      : eff.effort)
-  const picks = [model ? `model ${model}` : '', effort ? `effort ${effort}` : ''].filter(Boolean).join(' and ')
-  const fbNote = eff.fallbackFrom ? ` (fallback: ${fallbackReason(eff.fallbackFrom)})` : ''
-  if (eff.kind === 'codex') {
-    return { error: `The "${task}" task goes to the built-in Codex${fbNote}: use the codex tool${picks ? ` with ${picks}` : ''}.` }
-  }
-  if (eff.kind === 'claude') {
-    return { error: `The "${task}" task goes to a Claude subagent${fbNote}: use the Agent tool${picks ? ` with ${picks}` : ''}.` }
-  }
-  return {
-    harness: effTarget,
-    model,
-    effort,
-    ...(eff.fallbackFrom ? { fallbackFrom: eff.fallbackFrom } : {}),
-    ...(eff.nearLimit ? { nearLimit: eff.nearLimit } : {}),
-  }
-}
-
-/** Why an effort can't go to a harness; undefined when it can, or none was asked. */
-export const effortProblem = (h: Pick<Harness, 'name' | 'parser' | 'args'>, effort: string | undefined): string | undefined => {
-  if (!effort) return undefined
-  const levels = harnessEfforts(h)
-  if (!levels.length) return `${h.name}'s CLI takes no effort setting; leave effort out.`
-  return levels.includes(effort) ? undefined : `${h.name} takes effort ${levels.join(', ')}, not "${effort}".`
 }
 
 // ---------- usage limits: how old a reading is ----------

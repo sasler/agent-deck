@@ -31,11 +31,10 @@ import {
 } from '../hooks/register'
 import { cacheView, clampKeepWarmHours, fmtDuration, freshCache, isCold, isGatewayUrl, keepWarmHoursOf, parseDuration, sliderHoursAt, sliderLayout, sliderPointerX, sliderThumbAt, ttlFor } from '../hooks/cache'
 import { CODEX_FIND_PRUNE_MS, RUN_PRUNE_AFTER_MS, RUN_PRUNE_INTERVAL_MS, RUN_PRUNE_MAX_PER_PASS, RUN_PRUNE_UNDELIVERED_MS, isCodexFindFileName, isRunFolderName, missingRunResultMessage, planRunPrune, runIdTimestamp, shouldRunPrune, type PruneChildEntry, type PruneFolderCandidate } from '../hooks/harness'
-import { PLANNING_LOOP, withDefaultTasks } from '../hooks/harness'
 import { cardMarkdown, cardOutcome, cardTally, clipMessage, currentStep, describeStep, firstSentence, latestThought, messageOf, outputParts, plainCommand, recentSteps, recordStep, shortPath, stripMarkdown } from '../hooks/harness'
-import { DEFAULT_FALLBACK_AT, DELIVERY_CLAIM_TTL_MS, deliveryClaim, effectiveRoutes, fallbackReason, harnessTaskNames, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark, routeMeterProvider, targetUsage } from '../hooks/harness'
-import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, routeEffortChoices, shouldTakeCodexLimits } from '../hooks/harness'
-import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, DEFAULT_ROUTING, PARSERS, PRESETS, ROUTING_OFF_NOTE, agentRunSpec, agyLimits, deadRunnerFailure, loadRouting, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, reconcileCardsIndex, cardsIndexEntryOf, resolveRun, restoreCard, routeModelChoices, routeProblem, routedTasks, routingContext, routingNote, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
+import { DELIVERY_CLAIM_TTL_MS, deliveryClaim, isDeliveryTaken, normWatchPath, parseCodexShellCommand, readDeliveryMark } from '../hooks/harness'
+import { AGY_VIEWS, CODEX_EFFORTS, METER_PROVIDERS, SUBAGENT_EFFORTS, agyWindows, buildModelTree, capSelectOptions, cardModelName, codexLiveError, effortLabel, filterModels, groupModels, orderWindows, parseCodexLimitsOutput, pickerLevels, shownWindows, effortProblem, harnessEfforts, isResetPast, limitSummary, orderMeters, readingAge, resetNote, shouldTakeCodexLimits } from '../hooks/harness'
+import { CARD_STALE_MS, CARD_TTL_MS, COPILOT_MODEL_HINT, DEAD_RUNNER_REASON, PARSERS, PRESETS, agentRunSpec, agyLimits, deadRunnerFailure, loadSessionCards, mergeSavedCards, parseRunPid, planCardsSave, reconcileCardsIndex, cardsIndexEntryOf, restoreCard, applyHarnessEvent, codexErrorText, codexFailure, codexModelProblem, codexShortUpdateNote, codexUpdateAction, codexUpdateNote, cliVersionLabel, compareVersions, pickCodex, copilotFailureHint, copilotOptionsError, expandArgs, fromPreset, harnessArgs, harnessCommand, harnessError, harnessFailure, harnessIdHint, harnessNpmPackage, harnessTitle, harnessUpdateAction, harnessUpdateNote, harnessVendor, isFusionModel, isValidNpmPackageName, modelQuery, parseCliVersion, parseLine, parseModels, productName, providerEnv, redactSecrets, slugId, storedHarnesses, stripAnsi, summarizeStderr, tokenizeArgs, updateTargetKey, withFusion } from '../hooks/harness'
 import type { AgentCard } from '../types'
 
 test('builds codex exec arguments for new and resumed runs', async () => {
@@ -786,7 +785,7 @@ test('each harness has a way to list its models', () => {
   expect(parseModels('{"models":[{"id":"a"},{"id":"a"},{"id":"b","name":"B"}]}')).toEqual({ models: [{ id: 'a' }, { id: 'b', name: 'B' }] })
   expect(parseModels('{"error":"401"}')).toEqual({ error: '401' })
   expect(parseModels('{"models":[]}')).toEqual({ error: 'It reported no models.' })
-  const spec = agentRunSpec([{ ...of('copilot'), models: [{ id: 'gpt-6-luna' }, { id: 'claude-sonnet-5.5' }] }])
+  const spec = agentRunSpec([of('copilot')], { copilot: ['gpt-6-luna', 'claude-sonnet-5.5'] })
   expect(spec.description).toMatch(/models gpt-6-luna, claude-sonnet-5\.5/)
 })
 
@@ -1266,8 +1265,6 @@ test('stored codex-cli and codex-parser harnesses are dropped on load', async ($
   }
   const cleaned = storedHarnesses([legacyCodexCli, legacyCodexParser, copilot])
   expect(cleaned?.map(h => h.id)).toEqual(['copilot'])
-  // A route pointing at a dropped codex-cli harness reports a plain missing-harness reason.
-  expect(routeProblem({ target: 'codex-cli' }, cleaned ?? [], true)).toBe('there is no harness "codex-cli"')
 
   mock.clock(on)
   mock.store(on, { harnesses: [legacyCodexCli, legacyCodexParser, copilot], 'codex-enabled': false })
@@ -1502,230 +1499,9 @@ test('a long Codex tool call shows as running, and a quiet card says it may be s
   expect(staleFor(card, 2000 + 16 * 60_000)).toBeUndefined()
 })
 
-// ---------- task routing ----------
+// ---------- the Copilot harness other tests start with ----------
 
 const routedCopilot = () => ({ ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), model: 'gpt-6-luna' })
-
-test('task routing: stored values, routes that can run, and the note', () => {
-  expect(loadRouting(undefined)).toEqual(DEFAULT_ROUTING)
-  expect(loadRouting({ isOn: true, routes: [{ task: 'Code Review', target: 'copilot', model: 'x' }, { task: 'code-review', target: 'y' }, { task: 3 }] })).toEqual({
-    isOn: true,
-    routes: [{ task: 'code-review', target: 'copilot', model: 'x' }],
-  })
-  const hs = [routedCopilot(), { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), isEnabled: false }]
-  const routing = {
-    isOn: true,
-    routes: [
-      { task: 'review', target: 'copilot', model: 'claude-opus-5-5' },
-      { task: 'implement', target: 'codex' },
-      { task: 'research', target: 'antigravity' },
-      { task: 'ui', target: 'claude', model: 'opus' },
-      { task: 'image', target: '' },
-    ],
-  }
-  expect(routeProblem(routing.routes[2]!, hs, true)).toBe('Antigravity is switched off')
-  expect(routeProblem(routing.routes[1]!, hs, false)).toBe('the built-in Codex is off')
-  const routes = routedTasks(routing, hs, true)
-  expect(routes.map(r => r.task)).toEqual(['review', 'implement', 'ui'])
-  expect(routedTasks({ ...routing, isOn: false }, hs, true)).toEqual([])
-  const note = routingNote(routes)!
-  expect(note).toMatch(/review \(reviewing a diff, branch or pull request\): agent_run with task "review" \(Copilot, model claude-opus-5-5\)/)
-  expect(note).toMatch(/implement \(writing or changing code\): the codex tool \(not `codex exec` through a shell, so the run shows in Agent Deck\)\./)
-  expect(note).toMatch(/ui \(UI and visual design\): a Claude subagent \(the Agent tool, model opus\)/)
-  expect(routingNote([])).toBeUndefined()
-  expect(routingContext(note, undefined)).toBe(note)
-  expect(routingContext(note, note)).toBeUndefined()
-  expect(routingContext(undefined, note)).toBe(ROUTING_OFF_NOTE)
-  expect(routingContext(undefined, undefined)).toBeUndefined()
-
-  const spec = agentRunSpec(hs.filter(h => h.isEnabled), routes)
-  const props = (spec.inputSchema as { properties: Record<string, { enum?: string[] }>; required: string[] })
-  expect(props.properties.task?.enum).toEqual(['review'])
-  expect(props.required).toEqual(['prompt'])
-  expect(spec.description).toMatch(/review → copilot claude-opus-5-5/)
-  expect((agentRunSpec(hs, []).inputSchema as { required: string[] }).required).toEqual(['harness', 'prompt'])
-})
-
-test('task routing: agent_run picks the harness and model from the task', () => {
-  const hs = [routedCopilot()]
-  const routing = { isOn: true, routes: [{ task: 'review', target: 'copilot', model: 'claude-opus-5-5' }, { task: 'implement', target: 'codex', model: 'gpt-6' }, { task: 'ui', target: 'claude' }] }
-  expect(resolveRun({ task: 'review' }, routing, hs, true)).toEqual({ harness: 'copilot', model: 'claude-opus-5-5' })
-  expect(resolveRun({ task: 'review', model: 'gpt-6-luna' }, routing, hs, true)).toEqual({ harness: 'copilot', model: 'gpt-6-luna' })
-  expect(resolveRun({ task: 'review', harness: 'opencode' }, routing, hs, true)).toEqual({ harness: 'opencode', model: undefined })
-  expect(resolveRun({ harness: 'copilot' }, routing, hs, true)).toEqual({ harness: 'copilot', model: undefined })
-  expect(resolveRun({ task: 'implement' }, routing, hs, true)).toEqual({ error: expect.stringMatching(/use the codex tool with model gpt-6/) })
-  expect(resolveRun({ task: 'ui' }, routing, hs, true)).toEqual({ error: expect.stringMatching(/use the Agent tool\./) })
-  expect(resolveRun({ task: 'implement' }, routing, hs, false)).toEqual({ error: expect.stringMatching(/built-in Codex is off.*ask before/) })
-  expect(resolveRun({ task: 'docs' }, routing, hs, true)).toEqual({ error: expect.stringMatching(/No route for the task "docs"/) })
-  expect(resolveRun({ task: 'review' }, { ...routing, isOn: false }, hs, true)).toEqual({ error: expect.stringMatching(/task routing is off/) })
-})
-
-test('task routing: the note goes with the first prompt, again after a compaction, and an off note follows', async ($, on) => {
-  mock.clock(on)
-  mock.store(on, { harnesses: [routedCopilot()], 'codex-enabled': false, routing: { isOn: true, routes: [{ task: 'review', target: 'copilot' }] } })
-  on('session.id', () => ({ value: 'sid-route' }))
-  on('session.cwd', () => ({ value: 'project' }))
-  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
-  on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('env.get', () => ({ value: undefined }))
-  on('fs.list', () => ({ value: [] }))
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  const seen: (readonly string[] | undefined)[] = []
-  on('prompt.submit', (_$, e) => {
-    seen.push(e.context)
-    return { text: e.text }
-  })
-  on('session.compact', (_$, e) => ({ messages: (e as { messages?: unknown[] }).messages ?? [] }) as never)
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const send = (text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
-  await send('review my branch')
-  await send('and then?')
-  expect(seen[0]?.join('\n')).toMatch(/task routing is on[\s\S]*agent_run with task "review" \(Copilot\)/)
-  expect(seen[1] ?? []).toEqual([])
-
-  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] } as never)
-  await send('after compaction')
-  expect(seen[2]?.join('\n')).toMatch(/task routing is on/)
-
-  const r = await $.command.run({ command: 'agent-deck', args: 'routing off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
-  expect(JSON.stringify(r)).toMatch(/Task routing is off/)
-  await send('now off')
-  expect(seen[3]).toEqual([ROUTING_OFF_NOTE])
-  await send('still off')
-  expect(seen[4] ?? []).toEqual([])
-
-  const status = await $.command.run({ command: 'agent-deck', args: 'routing on', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
-  expect(JSON.stringify(status)).toMatch(/review: Copilot/)
-  const denied = JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: 'r-1', task: 'docs', prompt: 'write docs' } as never).catch(e => String(e)))
-  expect(denied).toMatch(/No route for the task/)
-})
-
-test('the Task routing section switches routing and picks an agent per task', async ($, on) => {
-  mock.clock(on)
-  mock.store(on, { harnesses: [routedCopilot()] })
-  on('session.id', () => ({ value: 'sid-1' }))
-  on('env.get', () => ({ value: undefined }))
-  const ui = await $.ui.mount({
-    plugin: 'agent-deck',
-    surface: 'desktop',
-    component: 'Pane',
-    requestId: 'agent-deck',
-    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
-  })
-  await ui.press({ key: 'h-open' } as never)
-  await ui.redraw()
-  await ui.press({ key: 's-tab-routing' } as never)
-  await ui.redraw()
-  expect(await ui.find({ text: /Task routing/ })).toBeDefined()
-  expect(await ui.find({ text: /^Off: Claude places work as usual/ })).toBeDefined()
-  await ui.select({ key: 'r-target-review', value: 'copilot' })
-  await ui.redraw()
-  await ui.press({ key: 'r-toggle' } as never)
-  await ui.redraw()
-  expect((await ui.findAll({ type: 'Button' } as never)).some(b => (b as { key?: string; text?: string }).key === 'r-toggle' && (b as { text?: string }).text === 'On')).toBe(true)
-  expect(await ui.find({ text: /^On: Claude hands each kind of task/ })).toBeDefined()
-  await ui.input({ key: 'r-add', text: 'Write Tests', kind: 'submit' } as never)
-  await ui.redraw()
-  expect(await ui.find({ key: 'r-target-write-tests' })).toBeDefined()
-  await ui.press({ key: 'r-remove-image' } as never)
-  await ui.redraw()
-  expect(await ui.find({ key: 'r-target-image' })).toBeUndefined()
-  expect(await ui.find({ text: /Add the built-in task: image/ })).toBeDefined()
-  await ui.unmount()
-})
-
-test('withDefaultTasks puts each missing built-in task back in its built-in place', () => {
-  const old = [{ task: 'implement', target: 'copilot' }, { task: 'review', target: 'codex' }, { task: '3d', hint: '3D', target: 'codex' }]
-  const out = withDefaultTasks(old)
-  expect(out.map(r => r.task)).toEqual(['planning', 'implement', 'review', 'research', 'image', 'ui', '3d'])
-  expect(out[1]).toEqual(old[0])
-  expect(withDefaultTasks(out)).toEqual(out)
-  expect(DEFAULT_ROUTING.routes[0].task).toBe('planning')
-})
-
-test('a routed planning task tells Claude to relay its questions and resume the same planner', () => {
-  const note = routingNote([{ kind: 'codex', task: 'planning' }, { kind: 'claude', task: 'implement' }])!
-  expect(note).toContain('- planning (planning a change before it is built')
-  expect(note).toContain(PLANNING_LOOP)
-  expect(PLANNING_LOOP).toMatch(/AskUserQuestion/)
-  expect(PLANNING_LOOP).toMatch(/`resume` set to the report's thread id/)
-  expect(PLANNING_LOOP).toMatch(/SendMessage/)
-  expect(routingNote([{ kind: 'claude', task: 'implement' }])).not.toContain('Planning:')
-})
-
-test('a routed harness with a model list offers its models in the Task routing table', async ($, on) => {
-  mock.clock(on)
-  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
-  mock.store(on, { harnesses: [agy], 'codex-enabled': false })
-  on('session.id', () => ({ value: 'sid-1' }))
-  on('session.cwd', () => ({ value: 'project' }))
-  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
-  on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('env.get', () => ({ value: undefined }))
-  on('fs.list', () => ({ value: [] }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const ui = await $.ui.mount({
-    plugin: 'agent-deck',
-    surface: 'desktop',
-    component: 'Pane',
-    requestId: 'agent-deck',
-    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
-  })
-  await ui.press({ key: 'h-open' } as never)
-  await ui.redraw()
-  await ui.press({ key: 's-tab-routing' } as never)
-  await ui.redraw()
-  await ui.select({ key: 'r-target-research', value: 'antigravity' })
-  await ui.redraw()
-  expect(await ui.find({ key: 'r-model-research' })).toBeDefined()
-  await ui.select({ key: 'r-model-research', value: 'gemini-4-neon-high' })
-  await ui.redraw()
-  expect(((await ui.find({ key: 'r-model-research' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('gemini-4-neon-high')
-  expect(await ui.find({ key: 'h-done' })).toBeDefined()
-  await ui.unmount()
-})
-
-test('routed tasks offer named Claude models, the Codex model list and a harness list', () => {
-  expect(routeModelChoices('claude', undefined).map(c => c.label)).toEqual(['Fable 5.2', 'Opus 5.6', 'Sonnet 5.6', 'Haiku 5.5'])
-  expect(routeModelChoices('claude', undefined).map(c => c.value)).toEqual(['fable', 'opus', 'sonnet', 'haiku'])
-  expect(routeModelChoices('codex', undefined, ['gpt-6.1-terra'])).toEqual([{ value: 'gpt-6.1-terra', label: 'gpt-6.1-terra' }])
-  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
-  expect(routeModelChoices('antigravity', agy)).toEqual([{ value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', detail: 'gemini-4-neon-high' }])
-  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), models: withFusion({ parser: 'copilot' }, []) }
-  expect(routeModelChoices('copilot', copilot)[0]).toEqual({ value: 'auto', label: 'Auto', detail: 'auto · picks a model per prompt' })
-})
-
-test('the routing switch sits next to Settings in the main view', async ($, on) => {
-  mock.clock(on)
-  mock.store(on, { harnesses: [] })
-  on('session.id', () => ({ value: 'sid-1' }))
-  on('env.get', () => ({ value: undefined }))
-  const ui = await $.ui.mount({
-    plugin: 'agent-deck',
-    surface: 'desktop',
-    component: 'Pane',
-    requestId: 'agent-deck',
-    props: { title: 'Agents', isFocused: false, bodyColumns: 60, placement: 'dock' } as never,
-  })
-  const label = async (key: string) => ((await ui.findAll({ type: 'Button' } as never)) as { key?: string; text?: string }[]).find(b => b.key === key)?.text
-  expect(await label('r-toggle-main')).toBe('⇄ Routing off')
-  await ui.press({ key: 'r-toggle-main' } as never)
-  await ui.redraw()
-  expect(await label('r-toggle-main')).toBe('⇄ Routing on')
-  await ui.press({ key: 'h-open' } as never)
-  await ui.redraw()
-  await ui.press({ key: 's-tab-routing' } as never)
-  await ui.redraw()
-  expect(await label('r-toggle')).toBe('On')
-  await ui.unmount()
-})
 
 const AGY_QUOTA = {
   groups: [
@@ -2220,28 +1996,6 @@ test("a finished run's report is claimed before it is handed over, and a run ano
   expect(submits.length).toBe(1)
 })
 
-test('agent_run with a task reads the stored routing, also before session.start has loaded it', async ($, on) => {
-  mock.clock(on, { now: 70_000 })
-  mock.store(on, { harnesses: [routedCopilot()], 'codex-enabled': false, routing: { isOn: true, routes: [{ task: 'review', target: 'copilot', model: 'claude-opus-5-5' }] } })
-  on('session.id', () => ({ value: 'sid-reload' }))
-  on('session.cwd', () => ({ value: 'project' }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'test-home' : undefined }))
-  on('fs.write', () => ({ value: undefined }))
-  on('fs.exists', () => ({ value: false }))
-  const started: string[][] = []
-  on('process.run', (_$, e) => {
-    started.push([...((e as { argv?: string[] }).argv ?? [])])
-    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  // No session.start: a reloaded copy of the mod can get the call before it has read its settings.
-  const r = JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: 'route-1', task: 'review', prompt: 'review the branch' } as never))
-  expect(r).not.toMatch(/routing is off/)
-  expect(r).toMatch(/Copilot run \S+ started in the background \(model claude-opus-5-5\)/)
-  expect(started.some(argv => argv.some(a => a.endsWith('/bin/run.mjs')))).toBe(true)
-})
-
 // ---------- effort levels, model names, usage limits, the top row ----------
 
 const preset = (id: string) => fromPreset(PRESETS.find(p => p.id === id)!)
@@ -2266,41 +2020,6 @@ test('each CLI gets its own effort flag in front of the prompt, and only one it 
   expect(effortProblem(preset('gemini'), 'high')).toMatch(/Gemini's CLI takes no effort setting/)
   expect(effortProblem(preset('antigravity'), 'ultra')).toMatch(/takes effort low, medium, high, xhigh, max/)
   expect(effortProblem(preset('antigravity'), 'high')).toBeUndefined()
-})
-
-test('a route keeps its effort, the note names it, and agent_run with the task applies it', () => {
-  const agy = preset('antigravity')
-  const hs = [agy, preset('gemini')]
-  expect(routeEffortChoices('codex', undefined)).toEqual({ levels: CODEX_EFFORTS })
-  expect(routeEffortChoices('claude', undefined)).toEqual({ levels: SUBAGENT_EFFORTS })
-  expect(routeEffortChoices('gemini', hs[1])).toEqual({ reason: "Gemini's CLI has none." })
-  expect(routeEffortChoices('', undefined)).toBeUndefined()
-  const routing = loadRouting({
-    isOn: true,
-    routes: [
-      { task: 'ui', target: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' },
-      { task: 'implement', target: 'codex', model: 'gpt-6', effort: 'xhigh' },
-      { task: 'research', target: 'claude', model: 'opus', effort: 'max' },
-      { task: 'review', target: 'gemini', effort: 'high' },
-    ],
-  })
-  expect(routing.routes[0]).toEqual({ task: 'ui', target: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' })
-  const routes = routedTasks(routing, hs, true)
-  const note = routingNote(routes)!
-  expect(note).toMatch(/agent_run with task "ui" \(Antigravity, model claude-opus-5-5-high, effort high\)\./)
-  expect(note).toMatch(/the codex tool \(not `codex exec` through a shell, so the run shows in Agent Deck\), model gpt-6, effort xhigh\./)
-  expect(note).toMatch(/a Claude subagent \(the Agent tool, model opus, effort max\)\./)
-  // Gemini takes no effort, so a stale pick isn't passed on.
-  expect(note).toMatch(/agent_run with task "review" \(Gemini\)\./)
-  expect(resolveRun({ task: 'ui' }, routing, hs, true)).toEqual({ harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' })
-  expect(resolveRun({ task: 'ui', effort: 'low' }, routing, hs, true)).toEqual({ harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'low' })
-  expect(resolveRun({ task: 'ui', harness: 'gemini' }, routing, hs, true)).toEqual({ harness: 'gemini', model: undefined, effort: undefined })
-  expect(resolveRun({ task: 'implement' }, routing, hs, true)).toEqual({ error: expect.stringMatching(/use the codex tool with model gpt-6 and effort xhigh/) })
-  expect(resolveRun({ task: 'research' }, routing, hs, true)).toEqual({ error: expect.stringMatching(/use the Agent tool with model opus and effort max/) })
-  const spec = agentRunSpec(hs, routes)
-  expect(spec.description).toMatch(/ui → antigravity claude-opus-5-5-high effort high/)
-  expect(spec.description).toMatch(/antigravity \(Antigravity, effort low\|medium\|high\|xhigh\|max\)/)
-  expect((spec.inputSchema as { properties: Record<string, unknown> }).properties.effort).toBeDefined()
 })
 
 test('a Claude Code harness saved by an older version offers the newest models; one on its own API keeps its list', () => {
@@ -2392,14 +2111,14 @@ const mountPane = ($: TestEngine, bodyColumns = 50) =>
     props: { title: 'Agents', isFocused: false, bodyColumns, placement: 'dock' } as never,
   })
 
-test('the top row holds keep-warm, Routing and Settings in that order, above the prompt cache', async ($, on) => {
+test('the top row holds keep-warm, Delegation and Settings in that order, above the prompt cache', async ($, on) => {
   mock.clock(on)
   mock.store(on, { harnesses: [] })
   on('session.id', () => ({ value: 'sid-top' }))
   on('env.get', () => ({ value: undefined }))
   const ui = await mountPane($, 44)
-  const order = (await ui.findAll({})).map(e => (e as { key?: string }).key).filter(k => ['kw-slider', 'r-toggle-main', 'h-open', 'cache'].includes(k ?? ''))
-  expect(order).toEqual(['kw-slider', 'r-toggle-main', 'h-open', 'cache'])
+  const order = (await ui.findAll({})).map(e => (e as { key?: string }).key).filter(k => ['kw-slider', 'd-toggle-main', 'h-open', 'cache'].includes(k ?? ''))
+  expect(order).toEqual(['kw-slider', 'd-toggle-main', 'h-open', 'cache'])
   // A narrow pane labels the slider with ♨ alone, so it shares the row with both buttons.
   expect(await ui.find({ text: '♨\uFE0E' })).toBeDefined()
   expect(await ui.find({ text: '♨\uFE0E Keep warm' })).toBeUndefined()
@@ -2738,57 +2457,9 @@ test('usage meters keep the same order (Claude, Antigravity, Codex, Copilot) in 
   await ui.unmount()
 })
 
-test('Task routing offers an effort per route where the agent takes one, and says why where not', async ($, on) => {
-  mock.clock(on)
-  mock.store(on, { harnesses: [preset('antigravity'), preset('gemini')], 'codex-enabled': false })
-  on('session.id', () => ({ value: 'sid-effort' }))
-  on('session.cwd', () => ({ value: 'project' }))
-  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
-  on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('env.get', () => ({ value: undefined }))
-  on('fs.list', () => ({ value: [] }))
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const ui = await mountPane($, 60)
-  await ui.press({ key: 'h-open' } as never)
-  await ui.redraw()
-  await ui.press({ key: 's-tab-routing' } as never)
-  await ui.redraw()
-  await ui.select({ key: 'r-target-ui', value: 'antigravity' })
-  await ui.redraw()
-  const effort = async (task: string) => (await ui.find({ key: `r-effort-${task}` })) as { props?: { value?: string; options?: { value: string }[] } } | undefined
-
-  expect((await effort('ui'))?.props?.options?.map(o => o.value)).toEqual(['', 'low', 'medium', 'high', 'xhigh', 'max'])
-  await ui.select({ key: 'r-effort-ui', value: 'high' })
-  await ui.redraw()
-  expect((await effort('ui'))?.props?.value).toBe('high')
-  await ui.select({ key: 'r-target-review', value: 'gemini' })
-  await ui.redraw()
-  expect(await effort('review')).toBeUndefined()
-  expect(await ui.find({ text: 'No effort setting' })).toBeDefined()
-  expect(await ui.find({ text: "Gemini's CLI has none." })).toBeDefined()
-  await ui.select({ key: 'r-target-implement', value: 'claude' })
-  await ui.redraw()
-  expect((await effort('implement'))?.props?.options?.map(o => o.value)).toEqual(['', 'low', 'medium', 'high', 'xhigh', 'max'])
-  // Efforts read in sentence case; the stored values stay as they are.
-  expect(((await effort('implement')) as { props?: { options?: { label?: string }[] } } | undefined)?.props?.options?.map(o => o.label)).toEqual(["Claude's choice", 'Low', 'Medium', 'High', 'Extra high', 'Max'])
-  // Another agent starts the route over: its effort goes with the old one.
-  await ui.select({ key: 'r-target-ui', value: 'claude' })
-  await ui.redraw()
-  expect((await effort('ui'))?.props?.value).toBe('')
-  await ui.unmount()
-})
-
-test("agent_run with a task runs with the route's effort, a passed effort wins, and a CLI without one refuses it", async ($, on) => {
+test('agent_run passes an effort to a CLI that takes one, and a CLI without one refuses it', async ($, on) => {
   mock.clock(on, { now: 80_000 })
-  mock.store(on, {
-    harnesses: [preset('antigravity'), preset('gemini')],
-    'codex-enabled': false,
-    routing: { isOn: true, routes: [{ task: 'ui', target: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' }] },
-  })
+  mock.store(on, { harnesses: [preset('antigravity'), preset('gemini')], 'codex-enabled': false })
   on('session.id', () => ({ value: 'sid-run-effort' }))
   on('session.cwd', () => ({ value: 'project' }))
   on('ui.toast', () => ({ value: undefined }))
@@ -2803,10 +2474,8 @@ test("agent_run with a task runs with the route's effort, a passed effort wins, 
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   const call = async (input: Record<string, unknown>) =>
     JSON.stringify(await $.tool.call({ tool: 'mcp__agent-deck__agent_run', tool_use_id: `e-${specs.length}`, prompt: 'draw it', ...input } as never))
-  expect(await call({ task: 'ui' })).toMatch(/Antigravity run \S+ started in the background \(model gemini-4-neon-high, effort high\)/)
+  expect(await call({ harness: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' })).toMatch(/Antigravity run \S+ started in the background \(model gemini-4-neon-high, effort high\)/)
   expect(specs.at(-1)).toEqual(expect.arrayContaining(['--effort', 'high', '--model', 'gemini-4-neon-high']))
-  await call({ task: 'ui', effort: 'low' })
-  expect(specs.at(-1)?.slice(specs.at(-1)!.indexOf('--effort'), specs.at(-1)!.indexOf('--effort') + 2)).toEqual(['--effort', 'low'])
   const before = specs.length
   expect(await call({ harness: 'gemini', effort: 'high' })).toMatch(/not started\. Gemini's CLI takes no effort setting/)
   expect(specs.length).toBe(before)
@@ -2962,7 +2631,7 @@ test('Settings open in their own pane beside the deck, and Done closes it', asyn
 
   const settings = await mountSettings($)
   const tabs = ((await settings.findAll({ type: 'Button' } as never)) as { key?: string }[]).map(b => b.key).filter(k => k?.startsWith('s-tab-'))
-  expect(tabs).toEqual(['s-tab-harnesses', 's-tab-routing', 's-tab-meters'])
+  expect(tabs).toEqual(['s-tab-harnesses', 's-tab-delegation', 's-tab-meters'])
   expect(await settings.find({ key: 'cx-toggle' })).toBeDefined()
   // An old settingsSection: 'codex' left in session state maps back to Harnesses.
   staleCodex = true
@@ -2971,9 +2640,9 @@ test('Settings open in their own pane beside the deck, and Done closes it', asyn
   expect(await settings.find({ key: 'cx-edit' })).toBeDefined()
   expect(((await settings.find({ key: 's-tab-harnesses' })) as { props?: { variant?: string } } | undefined)?.props?.variant).toBe('primary')
   staleCodex = false
-  await settings.press({ key: 's-tab-routing' } as never)
+  await settings.press({ key: 's-tab-delegation' } as never)
   await settings.redraw()
-  expect(await settings.find({ key: 'r-target-review' })).toBeDefined()
+  expect(await settings.find({ key: 'd-toggle' })).toBeDefined()
   expect(await settings.find({ key: 'cx-toggle' })).toBeUndefined()
   await settings.press({ key: 'h-done' } as never)
   expect(closed).toEqual(['agent-deck-settings'])
@@ -2999,66 +2668,13 @@ test('where a second pane cannot open, settings draw in the main pane until Done
   await deck.redraw()
   // The pane that would wait undrawn is closed, and the deck draws settings instead.
   expect(closed).toEqual(['agent-deck-settings'])
-  expect(await deck.find({ key: 's-tab-routing' })).toBeDefined()
+  expect(await deck.find({ key: 's-tab-delegation' })).toBeDefined()
   expect(await deck.find({ key: 'cache' })).toBeUndefined()
   await deck.press({ key: 'h-done' } as never)
   await deck.redraw()
   expect(closed).toEqual(['agent-deck-settings'])
   expect(await deck.find({ key: 'cache' })).toBeDefined()
   await deck.unmount()
-})
-
-test('Task routing draws a card per task, and its Agent, Model and Effort pickers save by key', async ($, on) => {
-  mock.clock(on)
-  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
-  const store = memStore(on, { harnesses: [agy, preset('gemini')], 'codex-enabled': false })
-  quietSession(on, 'sid-cards')
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const settings = await mountSettings($, 40)
-  await settings.press({ key: 's-tab-routing' } as never)
-  await settings.redraw()
-  const card = (await settings.find({ key: 'r-research' })) as { props?: { borderStyle?: string } } | undefined
-  expect(card?.props?.borderStyle).toBe('round')
-  expect(await settings.find({ text: 'finding things out from docs, the web or a codebase' })).toBeDefined()
-  expect(await settings.find({ key: 'r-remove-research' })).toBeDefined()
-
-  await settings.select({ key: 'r-target-research', value: 'antigravity' })
-  await settings.redraw()
-  const model = (await settings.find({ key: 'r-model-research' })) as { props?: { options?: { value: string; label?: string }[] } } | undefined
-  // The label is the model's name; its id goes on a dim line under the field.
-  expect(model?.props?.options).toEqual([
-    { value: '', label: 'Default' },
-    { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
-    { value: '__other__', label: 'Other…' },
-  ])
-  expect(await settings.find({ key: 'r-refresh-research' })).toBeDefined()
-  await settings.select({ key: 'r-model-research', value: 'gemini-4-neon-high' })
-  await settings.redraw()
-  expect(await settings.find({ text: 'gemini-4-neon-high' })).toBeDefined()
-  await settings.select({ key: 'r-effort-research', value: 'xhigh' })
-  await settings.redraw()
-  const effort = (await settings.find({ key: 'r-effort-research' })) as { props?: { value?: string; options?: { value: string; label?: string }[] } } | undefined
-  expect(effort?.props?.value).toBe('xhigh')
-  expect(effort?.props?.options?.find(o => o.value === 'xhigh')?.label).toBe('Extra high')
-  const saved = store.get('routing') as { routes: { task: string; target: string; model?: string; effort?: string }[] }
-  expect(saved.routes.find(r => r.task === 'research')).toEqual({ task: 'research', target: 'antigravity', model: 'gemini-4-neon-high', effort: 'xhigh' })
-
-  // An agent without an effort setting says so in place of the field.
-  await settings.select({ key: 'r-target-review', value: 'gemini' })
-  await settings.redraw()
-  expect(await settings.find({ key: 'r-effort-review' })).toBeUndefined()
-  expect(await settings.find({ text: 'No effort setting' })).toBeDefined()
-
-  // Add a task: the field and its Add button.
-  await settings.input({ key: 'r-add', text: 'Docs', kind: 'change' })
-  await settings.redraw()
-  await settings.press({ key: 'r-add-button' } as never)
-  await settings.redraw()
-  expect(await settings.find({ key: 'r-target-docs' })).toBeDefined()
-  expect(((await settings.find({ key: 'r-add' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('')
-  await settings.unmount()
 })
 
 test('capSelectOptions stays within max while keeping head, tail and the selected value in order', () => {
@@ -3182,7 +2798,7 @@ test('model picker helpers group 300 models across providers and sub-groups, pre
   expect(smallState.levels[0]?.value).toBe('a/m-5')
 })
 
-test('settings model pickers reach every model through provider groups, sub-groups and search in both edit view and Task routing', async ($, on) => {
+test('settings model pickers reach every model through provider groups, sub-groups and search in both edit view and Delegation', async ($, on) => {
   mock.clock(on)
   const models = [
     ...Array.from({ length: 90 }, (_, i) => ({ id: `litellm/bedrock/us.anthropic.claude-${String(i).padStart(2, '0')}` })),
@@ -3194,7 +2810,6 @@ test('settings model pickers reach every model through provider groups, sub-grou
   const store = memStore(on, {
     harnesses: [oc],
     'codex-enabled': false,
-    routing: { isOn: true, routes: [{ task: 'implement', target: 'opencode', model: 'openai/gpt-65' }] },
   })
   quietSession(on, 'sid-many-models')
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
@@ -3232,42 +2847,24 @@ test('settings model pickers reach every model through provider groups, sub-grou
   const savedHarnesses = store.get('harnesses') as { id: string; model?: string }[]
   expect(savedHarnesses.find(h => h.id === 'opencode')?.model).toBe('litellm/vertex/gemini-55')
 
-  // 2. Task routing card: provider -> sub-group -> model saves, search narrows, and Other… still lets you type any id.
-  await settings.press({ key: 's-tab-routing' } as never)
+  // 2. Delegation's Add a model: provider -> sub-group -> model ticks it, and search narrows.
+  await settings.press({ key: 's-tab-delegation' } as never)
   await settings.redraw()
-  expect(await settings.find({ text: /Showing 62 of/ })).toBeUndefined()
-  expect(await settings.find({ key: 'r-model-implement-search' })).toBeDefined()
-  expect(((await settings.find({ key: 'r-model-implement-g-0' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('openai')
-  expect(((await settings.find({ key: 'r-model-implement' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('openai/gpt-65')
-
-  await settings.select({ key: 'r-model-implement-g-0', value: 'litellm' })
+  expect(await settings.find({ key: 'd-add-opencode-search' })).toBeDefined()
+  await settings.select({ key: 'd-add-opencode-g-0', value: 'litellm' })
   await settings.redraw()
-  await settings.select({ key: 'r-model-implement-g-1', value: 'vertex' })
+  await settings.select({ key: 'd-add-opencode-g-1', value: 'vertex' })
   await settings.redraw()
-  await settings.select({ key: 'r-model-implement', value: 'litellm/vertex/gemini-33' })
+  await settings.select({ key: 'd-add-opencode', value: 'litellm/vertex/gemini-33' })
   await settings.redraw()
-  let savedRouting = store.get('routing') as { routes: { task: string; model?: string }[] }
-  expect(savedRouting.routes.find(r => r.task === 'implement')?.model).toBe('litellm/vertex/gemini-33')
-
-  // Search narrows on the routing card too (> 61 shows hint, <= 61 collapses to one Select).
-  await settings.input({ key: 'r-model-implement-search', text: 'litellm', kind: 'change' })
+  const picks = () => (store.get('delegation') as { picks: Record<string, string[]> }).picks.opencode
+  expect(picks()).toEqual(['litellm/vertex/gemini-55', 'litellm/vertex/gemini-33'])
+  await settings.input({ key: 'd-add-opencode-search', text: 'claude-88', kind: 'change' })
   await settings.redraw()
-  expect(await settings.find({ text: '150 matches · type more to narrow' })).toBeDefined()
-  await settings.input({ key: 'r-model-implement-search', text: 'claude-88', kind: 'change' })
+  expect(await settings.find({ key: 'd-add-opencode-g-0' })).toBeUndefined()
+  await settings.select({ key: 'd-add-opencode', value: 'litellm/bedrock/us.anthropic.claude-88' })
   await settings.redraw()
-  expect(await settings.find({ key: 'r-model-implement-g-0' })).toBeUndefined()
-  await settings.select({ key: 'r-model-implement', value: 'litellm/bedrock/us.anthropic.claude-88' })
-  await settings.redraw()
-  savedRouting = store.get('routing') as { routes: { task: string; model?: string }[] }
-  expect(savedRouting.routes.find(r => r.task === 'implement')?.model).toBe('litellm/bedrock/us.anthropic.claude-88')
-
-  await settings.select({ key: 'r-model-implement', value: '__other__' })
-  await settings.redraw()
-  expect(await settings.find({ key: 'r-model-input-implement' })).toBeDefined()
-  await settings.input({ key: 'r-model-input-implement', text: 'provider/custom-999', kind: 'submit' })
-  await settings.redraw()
-  savedRouting = store.get('routing') as { routes: { task: string; model?: string }[] }
-  expect(savedRouting.routes.find(r => r.task === 'implement')?.model).toBe('provider/custom-999')
+  expect(picks()).toContain('litellm/bedrock/us.anthropic.claude-88')
   await settings.unmount()
 })
 
@@ -3345,7 +2942,7 @@ test('the Antigravity view switch sits on its title row, persists, and sets the 
 test('every settings tab draws on every surface, a narrow pane too', async ($, on) => {
   mock.clock(on)
   const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] }
-  memStore(on, { harnesses: [agy, preset('gemini')], 'codex-enabled': false, routing: { isOn: true, routes: [{ task: 'ui', target: 'antigravity', model: 'gemini-4-neon-high', effort: 'xhigh' }, { task: 'review', target: 'gemini' }] } })
+  memStore(on, { harnesses: [agy, preset('gemini')], 'codex-enabled': false, delegation: { isOn: true, picks: { antigravity: ['gemini-4-neon-high'] } } })
   quietSession(on, 'sid-surfaces')
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('process.spawn', async function* () {
@@ -3362,7 +2959,7 @@ test('every settings tab draws on every surface, a narrow pane too', async ($, o
         requestId: 'agent-deck-settings',
         props: { title: 'Agent Deck settings', isFocused: true, bodyColumns, placement: 'dock' } as never,
       })
-      for (const tab of ['harnesses', 'routing', 'meters']) {
+      for (const tab of ['harnesses', 'delegation', 'meters']) {
         await ui.press({ key: `s-tab-${tab}` } as never)
         await ui.redraw()
         expect(await ui.find({ key: 'h-done' })).toBeDefined()
@@ -3374,12 +2971,10 @@ test('every settings tab draws on every surface, a narrow pane too', async ($, o
       expect(await ui.find({ key: 'cx-done' })).toBeDefined()
       await ui.press({ key: 'cx-done' } as never)
       await ui.redraw()
-      await ui.press({ key: 's-tab-routing' } as never)
+      await ui.press({ key: 's-tab-delegation' } as never)
       await ui.redraw()
-      expect(await ui.find({ text: 'Task routing' })).toBeDefined()
-      // Mobile draws no Select: each route reads as one line.
-      expect(await ui.find({ text: surface === 'mobile' ? 'Antigravity · gemini-4-neon-high · effort Extra high' : 'gemini-4-neon-high' })).toBeDefined()
-      if (surface !== 'mobile') expect(((await ui.find({ key: 'r-effort-ui' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('xhigh')
+      expect(await ui.find({ key: 'd-toggle' })).toBeDefined()
+      expect(await ui.find({ text: 'gemini-4-neon-high' })).toBeDefined()
       await ui.unmount()
     }
   }
@@ -3748,7 +3343,7 @@ test('a slow prompt.submit for one run does not leave another claimed run stuck 
   expect(submits.length).toBe(2)
 })
 
-test('Copilot Fusion runs as --model without --auto-tier, skips inherited route effort, and plan-disabled errors add a plain hint', () => {
+test('Copilot Fusion runs as --model without --auto-tier, and plan-disabled errors add a plain hint', () => {
   const copilot = fromPreset(PRESETS.find(p => p.id === 'copilot')!)
   expect(isFusionModel('hydrafusion')).toBe(true)
   expect(isFusionModel('hydrafusion-max')).toBe(true)
@@ -3766,20 +3361,6 @@ test('Copilot Fusion runs as --model without --auto-tier, skips inherited route 
   const withEffort = harnessArgs(copilot, { prompt: 'Hello', model: 'hydrafusion', effort: 'low' })
   expect(withEffort.slice(0, 2)).toEqual(['--reasoning-effort', 'low'])
   expect(withEffort).not.toContain('--auto-tier')
-
-  // Task routing does not inherit a route's effort onto a Copilot Fusion model unless passed explicitly.
-  const hs = [{ ...copilot, model: 'hydrafusion' }]
-  const routing = {
-    isOn: true,
-    routes: [
-      { task: 'review', target: 'copilot', effort: 'high' },
-      { task: 'implement', target: 'copilot', model: 'gpt-6-luna', effort: 'high' },
-    ],
-  }
-  expect(resolveRun({ task: 'review' }, routing, hs, false)).toEqual({ harness: 'copilot', model: undefined, effort: undefined })
-  expect(resolveRun({ task: 'review', effort: 'low' }, routing, hs, false)).toEqual({ harness: 'copilot', model: undefined, effort: 'low' })
-  expect(resolveRun({ task: 'implement', model: 'hydrafusion' }, routing, hs, false)).toEqual({ harness: 'copilot', model: 'hydrafusion', effort: undefined })
-  expect(resolveRun({ task: 'implement' }, routing, hs, false)).toEqual({ harness: 'copilot', model: 'gpt-6-luna', effort: 'high' })
 
   // Plan-disabled / unavailable Copilot errors get a plain hint; other parsers and unrelated errors do not.
   expect(copilotFailureHint('copilot', 'This tier is not available for the user\'s Copilot plan.')).toBe(COPILOT_MODEL_HINT)
@@ -4739,217 +4320,6 @@ test('watcher restarts with backoff on quick exits and gives up after 5 quick fa
   expect(watchSpawns).toBe(5)
 })
 
-test('routing fallbacks: provider mapping, live usage, loadRouting, effectiveRoutes, note and resolveRun', () => {
-  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), model: 'gpt-6' }
-  const copilotByok = { ...fromPreset(PRESETS.find(p => p.id === 'copilot-api')!), provider: { type: 'openai' as const, baseUrl: 'https://example.com/v1' } }
-  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), model: 'gemini-4-neon-high' }
-  const oc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), model: 'github-copilot/gpt-6' }
-  const claudeCli = fromPreset(PRESETS.find(p => p.id === 'claude-cli')!)
-  const custom = { ...fromPreset(PRESETS.find(p => p.id === 'custom')!), command: 'mycli' }
-  const hs = [copilot, copilotByok, agy, oc, claudeCli, custom]
-
-  // Provider mapping
-  expect(routeMeterProvider('codex', undefined, hs)).toEqual({ provider: 'codex' })
-  expect(routeMeterProvider('claude', undefined, hs)).toEqual({ provider: 'claude' })
-  expect(routeMeterProvider('codex-cli', undefined, hs)).toBeUndefined()
-  expect(routeMeterProvider('claude-cli', undefined, hs)).toEqual({ provider: 'claude' })
-  expect(routeMeterProvider('copilot', undefined, hs)).toEqual({ provider: 'copilot' })
-  expect(routeMeterProvider('copilot-api', undefined, hs)).toBeUndefined()
-  expect(routeMeterProvider('antigravity', undefined, hs)).toEqual({ provider: 'antigravity', agyGroup: 'gemini' })
-  expect(routeMeterProvider('antigravity', 'gemini-4-argon-high', hs)).toEqual({ provider: 'antigravity', agyGroup: 'argon' })
-  expect(routeMeterProvider('antigravity', 'claude-opus-5-5-high', hs)).toEqual({ provider: 'antigravity', agyGroup: 'other' })
-  expect(routeMeterProvider('opencode', undefined, hs)).toEqual({ provider: 'copilot' })
-  expect(routeMeterProvider('opencode', 'openai/gpt-6', hs)).toBeUndefined()
-  expect(routeMeterProvider('custom', undefined, hs)).toBeUndefined()
-
-  // Live usage ignores windows whose reset time is in the past.
-  const now = 1_000_000
-  const lim = {
-    codex: [
-      { label: '5h', percent: 99, resetsAt: now - 1000 },
-      { label: '7d', percent: 92, resetsAt: now + 60_000 },
-    ],
-    claude: [{ label: '5h', percent: 40, resetsAt: now + 60_000 }],
-    copilot: [{ label: 'mo', name: 'Monthly AI credits', percent: 55, resetsAt: now + 60_000 }],
-    antigravity: [
-      { label: 'Gemini 7d', name: 'Gemini · Weekly limit', percent: 94, resetsAt: now + 60_000, group: 'gemini' },
-      { label: 'Argon 7d', name: 'Argon · Weekly limit', percent: 20, resetsAt: now + 60_000, group: 'argon' },
-    ],
-  }
-  expect(targetUsage('codex', undefined, hs, lim, now)).toEqual({ provider: 'codex', percent: 92, label: 'weekly limit' })
-  expect(targetUsage('antigravity', 'gemini-4-neon-high', hs, lim, now)?.percent).toBe(94)
-  expect(targetUsage('antigravity', 'gemini-4-argon-high', hs, lim, now)?.percent).toBe(20)
-
-  // loadRouting validates fallbacks & fallbackAt and assigns stable fallback ids (#13).
-  expect(
-    loadRouting({
-      isOn: true,
-      fallbackAt: 85,
-      routes: [
-        {
-          task: 'review',
-          target: 'codex',
-          fallbacks: [{ target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, 'bad'],
-        },
-      ],
-    }),
-  ).toEqual({
-    isOn: true,
-    fallbackAt: 85,
-    routes: [{ task: 'review', target: 'codex', fallbacks: [{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }] }],
-  })
-  expect(loadRouting({ isOn: true, fallbackAt: 999, routes: [] })).toEqual({ isOn: true, routes: [] })
-  expect(DEFAULT_FALLBACK_AT).toBe(90)
-
-  // effectiveRoutes switches when usage >= fallbackAt, or keeps primary with nearLimit when no fallback is free.
-  const routing = {
-    isOn: true,
-    fallbackAt: 90,
-    routes: [
-      {
-        task: 'review',
-        target: 'codex',
-        fallbacks: [
-          { id: 'fb1', target: 'antigravity', model: 'gemini-4-neon-high' }, // 94% -> skipped
-          { id: 'fb2', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }, // 55% -> chosen!
-        ],
-      },
-      {
-        task: 'research',
-        target: 'antigravity',
-        model: 'gemini-4-neon-high',
-        fallbacks: [{ id: 'fb1', target: 'codex' }], // 92% -> skipped, so research stays primary with nearLimit
-      },
-    ],
-  }
-  const eff = effectiveRoutes(routing, hs, true, lim, now)
-  expect(eff).toEqual([
-    {
-      kind: 'harness',
-      task: 'review',
-      harness: 'copilot',
-      name: 'Copilot',
-      model: 'claude-opus-5-5',
-      effort: 'high',
-      fallbackFrom: { name: 'Codex', percent: 92, label: 'weekly limit' },
-    },
-    {
-      kind: 'harness',
-      task: 'research',
-      harness: 'antigravity',
-      name: 'Antigravity',
-      model: 'gemini-4-neon-high',
-      effort: undefined,
-      nearLimit: { name: 'Antigravity', percent: 94, label: 'Gemini · Weekly limit' },
-    },
-  ])
-
-  // #12: routingNote uses stable wording without exact percentages so 92%->97% doesn't resend the note.
-  const note = routingNote(eff)!
-  expect(note).toContain('agent_run with task "review" (Copilot, model claude-opus-5-5, effort high) — fallback: Codex is near its weekly limit.')
-  expect(note).toContain('Antigravity is near its Gemini · Weekly limit and no fallback is free; warn the person before starting large work.')
-  expect(note).toContain('Use the fallback until the note changes.')
-  expect(note).not.toMatch(/92%|94%/)
-  const limHigher = { ...lim, codex: [{ label: '7d', percent: 97, resetsAt: now + 60_000 }] }
-  const noteHigher = routingNote(effectiveRoutes(routing, hs, true, limHigher, now))!
-  expect(routingContext(noteHigher, note)).toBeUndefined()
-
-  // resolveRun uses the effective fallback and returns fallbackFrom.
-  expect(resolveRun({ task: 'review' }, routing, hs, true, lim, now)).toEqual({
-    harness: 'copilot',
-    model: 'claude-opus-5-5',
-    effort: 'high',
-    fallbackFrom: { name: 'Codex', percent: 92, label: 'weekly limit' },
-  })
-  expect(fallbackReason({ name: 'Codex', percent: 92, label: 'weekly limit' })).toBe('Codex is at 92% of its weekly limit')
-})
-
-test('routing fallbacks: Settings UI edits fallbacks and threshold, pane shows active fallback, and agent_run reports it', async ($, on) => {
-  const start = Date.UTC(2026, 10, 28, 12)
-  mock.clock(on, { now: start })
-  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), models: [{ id: 'claude-opus-5-5', name: 'Opus 5.5' }] }
-  const store = memStore(on, {
-    harnesses: [copilot],
-    'codex-enabled': true,
-    routing: {
-      isOn: true,
-      routes: [{ task: 'review', target: 'codex' }],
-    },
-  })
-  on('session.id', () => ({ value: 'sid-fb-ui' }))
-  on('session.root', () => ({ value: 'C:\\src\\proj' }))
-  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
-  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
-  on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  const toasts: string[] = []
-  on('ui.toast', (_$, e) => {
-    toasts.push(e.text)
-    return { value: undefined }
-  })
-  on('ui.status', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\me' : undefined }))
-  on('fs.list', () => ({ value: [] }))
-  on('fs.read', () => ({ deny: 'not found' }))
-  on('fs.write', () => ({ value: undefined }))
-  on('fs.exists', () => ({ value: false }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('process.spawn', async function* () {
-    yield {
-      stream: 'stdout' as const,
-      text:
-        JSON.stringify({
-          t: 'limits',
-          ts: start,
-          source: 'live',
-          limits: { windows: [{ minutes: 10080, percent: 93, resetsAt: start + 86_400_000 }] },
-        }) + '\n',
-    }
-    await new Promise(() => {})
-    return { value: { code: 0, signal: null } }
-  })
-
-  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
-
-  // Configure fallback and threshold in Settings → Task routing.
-  const settings = await mountSettings($, 80)
-  await settings.press({ key: 's-tab-routing' } as never)
-  await settings.select({ key: 'routing-fallback-at', value: '80' })
-  await settings.press({ key: 'r-review-fb-add' } as never)
-  await settings.select({ key: 'r-review-fb-0-target', value: 'copilot' })
-  await settings.select({ key: 'r-review-fb-0-model', value: 'claude-opus-5-5' })
-  await settings.select({ key: 'r-review-fb-0-effort', value: 'high' })
-  const saved = store.get('routing') as { fallbackAt?: number; routes: { task: string; fallbacks?: { id?: string; target: string; model?: string; effort?: string }[] }[] }
-  expect(saved.fallbackAt).toBe(80)
-  expect(saved.routes[0]?.fallbacks).toEqual([{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'high' }])
-
-  // Toast fired once for switching to fallback.
-  expect(toasts.some(t => t.includes('review switched to fallback Copilot'))).toBe(true)
-
-  // Pane shows active fallback dim line.
-  const pane = await mountPane($, 80)
-  expect(await pane.find({ text: /review → Copilot \(Codex 93%\)/ })).toBeDefined()
-
-  // agent_run with task "review" runs on the fallback and says why.
-  const ran = (await $.tool.call({
-    tool: 'mcp__agent-deck__agent_run',
-    tool_use_id: 'fb-run-1',
-    task: 'review',
-    prompt: 'check diff',
-  } as never)) as { result?: string }
-  expect(ran.result).toMatch(/Copilot run .* started/)
-  expect(ran.result).toMatch(/Fallback used \(Codex is at 93% of its weekly limit\)/)
-
-  // Remove fallback button removes the row.
-  await settings.press({ key: 'r-review-fb-0-remove' } as never)
-  const afterRemove = store.get('routing') as { routes: { task: string; fallbacks?: unknown[] }[] }
-  expect(afterRemove.routes[0]?.fallbacks).toBeUndefined()
-
-  await pane.unmount()
-  await settings.unmount()
-})
-
 test('session.attach opens the pane and mobile surface renders pane and settings without crashing', async ($, on) => {
   const start = Date.UTC(2026, 10, 28, 12)
   const clock = mock.clock(on, { now: start })
@@ -4957,11 +4327,6 @@ test('session.attach opens the pane and mobile surface renders pane and settings
   mock.store(on, {
     harnesses: [copilot],
     'codex-enabled': true,
-    routing: {
-      isOn: true,
-      fallbackAt: 90,
-      routes: [{ task: 'review', target: 'codex', fallbacks: [{ target: 'copilot', model: 'gpt-6' }] }],
-    },
   })
   on('session.id', () => ({ value: 'sid-remote' }))
   on('session.root', () => ({ value: 'C:\\src\\proj' }))
@@ -5007,7 +4372,7 @@ test('session.attach opens the pane and mobile surface renders pane and settings
   expect(await mobilePane.find({ text: /keep-warm off/ })).toBeDefined()
   await mobilePane.unmount()
 
-  // Mount settings on mobile (Task routing tab shows read-only fallback threshold and fallbacks).
+  // Mount settings on mobile.
   const mobileSettings = await $.ui.mount({
     plugin: 'agent-deck',
     surface: 'mobile',
@@ -5015,9 +4380,8 @@ test('session.attach opens the pane and mobile surface renders pane and settings
     requestId: 'agent-deck-settings',
     props: { title: 'Agent Deck settings', isFocused: true, bodyColumns: 38, placement: 'dock' } as never,
   })
-  await mobileSettings.press({ key: 's-tab-routing' } as never)
-  expect(await mobileSettings.find({ text: /Switch to a fallback at 90%/ })).toBeDefined()
-  expect(await mobileSettings.find({ text: /Fallbacks: Copilot · gpt-6/ })).toBeDefined()
+  await mobileSettings.press({ key: 's-tab-delegation' } as never)
+  expect(await mobileSettings.find({ key: 'd-toggle' })).toBeDefined()
   await mobileSettings.unmount()
 })
 
@@ -5052,118 +4416,6 @@ test('review #4: session.end during watcher backoff/start prevents zombie spawns
   await $.session.end({ reason: 'prompt_input_exit' } as never)
   await clock.advance(10_000)
   expect(watchSpawns).toBe(1)
-})
-
-test('review #5, #6, #7: resolveRun model/harness overrides, stale readAt, Claude model windows, Copilot BYOK, and stable agent_run task enum', () => {
-  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), model: 'gpt-6' }
-  const copilotPresetWithByok = {
-    ...fromPreset(PRESETS.find(p => p.id === 'copilot')!),
-    id: 'copilot-custom-byok',
-    provider: { type: 'openai' as const, baseUrl: 'https://my-api.example/v1' },
-  }
-  const agy = { ...fromPreset(PRESETS.find(p => p.id === 'antigravity')!), model: 'gemini-4-neon-high' }
-  const hs = [copilot, copilotPresetWithByok, agy]
-  const now = 10 * 3_600_000
-
-  // #6: Copilot preset edited with BYOK provider must have NO meter provider.
-  expect(routeMeterProvider('copilot-custom-byok', undefined, hs)).toBeUndefined()
-
-  // #6: Stale readings (>30m without future resetsAt, or >6h even with future resetsAt) are ignored.
-  expect(
-    targetUsage('codex', undefined, hs, {
-      codex: [{ label: '7d', percent: 98 }],
-      claude: [],
-      readAt: { codex: now - 31 * 60_000 },
-    }, now),
-  ).toBeUndefined()
-  expect(
-    targetUsage('codex', undefined, hs, {
-      codex: [{ label: '7d', percent: 98, resetsAt: now + 3_600_000 }],
-      claude: [],
-      readAt: { codex: now - 2 * 3_600_000 }, // 2h old, < 6h, future resetsAt -> still valid!
-    }, now)?.percent,
-  ).toBe(98)
-  expect(
-    targetUsage('codex', undefined, hs, {
-      codex: [{ label: '7d', percent: 98, resetsAt: now + 3_600_000 }],
-      claude: [],
-      readAt: { codex: now - 7 * 3_600_000 }, // > 6h old -> ignored!
-    }, now),
-  ).toBeUndefined()
-
-  // #6: Claude model-specific windows only apply to matching model routes.
-  const claudeLim = {
-    codex: [],
-    claude: [
-      { label: '5h', name: '5-hour limit', percent: 30, resetsAt: now + 3_600_000 },
-      { label: 'Opus', name: 'Weekly Opus limit', percent: 99, resetsAt: now + 86_400_000 },
-      { label: 'Sonnet', name: 'Weekly Sonnet limit', percent: 45, resetsAt: now + 86_400_000 },
-    ],
-    readAt: { claude: now - 60_000 },
-  }
-  expect(targetUsage('claude', 'sonnet', hs, claudeLim, now)?.percent).toBe(45)
-  expect(targetUsage('claude', undefined, hs, claudeLim, now)?.percent).toBe(30)
-  expect(targetUsage('claude', 'opus', hs, claudeLim, now)?.percent).toBe(99)
-
-  // #5: Explicit model override checks quota on primary bucket and never carries onto a different fallback harness.
-  const agyLim = {
-    codex: [],
-    claude: [],
-    copilot: [{ label: 'mo', percent: 20, resetsAt: now + 86_400_000 }],
-    antigravity: [
-      { label: 'Gemini 7d', name: 'Gemini · Weekly limit', percent: 95, resetsAt: now + 86_400_000, group: 'gemini' },
-      { label: 'Argon 7d', name: 'Argon · Weekly limit', percent: 25, resetsAt: now + 86_400_000, group: 'argon' },
-    ],
-    readAt: { antigravity: now - 60_000, copilot: now - 60_000 },
-  }
-  const routing = {
-    isOn: true,
-    fallbackAt: 90,
-    routes: [
-      {
-        task: 'ui',
-        target: 'antigravity',
-        model: 'gemini-4-neon-high',
-        effort: 'high',
-        fallbacks: [{ id: 'fb1', target: 'copilot', model: 'claude-opus-5-5', effort: 'medium' }],
-      },
-      {
-        task: 'review',
-        target: 'codex',
-        fallbacks: [{ id: 'fb1', target: 'copilot', model: 'gpt-6' }],
-      },
-    ],
-  }
-  // Passing Argon model checks Argon bucket (25% < 90%) -> stays on Antigravity!
-  expect(resolveRun({ task: 'ui', model: 'gemini-4-argon-high' }, routing, hs, true, agyLim, now)).toEqual({
-    harness: 'antigravity',
-    model: 'gemini-4-argon-high',
-    effort: 'high',
-  })
-  // When Argon is ALSO exhausted -> falls back to Copilot with Copilot's model, NOT 'gemini-4-argon-high'!
-  const agyBothFull = {
-    ...agyLim,
-    antigravity: agyLim.antigravity.map(w => ({ ...w, percent: 96 })),
-  }
-  expect(resolveRun({ task: 'ui', model: 'gemini-4-argon-high' }, routing, hs, true, agyBothFull, now)).toEqual({
-    harness: 'copilot',
-    model: 'claude-opus-5-5',
-    effort: 'medium',
-    fallbackFrom: { name: 'Antigravity', percent: 96, label: 'Argon · Weekly limit' },
-  })
-  // Explicit primary harness while fallback is active keeps primary's configured model & effort.
-  expect(resolveRun({ task: 'ui', harness: 'antigravity' }, routing, hs, true, agyLim, now)).toEqual({
-    harness: 'antigravity',
-    model: 'gemini-4-neon-high',
-    effort: 'high',
-  })
-
-  // #7: agent_run task enum always includes tasks with a harness as primary OR any fallback.
-  const configured = harnessTaskNames(routing, hs)
-  expect(configured).toEqual(['ui', 'review'])
-  const spec = agentRunSpec(hs, effectiveRoutes(routing, hs, true, agyLim, now), configured)
-  const taskProp = (spec.inputSchema as { properties: { task?: { enum?: string[] } } }).properties.task
-  expect(taskProp?.enum).toEqual(['ui', 'review'])
 })
 
 test('review #8: the slider track depends on its width, never the label, so clicking x=12 while running commits 12h', async ($, on) => {
@@ -5208,195 +4460,6 @@ test('review #11: restored Codex card without saved offset deduplicates replayed
   applyToCard(card, { t: 'msg', f: 'th-wm', ts: 6000, off: 400, text: 'Brand new' }, 5000)
   expect(card.output).toBe('Already shown\nBrand new\n')
   expect(card.rolloutOffset).toBe(400)
-})
-
-test('review #13: removing first fallback preserves stable id of second fallback and never collides with primary task names', async ($, on) => {
-  mock.clock(on)
-  const copilot = { ...fromPreset(PRESETS.find(p => p.id === 'copilot')!), models: [{ id: 'gpt-6', name: 'GPT-6' }] }
-  const oc = { ...fromPreset(PRESETS.find(p => p.id === 'opencode')!), models: [{ id: 'openai/gpt-6', name: 'GPT-6' }] }
-  const store = memStore(on, {
-    harnesses: [copilot, oc],
-    'codex-enabled': true,
-    routing: {
-      isOn: true,
-      routes: [
-        {
-          task: 'review',
-          target: 'codex',
-          fallbacks: [
-            { id: 'fb1', target: 'copilot', model: 'gpt-6' },
-            { id: 'fb2', target: 'opencode', model: 'openai/gpt-6' },
-          ],
-        },
-        { task: 'review-fb-0', target: 'copilot', model: 'gpt-6' },
-      ],
-    },
-  })
-  on('session.id', () => ({ value: 'sid-fb-ids' }))
-  on('session.root', () => ({ value: 'C:\\src\\proj' }))
-  on('session.cwd', () => ({ value: 'C:\\src\\proj' }))
-  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
-  on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.status', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  on('env.get', () => ({ value: undefined }))
-  on('fs.list', () => ({ value: [] }))
-  on('fs.read', () => ({ deny: 'not found' }))
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-
-  await $.session.start({ cwd: 'C:\\src\\proj', surface: 'desktop', isInteractive: true })
-
-  const settings = await mountSettings($, 80)
-  await settings.press({ key: 's-tab-routing' } as never)
-  // Removing fallback 0 leaves fallback 1 with its stable id `fb2` intact.
-  await settings.press({ key: 'r-review-fb-0-remove' } as never)
-  const saved = store.get('routing') as { routes: { task: string; fallbacks?: { id?: string; target: string; model?: string }[] }[] }
-  expect(saved.routes.find(r => r.task === 'review')?.fallbacks).toEqual([{ id: 'fb2', target: 'opencode', model: 'openai/gpt-6' }])
-  expect(saved.routes.find(r => r.task === 'review-fb-0')?.target).toBe('copilot')
-  await settings.unmount()
-})
-
-test('Task routing: a new task takes a name and a "When to use it" description, and Claude is told it', async ($, on) => {
-  mock.clock(on)
-  const store = memStore(on, { harnesses: [routedCopilot()], 'codex-enabled': false })
-  quietSession(on, 'sid-task-hint')
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const settings = await mountSettings($, 60)
-  await settings.press({ key: 's-tab-routing' } as never)
-  await settings.redraw()
-  const hintField = (await settings.find({ key: 'r-add-hint' })) as { props?: { rows?: number } } | undefined
-  expect(hintField?.props?.rows).toBe(3)
-  await settings.input({ key: 'r-add', text: '3D design and implementation', kind: 'change' })
-  await settings.input({ key: 'r-add-hint', text: '3D models, scenes and shaders:\nmodelling and texturing', kind: 'change' })
-  await settings.redraw()
-  expect(await settings.find({ text: 'Claude sees it as 3d-design-and-implementation.' })).toBeDefined()
-  await settings.press({ key: 'r-add-button' } as never)
-  await settings.redraw()
-  const saved = store.get('routing') as { routes: { task: string; hint?: string; target: string }[] }
-  expect(saved.routes.find(r => r.task === '3d-design-and-implementation')).toEqual({
-    task: '3d-design-and-implementation',
-    hint: '3D models, scenes and shaders: modelling and texturing',
-    target: '',
-  })
-  expect(await settings.find({ text: '3D models, scenes and shaders: modelling and texturing' })).toBeDefined()
-  expect(((await settings.find({ key: 'r-add' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('')
-  expect(((await settings.find({ key: 'r-add-hint' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('')
-
-  // A name already taken is refused, and says so.
-  await settings.input({ key: 'r-add', text: 'Review', kind: 'change' })
-  await settings.redraw()
-  expect(await settings.find({ text: 'There is already a task called review.' })).toBeDefined()
-  await settings.press({ key: 'r-add-button' } as never)
-  expect((store.get('routing') as { routes: unknown[] }).routes).toHaveLength(saved.routes.length)
-  await settings.unmount()
-
-  const note = routingNote(routedTasks({ isOn: true, routes: [{ task: '3d-design-and-implementation', hint: '3D models and shaders', target: 'copilot' }] }, [routedCopilot()], false))!
-  expect(note).toMatch(/- 3d-design-and-implementation \(3D models and shaders\): agent_run with task "3d-design-and-implementation"/)
-})
-
-test('Task routing: Edit renames a task and changes its description, keeping its agent, model and fallbacks', async ($, on) => {
-  mock.clock(on)
-  const store = memStore(on, {
-    harnesses: [routedCopilot()],
-    'codex-enabled': false,
-    routing: {
-      isOn: true,
-      routes: [
-        { task: 'tests', hint: 'writing tests', target: 'copilot', model: 'gpt-6-luna', effort: 'high', fallbacks: [{ id: 'fb1', target: 'claude' }] },
-        { task: 'docs', target: '' },
-      ],
-    },
-  })
-  quietSession(on, 'sid-task-edit')
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const settings = await mountSettings($, 60)
-  await settings.press({ key: 's-tab-routing' } as never)
-  await settings.redraw()
-  expect(await settings.find({ text: 'writing tests' })).toBeDefined()
-  await settings.press({ key: 'r-edit-tests' } as never)
-  await settings.redraw()
-  const nameField = (await settings.find({ key: 'r-edit-name-tests' })) as { props?: { value?: string } } | undefined
-  const hintField = (await settings.find({ key: 'r-edit-hint-tests' })) as { props?: { value?: string; rows?: number } } | undefined
-  expect(nameField?.props?.value).toBe('tests')
-  expect(hintField?.props?.value).toBe('writing tests')
-  expect(hintField?.props?.rows).toBe(3)
-
-  // An empty or taken name can't be saved.
-  await settings.input({ key: 'r-edit-name-tests', text: 'docs', kind: 'change' })
-  await settings.redraw()
-  expect(await settings.find({ text: 'There is already a task called docs.' })).toBeDefined()
-  await settings.press({ key: 'r-edit-save-tests' } as never)
-  expect((store.get('routing') as { routes: { task: string }[] }).routes.map(r => r.task)).toEqual(['tests', 'docs'])
-  await settings.input({ key: 'r-edit-name-tests', text: '  ', kind: 'change' })
-  await settings.redraw()
-  expect(await settings.find({ text: 'Give the task a name.' })).toBeDefined()
-
-  await settings.input({ key: 'r-edit-name-tests', text: 'Unit Tests', kind: 'change' })
-  await settings.input({ key: 'r-edit-hint-tests', text: 'writing and fixing unit tests', kind: 'change' })
-  await settings.redraw()
-  await settings.press({ key: 'r-edit-save-tests' } as never)
-  await settings.redraw()
-  const saved = store.get('routing') as { routes: unknown[] }
-  expect(saved.routes[0]).toEqual({
-    task: 'unit-tests',
-    hint: 'writing and fixing unit tests',
-    target: 'copilot',
-    model: 'gpt-6-luna',
-    effort: 'high',
-    fallbacks: [{ id: 'fb1', target: 'claude' }],
-  })
-  expect(await settings.find({ key: 'r-edit-name-tests' })).toBeUndefined()
-  expect(await settings.find({ key: 'r-target-unit-tests' })).toBeDefined()
-  expect(await settings.find({ text: 'writing and fixing unit tests' })).toBeDefined()
-
-  // Cancel leaves the task as it was.
-  await settings.press({ key: 'r-edit-docs' } as never)
-  await settings.redraw()
-  await settings.input({ key: 'r-edit-name-docs', text: 'manuals', kind: 'change' })
-  await settings.press({ key: 'r-edit-cancel-docs' } as never)
-  await settings.redraw()
-  expect(await settings.find({ key: 'r-edit-name-docs' })).toBeUndefined()
-  expect((store.get('routing') as { routes: { task: string }[] }).routes.map(r => r.task)).toEqual(['unit-tests', 'docs'])
-  await settings.unmount()
-})
-
-test('Task routing: editing a built-in task starts from its built-in description, and keeping it stores none', async ($, on) => {
-  mock.clock(on)
-  const store = memStore(on, { harnesses: [routedCopilot()], 'codex-enabled': false, routing: { isOn: false, routes: [{ task: 'review', target: 'copilot' }] } })
-  quietSession(on, 'sid-task-builtin')
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
-  await $.session.start({ cwd: 'project', surface: 'desktop', isInteractive: true })
-  const settings = await mountSettings($, 60)
-  await settings.press({ key: 's-tab-routing' } as never)
-  await settings.redraw()
-  await settings.press({ key: 'r-edit-review' } as never)
-  await settings.redraw()
-  const builtIn = 'reviewing a diff, branch or pull request'
-  expect(((await settings.find({ key: 'r-edit-hint-review' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe(builtIn)
-  await settings.input({ key: 'r-edit-hint-review', text: `  ${builtIn} `, kind: 'submit' })
-  await settings.redraw()
-  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', target: 'copilot' }])
-
-  // A different text is kept; clearing it goes back to the built-in one.
-  await settings.press({ key: 'r-edit-review' } as never)
-  await settings.redraw()
-  await settings.input({ key: 'r-edit-hint-review', text: 'reviewing pull requests for security', kind: 'submit' })
-  await settings.redraw()
-  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', hint: 'reviewing pull requests for security', target: 'copilot' }])
-  await settings.press({ key: 'r-edit-review' } as never)
-  await settings.redraw()
-  await settings.input({ key: 'r-edit-hint-review', text: '', kind: 'submit' })
-  await settings.redraw()
-  expect((store.get('routing') as { routes: unknown[] }).routes).toEqual([{ task: 'review', target: 'copilot' }])
-  expect(await settings.find({ text: builtIn })).toBeDefined()
-  await settings.unmount()
 })
 
 // ---------- CLI versions, vendors, product names & update notes ----------
@@ -7416,7 +6479,7 @@ test('drawing settings reads nothing that changes while agents work, so an open 
     return e.key in seeded ? ({ value: { value: seeded[e.key], version: 1 } } as never) : next(e)
   })
   for (const requestId of ['agent-deck-settings', 'agent-deck']) {
-    for (const section of ['harnesses', 'routing', 'meters']) {
+    for (const section of ['harnesses', 'delegation', 'meters']) {
       seeded.settingsSection = section
       reads.clear()
       const ui = await $.ui.mount({

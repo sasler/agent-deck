@@ -51,30 +51,85 @@ export type Harness = {
   preset?: string
 }
 
-/** One routing target: a harness id, `codex` (the built-in codex tool) or `claude` (a Claude subagent). */
-export type RouteTarget = { target: string; model?: string; effort?: string }
+export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
-/** One fallback entry on a task route, carrying a stable id for picker state across edits. */
-export type RouteFallback = RouteTarget & { id?: string }
+/** The delegation slider: 1 lowest cost … 5 most intelligent. */
+export type Priority = 1 | 2 | 3 | 4 | 5
 
-/**
- * Who does one kind of task: a harness id, `codex` (the built-in codex tool) or `claude`
- * (a Claude subagent). An empty target means no preference. `effort` is a reasoning effort
- * the target takes: a harness CLI's flag, the codex tool's effort, or the Agent tool's.
- * `fallbacks` are tried in order when the primary's usage limit is at or above `fallbackAt`
- * or the primary is unavailable.
- */
-/** One kind of task: its name, what it covers (told to Claude so it knows when to use it), its agent and its fallbacks. */
-export type TaskRoute = RouteTarget & { task: string; hint?: string; fallbacks?: RouteFallback[] }
+/** A subscription, or pay per use. */
+export type Billing = 'plan' | 'api'
 
-/** Task routing: the table, whether Claude is told to follow it, and the usage-limit threshold for fallbacks. */
-export type Routing = { isOn: boolean; routes: TaskRoute[]; fallbackAt?: number }
+/** What the person set for one model: their note, their coding score and their rating match. */
+export type ModelSettings = { note?: string; coding?: number; ratingId?: string | null }
+
+/** Delegation: whether Claude may start agents by itself, and with what. */
+export type Delegation = {
+  isOn: boolean
+  priority: Priority
+  /** 'claude', 'codex' or a harness id -> the ticked model ids. Missing: the default model (Claude: all families). */
+  picks: Record<string, string[]>
+  /** Plain sentences, which come before Claude's own choice. */
+  rules: string[]
+  /** How full a plan is when work moves to another. */
+  lowAt: 80 | 90 | 95
+  /** Overrides what agent-deck takes a source's billing to be. */
+  billing?: Record<string, Billing>
+  /** The highest effort Claude goes to unasked. */
+  maxEffort: Effort
+  /** The same per source. */
+  maxEffortFor?: Record<string, Effort>
+  /** By model key. */
+  models: Record<string, ModelSettings>
+}
+
+/** One model's scores and prices: OpenRouter's, with Artificial Analysis's per-effort figures where a key is set. */
+export type RatingRow = {
+  id: string
+  name: string
+  /** OpenRouter's intelligence score, at highest effort. */
+  int?: number
+  coding?: number
+  /** US$ per million tokens. */
+  priceIn?: number
+  priceOut?: number
+  /** AA's overall score where it states no effort. */
+  aaInt?: number
+  efforts?: Partial<Record<Effort, { int?: number; cost?: number }>>
+}
+
+/** One row of AA's own list: a model at one effort. */
+export type AaRow = { id: string; name: string; slug?: string; effort?: Effort; int?: number; cost?: number }
+
+/** ratings.json: each source's last good rows and when they were fetched. */
+export type Ratings = {
+  openRouter?: { at: number; rows: RatingRow[] }
+  aa?: { at: number; rows: AaRow[] }
+}
+
+/** The ratings as the settings pane shows them. The key itself is never here. */
+export type RatingsState = Ratings & {
+  hasKey: boolean
+  isRefreshing?: boolean
+  /** Which source failed at the last Refresh, and why. */
+  errors?: string[]
+}
+
+/** A usage window that is low or used up. */
+export type LimitState = { provider: MeterProvider; level: 'low' | 'usedUp'; window: LimitWindow }
+export type LimitStates = Record<string, LimitState>
+
+/** The delegation settings tab's own view state. */
+export type DelegationUi = {
+  /** The model whose note, score and match show: "source|model". */
+  open?: string
+  isReplacingKey?: boolean
+}
 
 /** An unmatched Codex rollout started outside this session's known roots. */
 export type ForeignCodexRun = { thread: string; cwd: string; ts: number }
 
 /** The settings pane's sections, one tab each. */
-export type SettingsSection = 'harnesses' | 'routing' | 'meters'
+export type SettingsSection = 'harnesses' | 'delegation' | 'meters'
 
 /** What settings show: nothing (the deck), a section's list, Codex's settings, or the form that adds or edits a harness. */
 export type HarnessView =
@@ -125,6 +180,8 @@ export type AgentCard = {
   title: string
   model: string
   effort?: string
+  /** Why Claude chose this agent, in one line. */
+  reason?: string
   status: AgentStatus
   startedAt: number
   endedAt?: number
@@ -327,15 +384,7 @@ declare module 'claude-code' {
       settingsSection: SettingsSection
       /** Settings draw in the main pane, because a second pane could not open. */
       settingsInline: boolean
-      /** What is typed in Task routing's Add a task field. */
-      taskDraft: string
-      /** What is typed in Task routing's "When to use it" field for a new task. */
-      taskHintDraft: string
-      /** The task card being edited (`task` empty when none), with its name and description as typed. */
-      taskEdit: { task: string; name: string; hint: string }
-      /** Task names whose routing Model field is typing a custom id via Other…. */
-      routeTyping: string[]
-      /** Model picker group path and search text, keyed `h` for the edit view and `r-<task>` for routing cards. */
+      /** Model picker group path and search text, keyed `h` for the edit view and `d-<source>` for delegation's Add a model. */
       modelPicker: Record<string, { group?: string[]; filter?: string }>
       /** Harness id → whether its command was found on PATH. */
       found: Record<string, boolean>
@@ -348,8 +397,11 @@ declare module 'claude-code' {
       /** Per-card CLI update confirmation, progress and error state (keyed by harness id or 'codex'). */
       harnessUpdates: Record<string, HarnessUpdateState>
       meters: MeterChoice
-      /** Task routing: who does each kind of task, and whether Claude is told. */
-      routing: Routing
+      delegation: Delegation
+      ratings: RatingsState
+      /** The plans that are low or used up; written only when that changes. */
+      limitStates: LimitStates
+      delegationUi: DelegationUi
       /** Run keys whose completion reports were already accepted in this session, for receiver-side dedup across reloads. */
       deliveredRuns: string[]
       /** Codex runs seen outside this session's roots since the watcher started, offered via "Show here". */
