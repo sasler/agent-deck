@@ -674,7 +674,7 @@ export const scoreGap = (a: Entry, b: Entry): number | undefined => {
 }
 
 /** Whether stand-ins can be looked for by this model's scores. */
-const hasScore = (e: Entry): boolean => e.rating?.int !== undefined || e.coding !== undefined || e.efforts.some(f => f.int !== undefined)
+export const hasScore = (e: Entry): boolean => e.rating?.int !== undefined || e.coding !== undefined || e.efforts.some(f => f.int !== undefined)
 
 export type StandIns = {
   /** Two at most, on plans with room. */

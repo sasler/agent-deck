@@ -160,6 +160,7 @@ import {
   spawnReason,
   spawnKind,
   poolOf,
+  hasScore,
   standInsFor,
   standingKeys,
   toldKeys,
@@ -5130,7 +5131,6 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
       return e.allIds.join(', ') || 'its default model'
     }
 
-    const isRated = (e: Entry) => e.int !== undefined || e.coding !== undefined || e.efforts.some(f => f.int !== undefined)
 
     /** Scores and price in words. The line above the cards says what they measure. */
     const scoreWords = (e: Entry): string => {
@@ -5163,7 +5163,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           {e.billing === 'plan' && (
             <Box flexDirection="column">
               <Text dimColor wrap="wrap">
-                {listed.length ? `When its plan is low: ${listed.map(placed).join(', or ')}.` : `When its plan is low: ${isRated(e) ? 'nothing similar among the models listed here' : 'no score to compare, so Claude judges by name and your notes'}.`}
+                {listed.length ? `When its plan is low: ${listed.map(placed).join(', or ')}.` : `When its plan is low: ${hasScore(e) ? 'nothing similar among the models listed here' : 'no score to compare, so Claude judges by name and your notes'}.`}
               </Text>
               {more.length > 0 && <Text dimColor wrap="wrap">{`Also similar, if you add it: ${more.map(placed).join(', ')}.`}</Text>}
             </Box>
@@ -5241,7 +5241,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
           ? `asks you before ${placed(paid)}, which is pay per use`
           : !limit
             ? ''
-            : isRated(e)
+            : hasScore(e)
               ? 'nothing similar is free on another plan'
               : 'no score to compare, so Claude judges by name and your notes'
       if (!to) return null
