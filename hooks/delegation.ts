@@ -473,7 +473,7 @@ export type Entry = {
   key: string
   name?: string
   rating?: RatingRow
-  /** Overall intelligence score: AA's where it has one, else OpenRouter's at highest effort. */
+  /** Overall intelligence score: AA's with no effort stated (rating.aaInt) where it has one, else OpenRouter's at highest effort. */
   int?: number
   coding?: number
   isCodingYours: boolean
@@ -658,11 +658,12 @@ export const standInGap = (priority: Priority): number => (priority <= 2 ? 8 : p
 
 /**
  * How far apart two models score: the average of the scores both have. Intelligence compares the
- * best allowed effort of each when both have per-effort figures, else OpenRouter's for both.
+ * best allowed effort of each when both have per-effort figures, else OpenRouter's for both. A score
+ * whose effort isn't stated is never compared.
  */
 export const scoreGap = (a: Entry, b: Entry): number | undefined => {
   const best = (e: Entry) => [...e.efforts].reverse().find(x => x.int !== undefined)?.int
-  const overall = (e: Entry) => e.rating?.int ?? e.int
+  const overall = (e: Entry) => e.rating?.int
   const ints: [number | undefined, number | undefined] = best(a) !== undefined && best(b) !== undefined ? [best(a), best(b)] : [overall(a), overall(b)]
   const pairs = [ints, [a.coding, b.coding] as [number | undefined, number | undefined]].filter(
     (p): p is [number, number] => p[0] !== undefined && p[1] !== undefined,
@@ -671,6 +672,9 @@ export const scoreGap = (a: Entry, b: Entry): number | undefined => {
   const mean = (i: 0 | 1) => pairs.reduce((sum, p) => sum + p[i], 0) / pairs.length
   return Math.abs(mean(0) - mean(1))
 }
+
+/** Whether stand-ins can be looked for by this model's scores. */
+const hasScore = (e: Entry): boolean => e.rating?.int !== undefined || e.coding !== undefined || e.efforts.some(f => f.int !== undefined)
 
 export type StandIns = {
   /** Two at most, on plans with room. */
@@ -782,7 +786,7 @@ export const limitsMessage = (ctx: Ctx, entries: readonly Entry[], states: Limit
         ? `${standInText(entry, standIn)}.`
         : paid
           ? `nothing similar is free on a plan; ${modelAt(paid)} is similar but pay per use, so ask the person first.`
-          : entry.int === undefined && entry.coding === undefined && !entry.efforts.some(f => f.int !== undefined)
+          : !hasScore(entry)
             ? 'no scores to compare, so judge from names and notes.'
             : 'nothing similar is free on another plan.'
       return `Instead of ${from}: ${to}`
@@ -815,6 +819,7 @@ export const paneLimitLines = (ctx: Ctx, entries: readonly Entry[], states: Limi
       const source = sourcesOf(ctx).find(s => s.id === moved.source)
       return `${head} Claude is told to use ${shownName(moved)} on ${moved.source === 'claude' ? 'a Claude subagent' : (source?.title ?? moved.source)} instead.`
     }
+    if (p.lines.length && p.lines.every(l => !l.paid && !hasScore(l.entry))) return `${head} There is no score to compare, so Claude judges from names and notes.`
     return p.lines.length
       ? `${head} Nothing similar is free on your other plans, so Claude asks before using a pay-per-use model.`
       : head
@@ -866,7 +871,7 @@ export const scoreText = (e: Entry): string => {
   const scores =
     e.int === undefined && e.coding === undefined
       ? '–'
-      : `${e.int === undefined ? '–' : Math.round(e.int)}/${e.coding === undefined ? '–' : Math.round(e.coding)}${yours}`
+      : `${e.int === undefined ? '–' : Math.round(e.int)}${e.rating?.aaInt === undefined ? '' : ' (effort not stated)'}/${e.coding === undefined ? '–' : Math.round(e.coding)}${yours}`
   return [scores, priceText(e)].filter(Boolean).join(', ')
 }
 
@@ -898,11 +903,11 @@ const catalogueHeading = (entries: readonly Entry[]): string => {
   const rest =
     '"yours" marks the person\'s own. "–" means not rated, not weak. A cheap token price can still mean a costly run if the model uses many tokens. Use a model that isn\'t listed only when the person names it.'
   if (!hasEfforts) {
-    return `Available models, as intelligence/coding score, then API price in US$ per million tokens in/out. Scores: Artificial Analysis via OpenRouter, at highest effort, one per model, not per effort; ${rest}`
+    return `Available models, as intelligence/coding score, then API price in US$ per million tokens in/out. Scores: Artificial Analysis via OpenRouter, at highest effort unless marked, one per model, not per effort; ${rest}`
   }
   return (
     `Available models. A line with efforts gives for each one the effort, intelligence score and cost per task in US$, then the coding score at highest effort.` +
-    (hasPlain ? ' Other lines give intelligence/coding score, at highest effort.' : '') +
+    (hasPlain ? ' Other lines give intelligence/coding score, at highest effort unless marked.' : '') +
     ` Last comes the API price in US$ per million tokens in/out. Scores: Artificial Analysis; coding scores via OpenRouter; ${rest}`
   )
 }

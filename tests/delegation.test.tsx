@@ -20,6 +20,9 @@ import {
   mergeRatings,
   modelKey,
   nextLimitStates,
+  paneLimitLines,
+  scoreGap,
+  scoreText,
   parseAa,
   parseOpenRouter,
   ratingRows,
@@ -930,4 +933,16 @@ test('a Copilot reading that returns after the session ended starts no timer', a
   release!()
   await clock.advance(60 * 60_000)
   expect(calls).toBe(1)
+})
+
+test('a score with no effort stated is labelled so, is never compared, and the pane says there is none to compare', () => {
+  const rows = mergeRatings([row('openai/gpt-6.1-sol', 40)], [{ id: 'a', name: 'gpt-6.1-terra', int: 40 }])
+  const c = ctx({ picks: { codex: ['gpt-6.1-terra'], claude: [], opencode: ['openai/gpt-6.1-sol'] } }, [preset('opencode', { models: [{ id: 'openai/gpt-6.1-sol' }] })], rows)
+  const [terra, sol] = ['gpt-6.1-terra', 'openai/gpt-6.1-sol'].map(id => list(c).find(e => e.model === id)!)
+  expect(scoreText(terra!)).toContain('40 (effort not stated)/')
+  expect(scoreText(sol!)).not.toContain('not stated')
+  expect(scoreGap(terra!, sol!)).toBeUndefined()
+  const low = states({ codex: [weekly(85)] })
+  expect(limitsMessage(c, list(c), low, NOW)).toContain('no scores to compare')
+  expect(paneLimitLines(c, list(c), low, NOW)[0]).toContain('There is no score to compare')
 })
