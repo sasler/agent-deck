@@ -2307,6 +2307,14 @@ export const restoreCard = (card: AgentCard, now: number, staleMs = CARD_STALE_M
 
 const MAX_HINTED_MODELS = 15
 
+/** The kinds of work Claude can name for an agent; the usage record keeps them. */
+export const USAGE_KINDS = ['review', 'research', 'plan', 'implement', 'debug', 'design', 'write', 'image', 'other'] as const
+export type UsageKind = (typeof USAGE_KINDS)[number]
+
+/** A kind of work Claude named; anything else is left out. */
+export const cleanKind = (v: unknown): UsageKind | undefined =>
+  typeof v === 'string' ? USAGE_KINDS.find(k => k === v.trim().toLowerCase()) : undefined
+
 /** The ticked models a harness's line names; its default model is named already. */
 const modelsHint = (picks: readonly string[] | undefined) => {
   const ids = (picks ?? []).filter(Boolean)
@@ -2334,6 +2342,7 @@ export const agentRunSpec = (enabled: readonly Harness[], picks: Readonly<Record
       prompt: { type: 'string', description: 'The task.' },
       title: { type: 'string', description: 'A few words shown on the card.' },
       reason: { type: 'string', description: 'Why this agent and model, in one short line the person sees on the card.' },
+      kind: { type: 'string', description: `The kind of work: ${USAGE_KINDS.join(', ')}.` },
       model: { type: 'string', description: "Model override; the harness's default when unset." },
       effort: { type: 'string', description: 'Reasoning effort, for a harness whose CLI takes one (the levels are listed with each harness).' },
       autoTier: { type: 'string', description: 'Copilot Auto routing profile, such as efficiency, balance, intelligence, hydrafusion or hydrafusion-max. Requires Auto and account support; not BYOK.' },

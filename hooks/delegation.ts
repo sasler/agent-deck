@@ -19,6 +19,8 @@ import {
   tokenizeArgs,
   CODEX_EFFORTS,
   SUBAGENT_EFFORTS,
+  USAGE_KINDS,
+  cleanKind,
 } from './harness'
 
 type J = Record<string, unknown>
@@ -89,11 +91,16 @@ export const loadDelegation = (stored: unknown): Delegation => {
 /** The reason on a card: one line of up to 160 characters. */
 export const cleanReason = (v: unknown): string | undefined => oneLine(v, REASON_MAX)
 
+const WHY_LINE = /^\s*\**\s*Why this agent\s*(?:\(([^)]*)\))?\**\s*:\**\s*(.*)$/i
+
 /** A Claude subagent's reason: the "Why this agent:" line its prompt starts with. */
 export const spawnReason = (prompt: string): string | undefined => {
   const first = prompt.split('\n').find(l => l.trim())
-  return cleanReason(first?.match(/^\s*\**\s*Why this agent\s*:\**\s*(.*)$/i)?.[1])
+  return cleanReason(first?.match(WHY_LINE)?.[2])
 }
+
+/** The kind of work in that line's bracket: "Why this agent (review): …". */
+export const spawnKind = (prompt: string) => cleanKind(prompt.split('\n').find(l => l.trim())?.match(WHY_LINE)?.[1])
 
 // ---------- effort ----------
 
@@ -824,10 +831,10 @@ const NOTE_REST = `Limits: the person has several subscriptions and wants them t
 Pay per use: you may choose a listed pay-per-use model when it is the right one for the work, but take a plan when both would do equally well. Never move work to one because a plan is low or used up without asking the person first. The test: would you have chosen it if no plan were low? If not, ask. Say which model, why, and its price, and offer: yes for this work, yes until the limit resets, or no. A yes covers only what they agreed to. If nobody answers, leave that work undone and say so. A model the person names in chat needs no further question.
 
 How to start one:
-- Claude subagent: the Agent tool with \`model\` and \`effort\`. Start its prompt with one line, "Why this agent: …".
+- Claude subagent: the Agent tool with \`model\` and \`effort\`. Start its prompt with one line, "Why this agent (review): …", with the kind of work in the bracket: ${USAGE_KINDS.join(', ')}.
 - Codex: the codex tool, not \`codex exec\` in a shell.
 - The others: agent_run with \`harness\`, \`model\` and \`effort\`.
-- Give codex and agent_run a \`reason\`: one short line the person sees on the card. If a limit made you choose it, name the limit.
+- Give codex and agent_run a \`reason\`, one short line the person sees on the card (if a limit made you choose it, name the limit), and a \`kind\`, one of the same words.
 Write a complete brief and run it in the background. Check its report before you call the work done. If an agent fails, choose another and say so in one line.
 An agent that plans changes no files and ends with its open questions. Put those to the person, then resume the same agent with the answers.`
 

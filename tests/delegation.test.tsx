@@ -373,7 +373,7 @@ test('the note goes with the first prompt, again after a compaction, and an off 
     seen.push([...(e.context ?? [])])
     return { text: e.text }
   })
-  on('session.compact', (_$, e) => ({ messages: (e as { messages?: unknown[] }).messages ?? [] }) as never)
+  on('session.compact', (_$, e) => ({ messages: (e as unknown as { messages?: unknown[] }).messages ?? [] }) as never)
   const s = session(on, { harnesses: [], 'codex-enabled': false, routing: { isOn: true, routes: [] } })
   await start($)
   expect(s.store.has('routing')).toBe(false)

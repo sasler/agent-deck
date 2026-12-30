@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput, ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessUpdateState, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, SettingsSection, Tokens, Delegation, DelegationUi, Effort, LimitStates, Priority, Ratings, RatingsState } from '../types'
+import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessUpdateState, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, SettingsSection, Tokens, Delegation, DelegationUi, Effort, LimitStates, Priority, Ratings, RatingsState, UsageRecordState } from '../types'
 import {
   AGENT_RESULT_SPEC,
   AGY_VIEWS,
@@ -116,7 +116,10 @@ import {
   type CodexCandidate,
   type CodexFind,
   withFusion,
+  USAGE_KINDS,
+  cleanKind,
 } from './harness'
+import { claudeTokens, isOldUsageFile, isUsageFile, limitRecords, mergeUsage, reportedTokens, stepFigures, usageFileName, type LimitRecord, type UsageRecord, type UsageTokens } from './usage'
 import {
   AA_URL,
   DEFAULT_DELEGATION,
@@ -154,6 +157,8 @@ import {
   sourceEfforts,
   sourcesOf,
   spawnReason,
+  spawnKind,
+  poolOf,
   standInsFor,
   standingKeys,
   toldKeys,
@@ -224,6 +229,7 @@ const delegationAtom = atom({ plugin: 'agent-deck', key: 'delegation' } as const
 const ratingsAtom = atom({ plugin: 'agent-deck', key: 'ratings' } as const, { hasKey: false } as RatingsState)
 const limitStatesAtom = atom({ plugin: 'agent-deck', key: 'limitStates' } as const, {} as LimitStates)
 const delegationUiAtom = atom({ plugin: 'agent-deck', key: 'delegationUi' } as const, {} as DelegationUi)
+const usageRecordAtom = atom({ plugin: 'agent-deck', key: 'usageRecord' } as const, { isOn: true } as UsageRecordState)
 const deliveredRunsAtom = atom({ plugin: 'agent-deck', key: 'deliveredRuns' } as const, [] as string[])
 const foreignCodexAtom = atom({ plugin: 'agent-deck', key: 'foreignCodex' } as const, [] as ForeignCodexRun[])
 const COPILOT_ACCENT = '#8957E5'
@@ -457,6 +463,8 @@ type RunMeta = {
   codexVersion?: string
   /** Why Claude chose it, in one line. */
   reason?: string
+  /** The kind of work, for the usage record. */
+  kind?: string
 }
 
 type Run = RunMeta & { dir: string; threadId?: string; isFinished: boolean; isDelivered?: boolean }
@@ -488,6 +496,7 @@ const CODEX_TOOL_SPEC: ToolSpec = {
       model: { type: 'string', description: 'Codex model override.' },
       effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
       reason: { type: 'string', description: 'Why Codex and this model, in one short line the person sees on the card.' },
+      kind: { type: 'string', description: `The kind of work: ${USAGE_KINDS.join(', ')}.` },
       sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
       cwd: { type: 'string', description: 'Working directory; defaults to the session cwd.' },
       resume: { type: 'string', description: 'Codex thread id to continue.' },
@@ -673,6 +682,7 @@ const setLimits = async ($: $T, fn: (l: Limits) => Limits) => {
   $.ui.status(statusText(resolved))
   await syncLimitReadings($, resolved).catch(() => undefined)
   await syncLimits($, resolved).catch(() => undefined)
+  await recordLimits($, resolved).catch(() => undefined)
 }
 
 const refreshClaudeLimits = async ($: $T) => {
@@ -938,6 +948,10 @@ export const applyWatchEvent = async ($: $T, ev: WatchEvent) => {
   const cutoff = restoredWatermark.get(card.id)
   if (cutoff !== undefined && ev.ts > cutoff) restoredWatermark.delete(card.id)
   applyToCard(card, ev, cutoff)
+  // A thread started outside agent-deck: one record per task, with the thread's counts so far.
+  if (ev.t === 'task' && ev.state !== 'running' && card.runId === undefined && (cutoff === undefined || ev.ts > cutoff)) {
+    await recordRun($, card, { runId: `${ev.f}:${ev.ts}`, status: ev.state, isCumulative: true }).catch(() => undefined)
+  }
   if (ev.t === 'tok' && ev.limits) await setCodexLimits($, ev.ts, ev.limits)
   if (ev.t === 'task' && ev.state === 'running' && (cutoff === undefined || ev.ts > cutoff)) startTicking($)
   schedule($)
@@ -1580,6 +1594,8 @@ const finishRun = async ($: $T, run: Run, outcome: RunOutcome) => {
     run.isDelivered = true
     return
   }
+  // A resumed thread's counts are the whole thread's.
+  if (card) await recordRun($, card, { runId: run.id, isResumed: !!run.resume, isCumulative: !!run.resume }).catch(() => undefined)
   const elapsed = fmtElapsed((card?.endedAt ?? (await $.clock.now())) - run.startedAt)
   const head =
     outcome.status === 'done'
@@ -1650,6 +1666,7 @@ const loadRuns = async ($: $T, root: string) => {
           runId: run.id,
           model: run.model ?? codexDefaults.model ?? 'codex',
           ...(run.reason ? { reason: run.reason } : {}),
+          ...(run.kind ? { kind: run.kind } : {}),
           binary: codexBinaryLabel(run.codexPath, run.codexVersion),
         }),
       )
@@ -1685,6 +1702,9 @@ type HarnessRunMeta = {
   model?: string
   effort?: string
   reason?: string
+  kind?: string
+  /** Resumed an earlier conversation, whose tokens its counts may include. */
+  isResumed?: boolean
 }
 
 type HarnessRun = HarnessRunMeta & {
@@ -1741,6 +1761,7 @@ const newHarnessCard = (meta: HarnessRunMeta): AgentCard => ({
   model: meta.model ?? meta.name,
   effort: meta.effort,
   ...(meta.reason ? { reason: meta.reason } : {}),
+  ...(meta.kind ? { kind: meta.kind } : {}),
   status: 'running',
   startedAt: meta.startedAt,
   output: '',
@@ -2413,6 +2434,7 @@ const deliverHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard) => {
     run.isDelivered = true
     return
   }
+  await recordRun($, card, { runId: run.id, isResumed: run.isResumed, isCumulative: run.isResumed }).catch(() => undefined)
   const isOk = card.status === 'done'
   const elapsed = fmtElapsed((card.endedAt ?? (await $.clock.now())) - run.startedAt)
   const report = harnessReport(run, card)
@@ -2696,6 +2718,8 @@ const launchHarnessRun = async ($: $T, h: Harness, input: AgentRunInput): Promis
     model,
     effort: input.effort,
     ...(cleanReason(input.reason) ? { reason: cleanReason(input.reason) } : {}),
+    ...(cleanKind(input.kind) ? { kind: cleanKind(input.kind) } : {}),
+    ...(input.resume ? { isResumed: true } : {}),
   }
   const dir = `${root}/${id}`
   const command = harnessCommand(h, { ...input, session: input.resume, cwd, usageFile: `${dir}/usage.json` })
@@ -2744,7 +2768,7 @@ const queryModels = async ($: $T, q: ModelQuery, h: Harness): Promise<{ models: 
   }
 }
 
-type AgentRunInput = CopilotRunOptions & { harness: string; prompt: string; title?: string; cwd?: string; resume?: string; effort?: string; reason?: string }
+type AgentRunInput = CopilotRunOptions & { harness: string; prompt: string; title?: string; cwd?: string; resume?: string; effort?: string; reason?: string; kind?: string }
 
 // ---------- delegation: Claude starts agents by itself ----------
 
@@ -3022,6 +3046,185 @@ async function refreshSourceModels($: $T, opts: { only?: string; force?: boolean
     const r = await queryModels($, how.query, h)
     if ('models' in r) await saveHarnesses($, harnessList.map(x => (x.id === id ? { ...x, models: r.models } : x)))
   }
+}
+
+// ---------- the usage record: what ran and how far the limits moved, kept on this computer ----------
+
+const KEY_USAGE = 'usage-record'
+const USAGE_BATCH_MS = 30_000
+const USAGE_QUEUE_MAX = 1000
+
+/** A run's record is made when it is written, so that counts arriving after its end are in it. */
+type QueuedUsage = UsageRecord | (() => UsageRecord)
+
+let isUsageOn = true
+let usageQueue: QueuedUsage[] = []
+let usageTimer: { cancel: () => void } | undefined
+let usageWrite: Promise<unknown> = Promise.resolve()
+/** The last limit record per window. */
+const lastLimitRecords = new Map<string, LimitRecord>()
+/** Subagents that have a run record, so that a later turn of one is marked as resumed. */
+const recordedAgents = new Set<string>()
+/** Runs already queued: an undelivered run is looked at on every poll. */
+const recordedRuns = new Set<string>()
+/** The effort of the main conversation's last request. */
+let mainEffort: string | undefined
+
+const usageDir = async ($: $T): Promise<string | undefined> => {
+  const home = await homeDir($)
+  return home ? `${home}/.claude/agent-deck/usage` : undefined
+}
+
+/** Writes what is queued. A write that fails is tried again with the next batch. */
+const flushUsage = ($: $T): Promise<unknown> => {
+  usageTimer?.cancel()
+  usageTimer = undefined
+  usageWrite = usageWrite.then(async () => {
+    const batch = usageQueue.splice(0)
+    if (!batch.length) return
+    try {
+      if ((await $.store.get(KEY_USAGE)) === false) return
+      const dir = await usageDir($)
+      if (!dir) return
+      const sid = sessionId || (await $.session.id())
+      const files = new Map<string, UsageRecord[]>()
+      for (const queued of batch) {
+        const record = typeof queued === 'function' ? queued() : queued
+        const file = `${dir}/${usageFileName(record.at, sid)}`
+        files.set(file, [...(files.get(file) ?? []), record])
+      }
+      for (const [file, records] of files) {
+        // A file that is there but can't be read is left alone rather than written over.
+        const existing = (await $.fs.exists(file)) ? await $.fs.read(file) : ''
+        if (typeof existing !== 'string') throw new Error('unreadable')
+        const text = mergeUsage(existing, records)
+        if (text !== undefined) await $.fs.write(file, text)
+      }
+    } catch {
+      usageQueue = [...batch, ...usageQueue].slice(-USAGE_QUEUE_MAX)
+    }
+  })
+  return usageWrite
+}
+
+const queueUsage = ($: $T, records: QueuedUsage[]) => {
+  if (!isUsageOn || !records.length) return
+  usageQueue = [...usageQueue, ...records].slice(-USAGE_QUEUE_MAX)
+  usageTimer ??= $.clock.after(USAGE_BATCH_MS, () => void flushUsage($))
+}
+
+/** A card's model id; a card whose CLI named none shows the CLI's own name instead. */
+const usageModel = (card: AgentCard): string | undefined =>
+  !card.model || card.model === card.providerName || card.model === 'codex' ? undefined : card.model
+
+/** The account a card's run draws on. */
+const usagePool = (card: AgentCard): string =>
+  card.provider === 'harness' ? poolOf(card.harness ?? '', usageModel(card), harnessList) : card.provider
+
+const usageSource = (card: AgentCard): string => (card.provider === 'harness' ? (card.harness ?? 'harness') : card.provider)
+
+/** A card for an agent that has none (one agent-deck never saw start), for its record alone. */
+const agentOnly = (id: string, model: string, at: number): AgentCard => ({ id, provider: 'claude', title: '', model, status: 'done', startedAt: at, output: '', isThinking: false, activity: [], tokens: emptyTokens() })
+
+/** One record for a run that ended. `runId` lets a reader drop a run two sessions saw. */
+const recordRun = async (
+  $: $T,
+  card: AgentCard,
+  run: { runId: string; status?: string; tokens?: UsageTokens | null; startedAt?: number; endedAt?: number; isResumed?: boolean; isCumulative?: boolean; hasNoSteps?: boolean },
+) => {
+  if (!isUsageOn || recordedRuns.has(run.runId)) return
+  recordedRuns.add(run.runId)
+  const at = await $.clock.now()
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  queueUsage($, [() => {
+    const now = cards.get(card.id) ?? card
+    // null: none reported, and the card's own counts are another turn's too.
+    const tokens = run.tokens === null ? undefined : (run.tokens ?? reportedTokens(now.tokens))
+    const kind = cleanKind(now.kind)
+    return {
+      v: 1,
+      at,
+      type: 'run',
+      runId: run.runId,
+      sessionId: sid,
+      pool: usagePool(now),
+      source: usageSource(now),
+      ...(usageModel(now) ? { model: usageModel(now) } : {}),
+      ...(now.effort ? { effort: now.effort } : {}),
+      ...(kind ? { kind } : {}),
+      startedAt: run.startedAt ?? now.startedAt,
+      endedAt: run.endedAt ?? now.endedAt ?? at,
+      status: run.status ?? now.status,
+      ...(tokens ? { tokens } : {}),
+      ...(run.isResumed ? { resumed: true } : {}),
+      ...(run.isCumulative ? { cumulative: true } : {}),
+      ...(run.hasNoSteps ? {} : stepFigures(now.counts)),
+    }
+  }])
+}
+
+/** Limit records for a reading, and how far each running agent of a pool that moved has got. */
+const recordLimits = async ($: $T, lim: Limits) => {
+  if (!isUsageOn) return
+  const at = await $.clock.now()
+  const { records, moved } = limitRecords(lim, lastLimitRecords, at)
+  if (!records.length) return
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  const progress = [...cards.values()].flatMap((card): UsageRecord[] => {
+    if (card.status !== 'running' || card.provider === 'strata' || !moved.has(usagePool(card))) return []
+    const tokens = reportedTokens(card.tokens)
+    if (!tokens) return []
+    const runId = card.runId ?? (card.provider === 'harness' ? card.id.replace(/^harness-/, '') : card.id)
+    return [{ v: 1, at, type: 'progress', runId, sessionId: sid, pool: usagePool(card), source: usageSource(card), ...(usageModel(card) ? { model: usageModel(card) } : {}), tokens }]
+  })
+  queueUsage($, [...records, ...progress])
+}
+
+/** The main conversation's use of the Claude plan: a turn, or a keep-warm ping. */
+const recordMain = async ($: $T, model: string, effort: string | undefined, tokens: UsageTokens, isPing = false) => {
+  if (!isUsageOn) return
+  const at = await $.clock.now()
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  queueUsage($, [{ v: 1, at, type: 'main', sessionId: sid, pool: 'claude', model, ...(effort ? { effort } : {}), tokens, ...(isPing ? { ping: true } : {}) }])
+}
+
+const showUsageRecord = async ($: $T, patch: Partial<UsageRecordState> = {}) => {
+  const dir = await usageDir($)
+  await update($, usageRecordAtom, () => ({ isOn: isUsageOn, ...(dir ? { dir } : {}), ...patch }))
+}
+
+/** At session start: the switch, and files older than 12 months go. */
+const startUsageRecord = async ($: $T) => {
+  isUsageOn = (await $.store.get(KEY_USAGE)) !== false
+  await showUsageRecord($)
+  const dir = await usageDir($)
+  if (!dir) return
+  const now = await $.clock.now()
+  for (const entry of await $.fs.list(dir).catch(() => [])) {
+    if (isOldUsageFile(entry.name, now)) await $.fs.remove(`${dir}/${entry.name}`).catch(() => undefined)
+  }
+}
+
+const setUsageRecord = async ($: $T, isOn: boolean) => {
+  await $.store.set(KEY_USAGE, isOn)
+  isUsageOn = isOn
+  if (!isOn) usageQueue = []
+  await showUsageRecord($)
+}
+
+const deleteUsageRecord = async ($: $T) => {
+  usageQueue = []
+  lastLimitRecords.clear()
+  let failed = 0
+  usageWrite = usageWrite.then(async () => {
+    const dir = await usageDir($)
+    if (!dir) return
+    for (const entry of await $.fs.list(dir).catch(() => [])) {
+      if (isUsageFile(entry.name)) await $.fs.remove(`${dir}/${entry.name}`).catch(() => failed++)
+    }
+  })
+  await usageWrite
+  await showUsageRecord($, failed ? { error: `${failed} file(s) could not be deleted.` } : {})
 }
 
 // ---------- Copilot's AI credits, and which meters show ----------
@@ -3634,6 +3837,7 @@ async function ping($: $T): Promise<void> {
   }
   const u = reply.usage
   const p = priceOf(s.model)
+  await recordMain($, s.model ?? 'unknown', undefined, claudeTokens(u), true).catch(() => undefined)
   // A warm ping reads the prefix and writes only its own message.
   const isWarm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < 0.1 * u.cache_read_input_tokens
   const usd = p
@@ -4071,6 +4275,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const ratingsState = isDelegation ? await read($, ratingsAtom) : { hasKey: false }
   const states = isDelegation ? await read($, limitStatesAtom) : {}
   const delegationUi = isDelegation ? await read($, delegationUiAtom) : {}
+  const usageState = section === 'meters' ? await read($, usageRecordAtom) : { isOn: true }
   const now = await $.clock.now()
   const modelPicker = await read($, modelPickerAtom)
   const cols = Math.max(24, e.props.bodyColumns || e.viewport?.columns || 60)
@@ -5085,6 +5290,31 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   }
   const agyView = meters.agyView ?? 'basic'
 
+  const usageCard = () => (
+    <Box key="u-record" {...CARD}>
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+        <Text bold>Keep a usage record</Text>
+        <Button key="u-toggle" label={usageState.isOn ? 'On' : 'Off'} variant={usageState.isOn ? 'primary' : undefined} onPress={() => void setUsageRecord($, !usageState.isOn)} />
+      </Box>
+      <Text dimColor wrap="wrap">
+        Tokens, times and limit readings, never prompts, reports or file names, for better estimates later. It stays on this computer.
+      </Text>
+      {usageState.dir && <Text dimColor wrap="wrap">{usageState.dir}</Text>}
+      {usageState.error && <Text color="error" wrap="wrap">{usageState.error}</Text>}
+      {usageState.isConfirming ? (
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
+          <Text color="warning">Delete the whole record? This cannot be undone.</Text>
+          <Button key="u-delete-yes" label="Delete" onPress={() => void deleteUsageRecord($)} />
+          <Button key="u-delete-no" label="Cancel" onPress={() => void showUsageRecord($)} />
+        </Box>
+      ) : (
+        <Box flexDirection="row">
+          <Button key="u-delete" label="Delete the record" plain dimColor onPress={() => void showUsageRecord($, { isConfirming: true })} />
+        </Box>
+      )}
+    </Box>
+  )
+
   const metersSection = () => (
     <Box flexDirection="column" gap={1}>
       {sectionHead('Usage meters', "Which providers' limits show in the deck, and how many of Antigravity's.")}
@@ -5140,6 +5370,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         The Usage limits header in the deck switches between these views too, folds the meters into one line, and refreshes
         them. The Antigravity title there switches its view.
       </Text>
+      {usageCard()}
     </Box>
   )
 
@@ -5368,6 +5599,8 @@ export const register: Register = on => {
     // The plans' states outlive a reload, as the limits do.
     limitStates = await read($, limitStatesAtom).catch(() => ({}))
     await loadRatingsFile($).catch(() => undefined)
+    lastLimitRecords.clear()
+    await startUsageRecord($).catch(() => undefined)
     await update($, ratingsAtom, ({ isRefreshing: _r, ...rest }) => rest).catch(() => undefined)
     copilotFails = 0
     hasReadCopilot = false
@@ -5405,6 +5638,7 @@ export const register: Register = on => {
     cardSaveTimer?.cancel()
     cardSaveTimer = undefined
     await releaseUnsentClaims($).catch(() => undefined)
+    await flushUsage($).catch(() => undefined)
     stopWatcher()
     cacheTicker?.cancel()
     cacheSessionEnd()
@@ -5455,13 +5689,35 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const card = e.agentId ? cards.get(e.agentId) : undefined
+    const wasEnded = !!card && card.status !== 'running' && card.status !== 'aborted'
     if (card && (card.status === 'running' || (card.provider === 'claude' && card.status === 'aborted'))) {
       card.status = e.isAborted ? 'aborted' : e.reason === 'error' ? 'error' : 'done'
       card.endedAt = await $.clock.now()
       card.isThinking = false
       schedule($)
     }
-    if (e.agentId) return next(e)
+    if (e.agentId) {
+      // Each turn of a subagent counts its own tokens, so a resumed one is recorded by itself.
+      const status = e.isAborted ? 'aborted' : e.reason === 'error' ? 'error' : 'done'
+      const tokens = e.usage ? claudeTokens(e.usage) : undefined
+      const isResumed = wasEnded || recordedAgents.has(e.agentId)
+      const at = await $.clock.now()
+      const counted = card ?? (e.usage ? agentOnly(e.agentId, e.usage.model, at) : undefined)
+      if (counted) {
+        recordedAgents.add(e.agentId)
+        await recordRun($, counted, {
+          runId: `${e.agentId}:${e.turnId}`,
+          status,
+          tokens: tokens ?? (isResumed ? null : undefined),
+          startedAt: at - e.durationMs,
+          endedAt: at,
+          isResumed,
+          hasNoSteps: isResumed,
+        }).catch(() => undefined)
+      }
+      return next(e)
+    }
+    if (e.usage) await recordMain($, e.usage.model, mainEffort, claudeTokens(e.usage)).catch(() => undefined)
     void refreshClaudeLimits($)
     const done = await next(e)
     await cacheAfterTurn($, e)
@@ -5481,12 +5737,14 @@ export const register: Register = on => {
     const spawned = await next(e)
     if (spawned.agentId) {
       const reason = spawnReason(e.prompt)
+      const kind = spawnKind(e.prompt)
       await addCard($, {
         id: spawned.agentId,
         provider: 'claude',
         title: `${e.subagentType} · ${e.description}`,
         model: spawned.model,
         ...(reason ? { reason } : {}),
+        ...(kind ? { kind } : {}),
         status: 'running',
         startedAt: await $.clock.now(),
         output: '',
@@ -5513,7 +5771,10 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.step', async function* ($, e, next) {
-    if (!e.agentId) await cacheBeforeStep($, e)
+    if (!e.agentId) {
+      mainEffort = e.effort === undefined ? undefined : String(e.effort)
+      await cacheBeforeStep($, e)
+    }
     const card = e.agentId ? cards.get(e.agentId) : undefined
     if (!card) return yield* next(e)
 
@@ -5634,6 +5895,7 @@ export const register: Register = on => {
       cwd?: string
       resume?: string
       reason?: string
+      kind?: string
     }
     await syncSettings($).catch(() => undefined)
     const root = await runsRoot($)
@@ -5676,6 +5938,7 @@ export const register: Register = on => {
       input.effort ??
       (delegation.isOn ? effortToPass(input.effort, codexDefaults.effort, CODEX_EFFORTS, effortLimit(delegation, 'codex')) : undefined)
     const reason = cleanReason(input.reason)
+    const kind = cleanKind(input.kind)
 
     const id = await newRunId($)
     const meta: RunMeta = {
@@ -5687,6 +5950,7 @@ export const register: Register = on => {
       model: input.model,
       effort,
       ...(reason ? { reason } : {}),
+      ...(kind ? { kind } : {}),
       sandbox: input.sandbox,
       resume: input.resume,
       codexPath: chosen.path,
@@ -5703,6 +5967,7 @@ export const register: Register = on => {
         model: input.model ?? codexDefaults.model ?? 'codex',
         effort: effort ?? codexDefaults.effort,
         ...(reason ? { reason } : {}),
+        ...(kind ? { kind } : {}),
         binary: codexBinaryLabel(chosen.path, chosen.version),
       }),
     )

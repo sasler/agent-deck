@@ -119,6 +119,9 @@ export type LimitState = { provider: MeterProvider; level: 'low' | 'usedUp'; win
 export type LimitStates = Record<string, LimitState>
 
 /** The delegation settings tab's own view state. */
+/** The settings' view of the usage record. */
+export type UsageRecordState = { isOn: boolean; dir?: string; isConfirming?: boolean; error?: string }
+
 export type DelegationUi = {
   /** The model whose note, score and match show: "source|model". */
   open?: string
@@ -182,6 +185,8 @@ export type AgentCard = {
   effort?: string
   /** Why Claude chose this agent, in one line. */
   reason?: string
+  /** The kind of work Claude named, for the usage record. */
+  kind?: string
   status: AgentStatus
   startedAt: number
   endedAt?: number
@@ -402,6 +407,7 @@ declare module 'claude-code' {
       /** The plans that are low or used up; written only when that changes. */
       limitStates: LimitStates
       delegationUi: DelegationUi
+      usageRecord: UsageRecordState
       /** Run keys whose completion reports were already accepted in this session, for receiver-side dedup across reloads. */
       deliveredRuns: string[]
       /** Codex runs seen outside this session's roots since the watcher started, offered via "Show here". */
