@@ -662,6 +662,12 @@ export const standInGap = (priority: Priority): number => (priority <= 2 ? 8 : p
  * whose effort isn't stated is never compared.
  */
 export const scoreGap = (a: Entry, b: Entry): number | undefined => {
+  const lead = scoreLead(a, b)
+  return lead === undefined ? undefined : Math.abs(lead)
+}
+
+/** How far `a` scores above `b`, compared as scoreGap says; below zero where `b` is the stronger. */
+const scoreLead = (a: Entry, b: Entry): number | undefined => {
   const best = (e: Entry) => [...e.efforts].reverse().find(x => x.int !== undefined)?.int
   const overall = (e: Entry) => e.rating?.int
   const ints: [number | undefined, number | undefined] = best(a) !== undefined && best(b) !== undefined ? [best(a), best(b)] : [overall(a), overall(b)]
@@ -670,7 +676,7 @@ export const scoreGap = (a: Entry, b: Entry): number | undefined => {
   )
   if (!pairs.length) return undefined
   const mean = (i: 0 | 1) => pairs.reduce((sum, p) => sum + p[i], 0) / pairs.length
-  return Math.abs(mean(0) - mean(1))
+  return mean(0) - mean(1)
 }
 
 /** Whether stand-ins can be looked for by this model's scores. */
@@ -687,6 +693,13 @@ export const standInsFor = (ctx: Ctx, entry: Entry, candidates: readonly Entry[]
   const isLimited = !!entryLimit(states, entry, ctx, now)
   const gap = standInGap(ctx.delegation.priority)
   const price = (e: Entry) => (e.priceIn !== undefined && e.priceOut !== undefined ? e.priceIn + e.priceOut : Infinity)
+  const taskCost = (e: Entry) => [...e.efforts].reverse().find(x => x.int !== undefined)?.cost
+  /** By cost per task when both have one, else by token price. */
+  const byCost = (a: Entry, b: Entry): number => {
+    const [x, y] = [taskCost(a), taskCost(b)]
+    const [m, n] = x !== undefined && y !== undefined ? [x, y] : [price(a), price(b)]
+    return m === n ? 0 : m - n
+  }
   const free = candidates.filter(
     c =>
       !c.isAbove &&
@@ -697,11 +710,17 @@ export const standInsFor = (ctx: Ctx, entry: Entry, candidates: readonly Entry[]
   )
   const ranked = (list: readonly Entry[]) => {
     const same = list.filter(c => !!entry.key && c.key === entry.key).sort((a, b) => price(a) - price(b))
-    const near = list
+    const close = list
       .filter(c => !same.includes(c))
-      .map(c => ({ c, d: scoreGap(entry, c) }))
-      .filter((x): x is { c: Entry; d: number } => x.d !== undefined && x.d <= gap)
-      .sort((a, b) => a.d - b.d || price(a.c) - price(b.c))
+      .flatMap(c => {
+        const lead = scoreLead(entry, c)
+        return lead === undefined || Math.abs(lead) > gap ? [] : [{ c, loss: Math.max(0, lead) }]
+      })
+    // What counts is what is lost: a stronger model loses nothing. Within a point of the best, the cheaper one goes first.
+    const least = Math.min(...close.map(x => x.loss))
+    const isTop = (x: { loss: number }) => x.loss <= least + 1
+    const near = close
+      .sort((a, b) => Number(isTop(b)) - Number(isTop(a)) || (isTop(a) ? byCost(a.c, b.c) || a.loss - b.loss : a.loss - b.loss || byCost(a.c, b.c)))
       .map(x => x.c)
     return [...same, ...near]
   }

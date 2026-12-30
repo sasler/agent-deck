@@ -158,7 +158,7 @@ Claude gives a short reason for each agent it starts. It shows as **Why** on the
 
 ### Making your subscriptions last
 
-When a plan reaches the share you set (**80%**, **90%** or **95%** of a limit), Claude is told to use a similar model on another plan: the same model elsewhere first, then the one with the closest score. The pane says which plan is low, and Claude goes back to it once there is room again. When Claude's own limit is low, Claude also gives more work to your other plans, so this conversation lasts longer.
+When a plan reaches the share you set (**80%**, **90%** or **95%** of a limit), Claude is told to use a similar model on another plan: the same model elsewhere first, then one that scores about as well or better, the cheaper first. The pane says which plan is low, and Claude goes back to it once there is room again. When Claude's own limit is low, Claude also gives more work to your other plans, so this conversation lasts longer.
 
 - **Pay per use.** Claude may choose a pay-per-use model you listed when it suits the work, but asks you before using one because a plan is low. If a source costs you nothing extra, set it to **Plan** under **Options**.
 - **Last check.** agent-deck looks at each start too. If Claude picks a plan it doesn't yet know is low, a plan that is used up, a pay-per-use model while a plan is low, or too high an effort, the start is refused once with the reason, and Claude can then go ahead. It is a firm reminder, not a lock. agent-deck never swaps the model by itself.

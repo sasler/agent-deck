@@ -136,6 +136,16 @@ test("AA's per-effort figures lie over OpenRouter's rows, and only the efforts w
   expect(ratingRows(loadRatings('not json'))).toEqual([])
 })
 
+test('a stronger stand-in loses nothing, and among equals the cheaper goes first', () => {
+  const agy = preset('antigravity', { models: [{ id: 'gemini-4-neon-high' }] })
+  const priced = (id: string, int: number, price: number) => ({ ...row(id, int, int), priceIn: price, priceOut: price })
+  const rows = [priced('google/gemini-4-neon', 50, 3), priced('anthropic/claude-fable-5.2', 50, 8), priced('anthropic/claude-opus-5.6', 53, 4), priced('anthropic/claude-sonnet-5.6', 48, 1)]
+  const c = ctx({ picks: { claude: ['fable', 'opus', 'sonnet'], codex: [], antigravity: ['gemini-4-neon-high'] } }, [agy], rows)
+  const found = standInsFor(c, entry(c, 'antigravity', 'gemini-4-neon-high'), list(c), {}, NOW)
+  // Sonnet is cheapest but two points weaker; Fable is the closest score but dearer than the stronger Opus.
+  expect(found.standIns.map(e => e.model)).toEqual(['opus', 'fable'])
+})
+
 test('stand-ins: the same model first, then close scores within the priority’s gap, on ticked plans with room', () => {
   const copilot = preset('copilot', { models: [{ id: 'claude-opus-5.6' }, { id: 'claude-haiku-5.5' }] })
   const agy = preset('antigravity', { models: [{ id: 'gemini-4-neon-high' }] })
