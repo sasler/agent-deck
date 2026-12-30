@@ -2815,6 +2815,8 @@ const syncLimits = async ($: $T, lim?: Limits) => {
   if (isChanged) await update($, limitStatesAtom, () => next)
   const standing = standingKeys(next)
   for (const key of memory) if (key.startsWith('told:') && !standing.has(key.split('|')[0]!)) memory.delete(key)
+  // Once every plan has room, the next low plan asks about pay per use again.
+  if (!standing.size) for (const key of memory) if (key.startsWith('paid:')) memory.delete(key)
   if (!delegation.isOn) {
     toastedLimits.clear()
     return
