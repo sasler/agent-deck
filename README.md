@@ -4,7 +4,7 @@ A Claude Code mod that puts every background agent in one live **Agents** pane: 
 
 ## What it shows
 
-At the top of the pane sit three controls on one row: the **♨** keep-warm slider, **⇄ Routing** and **⚙ Settings**. The slider takes the room the two buttons leave, and a wide pane labels it **♨ Keep warm**. Under them come the prompt cache, the usage limits, then the agent cards. **⚙ Settings** opens the settings in a pane of their own (see [Settings](#settings)), so the deck stays in view.
+At the top of the pane sit three controls on one row: the **♨** keep-warm slider, **⇄ Delegation** and **⚙ Settings**. The slider takes the room the two buttons leave, and a wide pane labels it **♨ Keep warm**. Under them come the prompt cache, the usage limits, then the agent cards. **⚙ Settings** opens the settings in a pane of their own (see [Settings](#settings)), so the deck stays in view.
 
 - **Usage limits.** Each provider's limits as a meter with a percentage and a reset countdown. Claude comes first, followed by the other providers in alphabetical order (Antigravity, Codex, Copilot) — in the expanded rows, the folded one-line summary and ⚙ Settings → **Usage meters**:
   - Claude's 5-hour and weekly windows, and every other limit your plan reports, such as a Team or Enterprise plan's spend limit or a weekly Opus limit;
@@ -40,8 +40,8 @@ Open the **Agent Deck** pane (`/agent-deck`, or the **Agents** button above the 
 A row of tabs at the top switches between the sections:
 
 - **Harnesses**: Codex and the other coding-agent CLIs, each on a card with its **On/Off** switch and **Edit** (Codex's **Edit** turns the built-in Codex on or off and picks which Codex CLI it starts). Each card names the product (for example **GitHub Copilot** or **Google Antigravity**), then the CLI with its installed version and the model (`copilot 1.0.125 · mai-code-2`). When a newer version is out, a line under it says so. For verified global npm installs (`npm i -g <package>@latest`) and presets whose CLI has its own updater (`copilot update`, `claude update`, `opencode upgrade`), the line reads `<version> is out` with an **Update** button. **Update** shows the exact command it will run on your computer, with **Confirm** and **Cancel**; nothing runs until you press **Confirm** (cards that share the same CLI or package share one update). The card then shows **Updating…**, and **Checking the version…** while it re-checks the installed CLI; once the newer version is there, a toast says so (`GitHub Copilot updated to 1.0.130`) and the line goes away. If the updater fails or the CLI still reports the old version, the card shows `Update failed:` and the reason, with **Retry** to run it again and **Dismiss** to hide it. Other installs, such as project-local `node_modules`, WinGet, Homebrew, standalone installers or custom CLIs outside global npm, show no button and keep the instructions instead (`0.2.0 is out — update it the way you installed it`). Antigravity and Cursor show their version only, since there is nowhere to look up their latest one. agent-deck checks the versions when you open the settings, at most every ten minutes; **Check versions** next to the heading checks again right away;
-- **Task routing**: who does each kind of work (see [Task routing](#task-routing-who-does-which-kind-of-task));
-- **Usage meters**: which providers' limits show, and the Antigravity view.
+- **Delegation**: which models Claude may give work to, and what matters more to you, cost or intelligence (see [Delegation](#delegation-claude-picks-the-agent));
+- **Usage meters**: which providers' limits show, the Antigravity view, and the [usage record](#the-usage-record).
 
 **Done** closes the settings pane, and so does Escape. Where a second pane can't open, the settings show in the deck itself until you press **Done**.
 
@@ -54,7 +54,7 @@ Under ⚙ Settings → **Harnesses** you can:
 - **Switch** each harness on or off.
 - **Pick a model** for each harness. The edit form asks the harness which models it can run as it opens and offers them in a **Model** dropdown: the CLI's default first, **Other…** last to type an id, and ↻ to ask again. When a harness reports more than 64 models (for example OpenCode through LiteLLM), the picker groups them by `/` provider prefixes — or alphabetical runs when ids don't share prefixes — and adds a **Search models** box that matches ids and names across all groups so every model is reachable. The currently selected model stays preselected along its group path. The list comes from:
   - Copilot: its ACP server (`copilot --acp --stdio`), which reports the models your account has, with their price category (low, medium or high);
-    it also offers **Auto** and **Copilot Fusion** Standard and Max. Fusion models (`hydrafusion`, `hydrafusion-max`) run directly as `--model <id>` without `--auto-tier`, and do not inherit a route's reasoning effort unless you pass one explicitly. Explicit Auto routing profiles (under Edit with model Auto) run as `--model auto --auto-tier <profile>`. If a model or profile is disabled for your plan, the card and report show the CLI's error along with a hint to pick another Copilot model;
+    it also offers **Auto** and **Copilot Fusion** Standard and Max. Fusion models (`hydrafusion`, `hydrafusion-max`) run directly as `--model <id>` without `--auto-tier`, and take a reasoning effort only when one is passed explicitly. Explicit Auto routing profiles (under Edit with model Auto) run as `--model auto --auto-tier <profile>`. If a model or profile is disabled for your plan, the card and report show the CLI's error along with a hint to pick another Copilot model;
   - OpenCode: `opencode models`;
   - Antigravity: `agy models`, which lists the Gemini, Claude and other models your plan has, one id per effort level (for example `gemini-4-neon-high`);
   - Claude Code: its aliases and current model ids;
@@ -116,7 +116,7 @@ Runs start without a shell, so nothing in a prompt is expanded or re-quoted. On 
 
 The arguments are a template. `{prompt}`, `{model}`, `{session}`, `{cwd}` and `{effort}` are filled in, and a flag whose value is empty is dropped along with its placeholder. For example, `--model {model}` disappears when no model is set. The edit form shows the exact command it will run.
 
-**Reasoning effort.** `agent_run` takes an `effort` for a harness whose CLI has a setting for it, and a route can set one (see Task routing). agent-deck puts the CLI's own flag in front of the prompt:
+**Reasoning effort.** `agent_run` takes an `effort` for a harness whose CLI has a setting for it, up to the highest effort you allow (see [Delegation](#delegation-claude-picks-the-agent)). agent-deck puts the CLI's own flag in front of the prompt:
 
 | CLI | Flag | Levels |
 | --- | --- | --- |
@@ -140,37 +140,47 @@ Gemini and Cursor have no effort setting, so they get no effort. A custom CLI ge
 
 > **Permissions.** The presets run the agents headless with their "allow all tools" flag (`--allow-all-tools`, `--yolo`, `--force`, `--dangerously-skip-permissions`). That lets a background agent edit files and run commands without asking. Narrow the flags in the edit form if you want less, for example Copilot's `--allow-tool` and `--deny-tool`, or Antigravity's `--mode accept-edits` (edits only) or `--mode plan` (read-only) in place of `--dangerously-skip-permissions`.
 
-## Task routing: who does which kind of task
+## Delegation: Claude picks the agent
 
-Pick an agent and model for each kind of task, and Claude hands that work to them. For example, implementation goes to Codex, code review to Copilot on Claude Opus, research to Antigravity on Gemini, and UI design to a Claude subagent.
+You choose which models Claude may use and what matters more to you, cost or intelligence. Claude then decides when to give work to another agent, and to which one. It is off until you switch it on, with **On/Off** under ⚙ Settings → **Delegation**, the **⇄ Delegation** button in the main view, or `/agent-deck delegation on`.
 
-Set it up under ⚙ Settings → **Task routing**. Each kind of task has a card: its name and what it covers, **Edit** and **Remove** buttons, and under them **Agent**, **Model** and **Effort** side by side. On a narrow pane the three wrap onto more lines.
+While it is on, Claude may start agents without asking you first, on any model you listed, up to the highest effort you set. What you say in chat always comes first, and small edits and quick questions stay in your conversation.
 
-- The cards start with **planning**, **implement**, **review**, **research**, **image** and **ui**. If you set up routing before a built-in task existed, **Add the built-in task: planning** under the cards puts it back in its place, first. Add your own at the bottom: type a name, for example `3D design and implementation`, and under it **When to use it**: what the task covers, for example `3D models, scenes and shaders`. Then press **Add**. Claude reads that description in the routing note to decide which work belongs to the task, so a task without one gives Claude only its name to go on. **Edit** on a card changes its name or description later, the built-in ones too; the agent, model, effort and fallbacks stay. **Remove** the ones you don't need.
-- For each task, pick the **Agent**: any harness, the built-in **Codex**, or a **Claude subagent**. Then pick its **Model**, or leave it at the agent's default:
-  - a harness offers the models its CLI reports, by name (for example `Gemini 4 Neon (High)`), with the model's id in a dim line under the field. For harnesses with more than 64 models, the card shows the same provider groups and **Search models** box as the harness edit form. agent-deck asks the CLI again when you pick the harness and when you open Settings (at most every ten minutes), and **↻** at the end of the Model field asks right away;
-  - Codex offers the models of the Codex CLI it starts;
-  - a Claude subagent offers Fable, Opus, Sonnet and Haiku, named with the version each runs.
+**Set it up** under ⚙ Settings → **Delegation**:
 
-  Where there is no list, type the model id.
-- Pick its **Effort** (Default, Low, Medium, High, Extra high, Max, as the agent takes them), or leave it at the default: a harness whose CLI has an effort flag (the table above), the built-in Codex (minimal to xhigh) or a Claude subagent (low to max, the Agent tool's effort). Where the agent has no effort setting, the card says **No effort setting** instead. Picking another agent clears the model and effort.
-- **Fallbacks when a usage limit is nearly up.** Under each task card, press **Add fallback** to list backup agents (with their own model and effort) in order, and pick **Switch to a fallback at** (**80%**, **90%** or **95%**) at the top of **Task routing**. When the primary agent's usage limit reaches that threshold (or the primary is switched off or missing), agent-deck switches the route to the first free fallback, shows a toast once, displays the active fallback in a dim line under the pane's top row, tells Claude in the routing note to use the fallback until the note changes, and runs `agent_run` with that `task` on the fallback. If no fallback is free, Claude is told to warn you before starting large work.
-- The **On/Off** button next to **Task routing**, or **⇄ Routing on/off** next to ⚙ Settings in the main view, switches routing on or off. `/agent-deck routing on`, `off` and `status` do the same from the prompt.
+- **Cost or intelligence.** A slider with five steps: 1 uses the cheapest model likely to get the work right, 5 the strongest one, with second opinions on decisions that are costly to get wrong.
+- **Highest effort.** Claude doesn't go above it unless you ask for more effort in chat. It starts at **High**, and each source can have its own under **Options**.
+- **Models Claude may use.** One card for each source: Claude subagents, Codex and every harness that is switched on. Add the models you want and remove the rest. A model that isn't listed runs only when you name it in chat: agent-deck stops the first start and asks Claude to check that you did. Open a model to add a note for Claude, enter your own coding score, or correct which rated model it is matched with.
+- **Rules.** Plain sentences, such as `Images always go to Codex`. They come before Claude's own choice.
+- **What Claude is told** shows the exact text Claude gets.
 
-When routing is on, Claude gets a short note with your picks along with your next message. The note says which agent, model and effort gets each kind of task (for example `agent_run with task "ui" (Antigravity, model claude-opus-5-6-high, effort high)`), tells Claude to use the `codex` tool rather than `codex exec` through a shell so Codex runs show in Agent Deck, and that Claude keeps quick questions and small edits itself. The note goes out again after a compaction or `/clear`, and again whenever you change a pick or a fallback switches on or off. When you switch routing off, Claude is told so with your next message. Claude starts a routed harness with `agent_run` and the task's name (`task: "review"`), and agent-deck fills in the harness, model and effort (including any active fallback). An explicit harness, model or effort that Claude passes still wins. `agent_run` reads your current picks each time it is called, so it follows them right after agent-deck reloads too.
+Claude gives a short reason for each agent it starts. It shows as **Why** on the open card.
 
-**Planning asks you, not itself.** When **planning** has an agent, the note also tells Claude how to run it:
+### Making your subscriptions last
 
-1. Claude briefs the planning agent to change no files and not to guess. The planner ends its report with the plan so far, then its open questions and recommendations, each with the options and its pick.
-2. When the report arrives, Claude asks you those questions in your session, one per decision, with the planner's pick first.
-3. Claude sends your answers back to the same planning agent, which keeps its context: the `codex` tool with `resume` and the report's thread id, `agent_run` with `resume` and its session id, or SendMessage to a Claude subagent.
-4. This repeats until the planner has no open questions. Then Claude shows you the final plan before any work on it starts.
+When a plan reaches the share you set (**80%**, **90%** or **95%** of a limit), Claude is told to use a similar model on another plan: the same model elsewhere first, then one that scores about as well or better, the cheaper first. The pane says which plan is low, and Claude goes back to it once there is room again. When Claude's own limit is low, Claude also gives more work to your other plans, so this conversation lasts longer.
 
-A task routed to an agent that is switched off or missing shows a warning on its card. If it has a free fallback, agent-deck uses the fallback; otherwise the run doesn't start, and Claude is told to ask you before using another agent.
+- **Pay per use.** Claude may choose a pay-per-use model you listed when it suits the work, but asks you before using one because a plan is low. If a source costs you nothing extra, set it to **Plan** under **Options**.
+- **Last check.** agent-deck looks at each start too. If Claude picks a plan it doesn't yet know is low, a plan that is used up, a pay-per-use model while a plan is low, or too high an effort, the start is refused once with the reason, and Claude can then go ahead. It is a firm reminder, not a lock. agent-deck never swaps the model by itself.
+- **What it can't see.** Readings can be ten minutes old. Pay-per-use models, Gemini CLI, Cursor and custom harnesses have no reading at all.
+
+### Scores and prices
+
+**Refresh** gets each model's overall score, coding score and price per million tokens from OpenRouter's public list. No key is needed, and nothing is fetched until you press it. The scores come from [Artificial Analysis](https://artificialanalysis.ai/) via [OpenRouter](https://openrouter.ai/). They were measured at the model's highest effort, so at the effort you use a model may do less well. **Not rated** means there is no score, not that the model is weak.
+
+With a free Artificial Analysis API key, **Refresh** also gets the overall score and the cost per task for each effort level they publish. The key is stored on your computer in Claude Code's plugin settings, as plain text like the API keys of your harnesses. It is sent only to Artificial Analysis and never shown again.
+
+Scores stay on your computer (`~/.claude/agent-deck/ratings.json`), and your own notes, scores and matches survive a refresh. Check Artificial Analysis's terms before you use its data for more than your own work.
+
+### The usage record
+
+agent-deck keeps a record of how your limits move against the work done: each run's plan, model, effort, kind of work, time, result and tokens, the main conversation's tokens, and each limit reading. A later version can use it to estimate how much of a limit a kind of work takes; for now it is only collected.
+
+It stays on your computer, in `~/.claude/agent-deck/usage/`, and holds no prompts, reports, titles, file names or keys. Files older than 12 months are deleted. Under ⚙ Settings → **Usage meters** you can switch it off or delete it. It is on by default, also while delegation is off.
 
 ## On your phone (Remote Control)
 
-When you attach to a session remotely from the Claude app or another client, agent-deck opens the **Agent Deck** pane for the newly attached client when that client draws plugin panes. On mobile, controls that the phone app does not draw (dropdowns, text inputs and the keep-warm slider) fall back to buttons (`−`, `+`, `Off` for keep-warm) and read-only summaries for task routing and settings.
+When you attach to a session remotely from the Claude app or another client, agent-deck opens the **Agent Deck** pane for the newly attached client when that client draws plugin panes. On mobile, controls that the phone app does not draw (dropdowns, text inputs and the keep-warm slider) fall back to buttons (`−`, `+`, `Off` for keep-warm) and read-only summaries. In **Delegation**, the five steps, the highest effort, On/Off, **Refresh** and removing a model work as buttons; typing a rule, a note, a score or a key needs the desktop app or the terminal.
 
 ## Install
 
@@ -212,7 +222,7 @@ Then restart Claude Code, or run `/reload-plugins`. At the prompt, `/plugin` →
 | Command | What it does |
 | --- | --- |
 | `/agent-deck` | Opens the Agents pane |
-| `/agent-deck routing [on \| off \| status]` | Switches task routing on or off, or lists who does each task |
+| `/agent-deck delegation [on \| off \| status \| 1-5]` | Switches delegation on or off, shows its state, or sets the step from 1 (lowest cost) to 5 (most intelligent) |
 | `/keepwarm [2h \| 90m \| off \| status]` | Keeps the prompt cache warm for a window (bare: 2h) |
 | `/cache [status \| guard refuse \| guard warn \| guard off]` | Shows the cache state and sets the cold-send guard |
 

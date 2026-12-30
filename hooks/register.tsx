@@ -1,21 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput, ToolSpec } from 'claude-code'
 
-import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessUpdateState, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, RouteFallback, RouteTarget, Routing, SettingsSection, TaskRoute, Tokens } from '../types'
+import type { Activity, AgentCard, AgyView, CacheState, CodexBin, CodexLimitSource, ForeignCodexRun, Harness, HarnessModel, HarnessParser, HarnessProvider, HarnessUpdateState, HarnessVersion, HarnessVersions, HarnessView, LimitWindow, Limits, MeterChoice, MeterProvider, SettingsSection, Tokens, Delegation, DelegationUi, Effort, LimitStates, Priority, Ratings, RatingsState, UsageRecordState } from '../types'
 import {
   AGENT_RESULT_SPEC,
   AGY_VIEWS,
-  DEFAULT_FALLBACK_AT,
-  FALLBACK_AT_OPTIONS,
   effortLabel,
-  effectiveRoutes,
-  fallbackReason,
-  harnessTaskNames,
   isByokHarness,
-  newFallbackId,
   normWatchPath,
   parseCodexShellCommand,
-  routeTargetName,
   shownWindows,
   CARD_MAX_BYTES,
   CARD_STALE_MS,
@@ -30,6 +23,7 @@ import {
   effortProblem,
   evaluatePruneFolder,
   fmtSpan,
+  MAX_SELECT_OPTIONS,
   isCodexFindFileName,
   isResetPast,
   isRunFolderName,
@@ -41,19 +35,13 @@ import {
   planRunPrune,
   readingAge,
   resetNote,
-  routeEffortChoices,
   routeModelOptionLabel,
-  routeModels,
   shouldRunPrune,
   shouldTakeCodexLimits,
   type PickerLevel,
   type PruneCodexFindCandidate,
   type PruneFolderCandidate,
-  type RoutedTask,
   CODEX_UPDATE_COMMAND,
-  DEFAULT_ROUTING,
-  DEFAULT_TASKS,
-  withDefaultTasks,
   DELIVERY_CLAIM_TTL_MS,
   deliveryClaim,
   deliveryRunKey,
@@ -61,7 +49,6 @@ import {
   readDeliveryMark,
   rememberDeliveredRun,
   reportRunKey,
-  loadRouting,
   loadSessionCards,
   loadSingleSessionCards,
   migrateLegacyCards,
@@ -71,16 +58,7 @@ import {
   reconcileCardsIndex,
   parseRunPid,
   planCardsSave,
-  resolveRun,
   restoreCard,
-  routeModelChoices,
-  routeProblem,
-  routedTasks,
-  routingContext,
-  routingNote,
-  taskHint,
-  cleanTaskHint,
-  taskSlug,
   PARSERS,
   PRESETS,
   PROVIDER_TYPES,
@@ -110,6 +88,10 @@ import {
   harnessTitle,
   harnessArgs,
   harnessCommand,
+  harnessEfforts,
+  isFusionModel,
+  CODEX_EFFORTS,
+  SUBAGENT_MODELS,
   fromPreset,
   harnessError,
   harnessFailure,
@@ -135,7 +117,61 @@ import {
   type CodexCandidate,
   type CodexFind,
   withFusion,
+  USAGE_KINDS,
+  cleanKind,
 } from './harness'
+import { claudeTokens, isOldUsageFile, isUsageFile, limitRecords, mergeUsage, reportedTokens, stepFigures, usageFileName, type LimitRecord, type UsageRecord, type UsageTokens } from './usage'
+import {
+  AA_URL,
+  DEFAULT_DELEGATION,
+  EFFORTS,
+  LOW_AT_OPTIONS,
+  MAX_MODELS,
+  OPENROUTER_URL,
+  PRIORITIES,
+  PRIORITY_NAMES,
+  WARN_MODELS,
+  allEntries,
+  argsEffort,
+  billingOf,
+  catalogue,
+  checkStart,
+  cleanReason,
+  delegationContext,
+  delegationNote,
+  effortLimit,
+  agyModelFor,
+  effortOfId,
+  isAgy,
+  effortToPass,
+  fmtPrice,
+  limitFor,
+  limitSignature,
+  limitedPlans,
+  limitsMessage,
+  loadDelegation,
+  loadRatings,
+  nextLimitStates,
+  paneLimitLines,
+  parseAa,
+  parseOpenRouter,
+  poolName,
+  ratingRows,
+  sourceEfforts,
+  sourcesOf,
+  spawnReason,
+  spawnKind,
+  poolOf,
+  hasScore,
+  standInsFor,
+  standingKeys,
+  toldKeys,
+  type Ctx,
+  type Entry,
+  type Sent,
+  type Source,
+  type StartRequest,
+} from './delegation'
 import {
   DEFAULT_WINDOW_MS,
   SLIDER_MIN_TRACK_COLS,
@@ -153,6 +189,7 @@ import {
   keepWarmHoursOf,
   parseDuration,
   pingEvery,
+  priorityLayout,
   priceOf,
   ttlFor,
   warmUsd,
@@ -179,12 +216,6 @@ const harnessesAtom = atom({ plugin: 'agent-deck', key: 'harnesses' } as const, 
 const viewAtom = atom({ plugin: 'agent-deck', key: 'harnessView' } as const, { mode: 'cards' } as HarnessView)
 const settingsSectionAtom = atom({ plugin: 'agent-deck', key: 'settingsSection' } as const, 'harnesses' as SettingsSection)
 const settingsInlineAtom = atom({ plugin: 'agent-deck', key: 'settingsInline' } as const, false)
-const taskDraftAtom = atom({ plugin: 'agent-deck', key: 'taskDraft' } as const, '')
-const taskHintDraftAtom = atom({ plugin: 'agent-deck', key: 'taskHintDraft' } as const, '')
-/** The task card open for editing (`task` empty when none), with its name and description as typed. */
-const NO_TASK_EDIT = { task: '', name: '', hint: '' }
-const taskEditAtom = atom({ plugin: 'agent-deck', key: 'taskEdit' } as const, NO_TASK_EDIT)
-const routeTypingAtom = atom({ plugin: 'agent-deck', key: 'routeTyping' } as const, [] as string[])
 const modelPickerAtom = atom({ plugin: 'agent-deck', key: 'modelPicker' } as const, {} as Record<string, { group?: string[]; filter?: string }>)
 const foundAtom = atom({ plugin: 'agent-deck', key: 'found' } as const, {} as Record<string, boolean>)
 /** Which optional providers have a reading: settings read this, not `limits`, whose every new reading would redraw them. */
@@ -199,7 +230,11 @@ export const harnessUpdatesAtom = atom(
 const DEFAULT_METERS: MeterChoice = { mode: 'all', selected: METER_PROVIDERS.map(m => m.id) }
 const AGY_ACCENT = '#3186FF'
 const metersAtom = atom({ plugin: 'agent-deck', key: 'meters' } as const, DEFAULT_METERS)
-const routingAtom = atom({ plugin: 'agent-deck', key: 'routing' } as const, DEFAULT_ROUTING)
+const delegationAtom = atom({ plugin: 'agent-deck', key: 'delegation' } as const, DEFAULT_DELEGATION)
+const ratingsAtom = atom({ plugin: 'agent-deck', key: 'ratings' } as const, { hasKey: false } as RatingsState)
+const limitStatesAtom = atom({ plugin: 'agent-deck', key: 'limitStates' } as const, {} as LimitStates)
+const delegationUiAtom = atom({ plugin: 'agent-deck', key: 'delegationUi' } as const, {} as DelegationUi)
+const usageRecordAtom = atom({ plugin: 'agent-deck', key: 'usageRecord' } as const, { isOn: true } as UsageRecordState)
 const deliveredRunsAtom = atom({ plugin: 'agent-deck', key: 'deliveredRuns' } as const, [] as string[])
 const foreignCodexAtom = atom({ plugin: 'agent-deck', key: 'foreignCodex' } as const, [] as ForeignCodexRun[])
 const COPILOT_ACCENT = '#8957E5'
@@ -215,7 +250,7 @@ const DONE_STEPS = 4
  * The top row's glyphs, one per control. Buttons take only text, so these are characters, with
  * U+FE0E asking for the plain text form rather than a color emoji where a font has both.
  */
-const ICON = { keepWarm: '\u2668\uFE0E', routing: '\u21C4', settings: '\u2699\uFE0E' } as const
+const ICON = { keepWarm: '\u2668\uFE0E', delegation: '\u21C4', settings: '\u2699\uFE0E' } as const
 /** Pane body columns from which the top row spells out "\u2668 Keep warm"; narrower, \u2668 alone. */
 const KEEP_WARM_WORDS_FROM = 64
 
@@ -420,6 +455,8 @@ const winPath = (p: string) => p.replace(/\//g, '\\')
 
 type RunMeta = {
   id: string
+  /** Started before a /clear; its report says so. */
+  isFromBeforeClear?: boolean
   title: string
   cwd: string
   sessionId: string
@@ -431,6 +468,10 @@ type RunMeta = {
   /** The Codex CLI the run started with. */
   codexPath?: string
   codexVersion?: string
+  /** Why Claude chose it, in one line. */
+  reason?: string
+  /** The kind of work, for the usage record. */
+  kind?: string
 }
 
 type Run = RunMeta & { dir: string; threadId?: string; isFinished: boolean; isDelivered?: boolean }
@@ -461,6 +502,8 @@ const CODEX_TOOL_SPEC: ToolSpec = {
       title: { type: 'string', description: 'A few words shown on the card.' },
       model: { type: 'string', description: 'Codex model override.' },
       effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+      reason: { type: 'string', description: 'Why Codex and this model, in one short line the person sees on the card.' },
+      kind: { type: 'string', description: `The kind of work: ${USAGE_KINDS.join(', ')}.` },
       sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
       cwd: { type: 'string', description: 'Working directory; defaults to the session cwd.' },
       resume: { type: 'string', description: 'Codex thread id to continue.' },
@@ -645,7 +688,8 @@ const setLimits = async ($: $T, fn: (l: Limits) => Limits) => {
   const resolved = next ?? (await read($, limits))
   $.ui.status(statusText(resolved))
   await syncLimitReadings($, resolved).catch(() => undefined)
-  await syncFallbacks($, resolved).catch(() => undefined)
+  await syncLimits($, resolved).catch(() => undefined)
+  await recordLimits($, resolved).catch(() => undefined)
 }
 
 const refreshClaudeLimits = async ($: $T) => {
@@ -911,6 +955,10 @@ export const applyWatchEvent = async ($: $T, ev: WatchEvent) => {
   const cutoff = restoredWatermark.get(card.id)
   if (cutoff !== undefined && ev.ts > cutoff) restoredWatermark.delete(card.id)
   applyToCard(card, ev, cutoff)
+  // A thread started outside agent-deck: one record per task, with the thread's counts so far.
+  if (ev.t === 'task' && ev.state !== 'running' && card.runId === undefined && (cutoff === undefined || ev.ts > cutoff)) {
+    await recordRun($, card, { runId: `${ev.f}:${ev.ts}`, status: ev.state, isCumulative: true }).catch(() => undefined)
+  }
   if (ev.t === 'tok' && ev.limits) await setCodexLimits($, ev.ts, ev.limits)
   if (ev.t === 'task' && ev.state === 'running' && (cutoff === undefined || ev.ts > cutoff)) startTicking($)
   schedule($)
@@ -1553,11 +1601,13 @@ const finishRun = async ($: $T, run: Run, outcome: RunOutcome) => {
     run.isDelivered = true
     return
   }
+  // A resumed thread's counts are the whole thread's.
+  if (card) await recordRun($, card, { runId: run.id, isResumed: !!run.resume, isCumulative: !!run.resume }).catch(() => undefined)
   const elapsed = fmtElapsed((card?.endedAt ?? (await $.clock.now())) - run.startedAt)
   const head =
     outcome.status === 'done'
-      ? `Background Codex run ${run.id} ("${run.title}") finished after ${elapsed}. Its report:`
-      : `Background Codex run ${run.id} ("${run.title}") failed after ${elapsed}: ${outcome.error ?? 'unknown error'}${outcome.report ? '\n\nIts last message:' : ''}`
+      ? `Background Codex run ${run.id} ("${run.title}")${sinceClear(run)} finished after ${elapsed}. Its report:`
+      : `Background Codex run ${run.id} ("${run.title}")${sinceClear(run)} failed after ${elapsed}: ${outcome.error ?? 'unknown error'}${outcome.report ? '\n\nIts last message:' : ''}`
   const text = `[agent-deck] ${head}\n\n${outcome.report}\n\n${footerOf(run, card)}`.trim()
   run.isDelivered = await deliverReport(
     $,
@@ -1622,6 +1672,8 @@ const loadRuns = async ($: $T, root: string) => {
         newCodexCard(cardId, run.title, run.startedAt, {
           runId: run.id,
           model: run.model ?? codexDefaults.model ?? 'codex',
+          ...(run.reason ? { reason: run.reason } : {}),
+          ...(run.kind ? { kind: run.kind } : {}),
           binary: codexBinaryLabel(run.codexPath, run.codexVersion),
         }),
       )
@@ -1646,6 +1698,8 @@ const AGENT_RESULT_TOOL = `mcp__${PLUGIN}__agent_result`
 
 type HarnessRunMeta = {
   id: string
+  /** Started before a /clear; its report says so. */
+  isFromBeforeClear?: boolean
   harness: string
   name: string
   color: string
@@ -1656,6 +1710,10 @@ type HarnessRunMeta = {
   startedAt: number
   model?: string
   effort?: string
+  reason?: string
+  kind?: string
+  /** Resumed an earlier conversation, whose tokens its counts may include. */
+  isResumed?: boolean
 }
 
 type HarnessRun = HarnessRunMeta & {
@@ -1711,6 +1769,8 @@ const newHarnessCard = (meta: HarnessRunMeta): AgentCard => ({
   title: meta.title,
   model: meta.model ?? meta.name,
   effort: meta.effort,
+  ...(meta.reason ? { reason: meta.reason } : {}),
+  ...(meta.kind ? { kind: meta.kind } : {}),
   status: 'running',
   startedAt: meta.startedAt,
   output: '',
@@ -2273,13 +2333,19 @@ const updateCodexViaNpm = async ($: $T): Promise<void> => {
   return executeCliUpdate($, targetKey, npmAction, cards)
 }
 
-const registerAgentTools = async ($: $T, routes?: readonly RoutedTask[]) => {
-  const effective = routes ?? (await currentEffectiveRoutes($).catch(() => routedTasks(routing, harnessList, codexOn)))
-  const configuredTasks = harnessTaskNames(routing, harnessList)
-  for (const spec of [agentRunSpec(harnessList.filter(h => h.isEnabled), effective, configuredTasks), AGENT_RESULT_SPEC]) {
-    await $.tool.register(spec).catch(err =>
-      $.ui.toast(`agent-deck: ${spec.name} tool not registered: ${String((err as Error)?.message ?? err)}`),
-    )
+/** The agent_run spec last registered: it is registered again only when harnesses or picks change it. */
+let agentSpecSig = ''
+
+const registerAgentTools = async ($: $T) => {
+  const spec = agentRunSpec(harnessList.filter(h => h.isEnabled), delegation.picks)
+  const sig = JSON.stringify(spec)
+  if (sig === agentSpecSig) return
+  agentSpecSig = sig
+  for (const s of [spec, AGENT_RESULT_SPEC]) {
+    await $.tool.register(s).catch(err => {
+      agentSpecSig = ''
+      $.ui.toast(`agent-deck: ${s.name} tool not registered: ${String((err as Error)?.message ?? err)}`)
+    })
   }
 }
 
@@ -2287,7 +2353,7 @@ async function saveHarnesses($: $T, list: Harness[]) {
   harnessList = list
   await $.store.set(KEY_HARNESSES, list)
   await update($, harnessesAtom, () => list)
-  await syncFallbacks($, undefined, { forceRegister: true })
+  await registerAgentTools($)
   void detectHarnesses($, list)
   void checkHarnessVersions($).catch(() => undefined)
   if (!!agyHarness() !== !!agyPoller) startAgyLimits($)
@@ -2372,17 +2438,21 @@ const finishHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard, code: n
   await deliverHarnessRun($, run, card)
 }
 
+/** What a report says of a run that was started before the conversation was cleared. */
+const sinceClear = (run: { isFromBeforeClear?: boolean }) => (run.isFromBeforeClear ? ', started before /clear,' : '')
+
 const deliverHarnessRun = async ($: $T, run: HarnessRun, card: AgentCard) => {
   if (run.sessionId !== sessionId) {
     run.isDelivered = true
     return
   }
+  await recordRun($, card, { runId: run.id, isResumed: run.isResumed, isCumulative: run.isResumed }).catch(() => undefined)
   const isOk = card.status === 'done'
   const elapsed = fmtElapsed((card.endedAt ?? (await $.clock.now())) - run.startedAt)
   const report = harnessReport(run, card)
   const head = isOk
-    ? `Background ${run.name} run ${run.id} ("${run.title}") finished after ${elapsed}. Its report:`
-    : `Background ${run.name} run ${run.id} ("${run.title}") failed after ${elapsed}: ${card.error ?? 'unknown error'}${report ? '\n\nIts last output:' : ''}`
+    ? `Background ${run.name} run ${run.id} ("${run.title}")${sinceClear(run)} finished after ${elapsed}. Its report:`
+    : `Background ${run.name} run ${run.id} ("${run.title}")${sinceClear(run)} failed after ${elapsed}: ${card.error ?? 'unknown error'}${report ? '\n\nIts last output:' : ''}`
   const text = `[agent-deck] ${head}\n\n${report}\n\n${harnessFooter(run, card)}`.trim()
   run.isDelivered = await deliverReport(
     $,
@@ -2659,6 +2729,9 @@ const launchHarnessRun = async ($: $T, h: Harness, input: AgentRunInput): Promis
     startedAt: await $.clock.now(),
     model,
     effort: input.effort,
+    ...(cleanReason(input.reason) ? { reason: cleanReason(input.reason) } : {}),
+    ...(cleanKind(input.kind) ? { kind: cleanKind(input.kind) } : {}),
+    ...(input.resume ? { isResumed: true } : {}),
   }
   const dir = `${root}/${id}`
   const command = harnessCommand(h, { ...input, session: input.resume, cwd, usageFile: `${dir}/usage.json` })
@@ -2707,84 +2780,249 @@ const queryModels = async ($: $T, q: ModelQuery, h: Harness): Promise<{ models: 
   }
 }
 
-type AgentRunInput = CopilotRunOptions & { harness: string; task?: string; prompt: string; title?: string; cwd?: string; resume?: string; effort?: string }
+type AgentRunInput = CopilotRunOptions & { harness: string; prompt: string; title?: string; cwd?: string; resume?: string; effort?: string; reason?: string; kind?: string }
 
-// ---------- task routing: who does which kind of task ----------
+// ---------- delegation: Claude starts agents by itself ----------
 
+const KEY_DELEGATION = 'delegation'
+/** The key of task routing, which delegation replaced: deleted at session start. */
 const KEY_ROUTING = 'routing'
-let routing: Routing = DEFAULT_ROUTING
-/** The routing note the main thread has now; cleared by a compaction or /clear, so it is sent again. */
-let routingSent: string | undefined
-/** Last seen fallback destination key per task, so switching to/from a fallback toasts once. */
-const lastFallbackState = new Map<string, string>()
-let lastRegisteredTasksSig = ''
+/** When ratings.json was last written, so other sessions read it again. */
+const KEY_RATINGS_AT = 'ratings-at'
+/** Artificial Analysis's API key. Never in an atom, a note, a file, argv or a log. */
+const KEY_RATINGS_KEY = 'ratings-key'
+const MAX_PAGES = 20
 
-const taskDestName = (r: RoutedTask): string =>
-  r.kind === 'codex' ? 'Codex' : r.kind === 'claude' ? 'Claude subagent' : r.name
+let delegation: Delegation = DEFAULT_DELEGATION
+let ratings: Ratings = {}
+let ratingsAt: unknown = null
+let limitStates: LimitStates = {}
+/** The note and the limits message the main thread has now; cleared by a compaction or /clear, so they are sent again. */
+let sent: Sent = {}
+/** What Claude was told or refused once. */
+const memory = new Set<string>()
+/** The limits last toasted, by plan. */
+const toastedLimits = new Map<string, string>()
 
-const currentEffectiveRoutes = async ($: $T, lim?: Limits): Promise<RoutedTask[]> => {
-  const curLim = lim ?? (await read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits))
-  const now = await $.clock.now().catch(() => 0)
-  return effectiveRoutes(routing, harnessList, codexOn, curLim, now)
-}
+const ctxOf = (): Ctx => ({
+  delegation,
+  harnesses: harnessList,
+  isCodexOn: codexOn,
+  codexModels: codexFound?.chosen?.models ?? [],
+  codexDefault: codexDefaults.model,
+  rows: ratingRows(ratings),
+})
 
-/** Tracks fallback transitions (toasting once per change) and re-registers agent_run when effective tasks change. */
-async function syncFallbacks($: $T, lim?: Limits, opts: { forceRegister?: boolean; silent?: boolean } = {}) {
-  const eff = await currentEffectiveRoutes($, lim)
-  const active = new Set<string>()
-  for (const r of eff) {
-    active.add(r.task)
-    const key = r.fallbackFrom ? `${r.kind === 'harness' ? r.harness : r.kind}|${r.model ?? ''}` : ''
-    const prev = lastFallbackState.get(r.task) ?? ''
-    if (key !== prev) {
-      if (key) lastFallbackState.set(r.task, key)
-      else lastFallbackState.delete(r.task)
-      if (!opts.silent) {
-        if (key && r.fallbackFrom) {
-          $.ui.toast(`agent-deck: ${r.task} switched to fallback ${taskDestName(r)} (${fallbackReason(r.fallbackFrom)}).`)
-        } else if (prev && !key) {
-          $.ui.toast(`agent-deck: ${r.task} returned to ${taskDestName(r)}.`)
-        }
-      }
-    }
+/** Works the plans' states out from the latest readings, and says once when one changes. */
+const syncLimits = async ($: $T, lim?: Limits) => {
+  const cur = lim ?? (await read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits))
+  const now = await $.clock.now()
+  const next = nextLimitStates(limitStates, cur, delegation.lowAt, now)
+  const shape = (states: LimitStates) => JSON.stringify(Object.entries(states).map(([k, s]) => [k, s.level, s.window.resetsAt]).sort())
+  const isChanged = shape(next) !== shape(limitStates)
+  limitStates = next
+  if (isChanged) await update($, limitStatesAtom, () => next)
+  const standing = standingKeys(next)
+  for (const key of memory) if (key.startsWith('told:') && !standing.has(key.split('|')[0]!)) memory.delete(key)
+  // Once every plan has room, the next low plan asks about pay per use again.
+  if (!standing.size) for (const key of memory) if (key.startsWith('paid:')) memory.delete(key)
+  if (!delegation.isOn) {
+    toastedLimits.clear()
+    return
   }
-  for (const task of [...lastFallbackState.keys()]) {
-    if (!active.has(task)) lastFallbackState.delete(task)
-  }
-  const sig = JSON.stringify({
-    tasks: harnessTaskNames(routing, harnessList),
-    eff: eff
-      .filter((r): r is Extract<RoutedTask, { kind: 'harness' }> => r.kind === 'harness')
-      .map(r => [r.task, r.harness, r.model ?? '', r.effort ?? '']),
+  const ctx = ctxOf()
+  const entries = catalogue(ctx).entries
+  const plans = limitedPlans(ctx, entries, next, now)
+  const lines = paneLimitLines(ctx, entries, next, now)
+  plans.forEach((p, i) => {
+    const key = `${p.pool}|${p.label}`
+    if (toastedLimits.get(key) === p.level) return
+    toastedLimits.set(key, p.level)
+    $.ui.toast(`agent-deck: ${lines[i]}`)
   })
-  if (opts.forceRegister || sig !== lastRegisteredTasksSig) {
-    lastRegisteredTasksSig = sig
-    await registerAgentTools($, eff)
+  for (const key of [...toastedLimits.keys()]) {
+    const [pool, label] = key.split('|')
+    if (plans.some(p => p.pool === pool && p.label === label)) continue
+    toastedLimits.delete(key)
+    $.ui.toast(`agent-deck: ${poolName(pool!, harnessList)}'s ${label} is no longer in the way.`)
   }
 }
 
-async function loadRoutingSetting($: $T) {
-  routing = loadRouting(await $.store.get(KEY_ROUTING))
-  await update($, routingAtom, () => routing)
+/** What Claude should have now: nothing while delegation is off. */
+const delegationWant = async ($: $T): Promise<{ want: Sent; told: string[] }> => {
+  if (!delegation.isOn) return { want: {}, told: [] }
+  await syncLimits($)
+  const ctx = ctxOf()
+  const entries = catalogue(ctx).entries
+  const now = await $.clock.now()
+  return {
+    want: { note: delegationNote(ctx, entries), limits: limitsMessage(ctx, entries, limitStates, now) },
+    told: toldKeys(limitedPlans(ctx, entries, limitStates, now)),
+  }
+}
+
+/** The checks at a start: the effort limit and the plan's limits. Nothing while delegation is off. */
+const gate = async ($: $T, req: StartRequest) => {
+  if (!delegation.isOn) return { deny: undefined, mention: undefined }
+  await syncLimits($)
+  const result = checkStart(req, ctxOf(), limitStates, await $.clock.now(), memory)
+  for (const key of result.forget) memory.delete(key)
+  for (const key of result.remember) memory.add(key)
+  return result
+}
+
+/** An Agent tool call under way: its effort, which only the call carries, and what its spawn's check found. */
+const agentCalls = new Map<string, { effort?: string; mention?: string }>()
+
+const ratingsFile = async ($: $T): Promise<string | undefined> => {
+  const home = await homeDir($)
+  return home ? `${home}/.claude/agent-deck/ratings.json` : undefined
+}
+
+const showRatings = async ($: $T, patch: Partial<RatingsState> = {}) => {
+  const hasKey = !!(await $.store.get(KEY_RATINGS_KEY).catch(() => undefined))
+  await update($, ratingsAtom, cur => ({
+    ...ratings,
+    hasKey,
+    ...(cur.errors ? { errors: cur.errors } : {}),
+    ...(cur.isRefreshing ? { isRefreshing: true } : {}),
+    ...patch,
+  }))
+}
+
+const loadRatingsFile = async ($: $T) => {
+  ratingsAt = await $.store.get(KEY_RATINGS_AT).catch(() => undefined)
+  const file = await ratingsFile($)
+  ratings = loadRatings(file ? await readText($, file) : undefined)
+  await showRatings($)
+}
+
+/** Writes the ratings, and tells other sessions to read them again. */
+const saveRatings = async ($: $T, next: Ratings) => {
+  const file = await ratingsFile($)
+  if (!file) throw new Error('no home directory (USERPROFILE/HOME) to keep the ratings in')
+  await $.fs.write(file, JSON.stringify(next))
+  ratings = next
+  ratingsAt = await $.clock.now()
+  await $.store.set(KEY_RATINGS_AT, ratingsAt)
+}
+
+const httpProblem = (status: number): string =>
+  status === 401 || status === 403
+    ? 'the key was refused'
+    : status === 429
+      ? 'the request limit is reached; try again later'
+      : status >= 300 && status < 400
+        ? 'it answered with a redirect, which is not followed with a key'
+        : `it answered ${status}`
+
+const fetchOpenRouter = async ($: $T): Promise<NonNullable<Ratings['openRouter']>> => {
+  const rows: NonNullable<Ratings['openRouter']>['rows'] = []
+  let url: string | undefined = OPENROUTER_URL
+  for (let page = 0; url && page < MAX_PAGES; page++) {
+    const r: { ok: boolean; status: number; text: string } = await $.http.fetch(url)
+    if (!r.ok) throw new Error(httpProblem(r.status))
+    const parsed = parseOpenRouter(r.text)
+    if ('error' in parsed) throw new Error(parsed.error)
+    rows.push(...parsed.rows)
+    url = parsed.next
+  }
+  if (!rows.some(r => r.int !== undefined || r.coding !== undefined)) throw new Error('unexpected answer: it has no scores')
+  return { at: await $.clock.now(), rows }
+}
+
+const fetchAa = async ($: $T, key: string): Promise<NonNullable<Ratings['aa']>> => {
+  const rows: NonNullable<Ratings['aa']>['rows'] = []
+  let hasMore = true
+  for (let page = 1; hasMore; page++) {
+    if (page > MAX_PAGES) throw new Error('unexpected answer: too many pages')
+    // The key goes to this one host: a redirect is not followed.
+    const r = await $.http.fetch(`${AA_URL}?page=${page}`, { headers: { 'x-api-key': key }, redirect: 'manual' })
+    if (!r.ok) throw new Error(httpProblem(r.status))
+    const parsed = parseAa(r.text)
+    if ('error' in parsed) throw new Error(parsed.error)
+    rows.push(...parsed.rows)
+    hasMore = parsed.hasMore
+  }
+  if (!rows.length) throw new Error('unexpected answer: it has no scores')
+  return { at: await $.clock.now(), rows }
+}
+
+let ratingsRefresh: Promise<void> | undefined
+let ratingsQueue: Promise<unknown> = Promise.resolve()
+
+/** Changes ratings.json from what it holds now, one change at a time. */
+const changeRatings = ($: $T, change: (current: Ratings) => Promise<Ratings | undefined>): Promise<void> => {
+  const run = ratingsQueue.then(async () => {
+    const file = await ratingsFile($)
+    // Another session may have written newer rows meanwhile.
+    const next = await change({ ...ratings, ...loadRatings(file ? await readText($, file) : undefined) })
+    if (next) await saveRatings($, next)
+  })
+  ratingsQueue = run.catch(() => undefined)
+  return run
+}
+
+/** Refresh: each source by itself, so one that fails keeps its old rows while the other updates. */
+const refreshRatings = ($: $T): Promise<void> => {
+  ratingsRefresh ??= (async () => {
+    await showRatings($, { isRefreshing: true, errors: undefined })
+    const stored = await $.store.get(KEY_RATINGS_KEY).catch(() => undefined)
+    const key = typeof stored === 'string' ? stored : ''
+    const errors: string[] = []
+    const failed = (source: string) => (err: unknown) => {
+      errors.push(`${source}: ${redactSecrets(String((err as Error)?.message ?? err), key ? [key] : undefined).slice(0, 200)}`)
+      return undefined
+    }
+    const [openRouter, aa] = await Promise.all([
+      fetchOpenRouter($).catch(failed('OpenRouter')),
+      key ? fetchAa($, key).catch(failed('Artificial Analysis')) : Promise.resolve(undefined),
+    ])
+    if (openRouter || aa) {
+      await changeRatings($, async current => {
+        const next = { ...current, ...(openRouter ? { openRouter } : {}), ...(aa ? { aa } : {}) }
+        // The key may have been removed while the figures were on their way: they go with it.
+        if (!(await $.store.get(KEY_RATINGS_KEY))) delete next.aa
+        return next
+      }).catch(failed('ratings.json'))
+    }
+    await showRatings($, { isRefreshing: false, errors: errors.length ? errors : undefined })
+  })().finally(() => {
+    ratingsRefresh = undefined
+  })
+  return ratingsRefresh
+}
+
+/** Saves or removes Artificial Analysis's key; removing it drops its figures too. */
+const setRatingsKey = async ($: $T, key: string) => {
+  if (key) await $.store.set(KEY_RATINGS_KEY, key)
+  else {
+    await $.store.delete(KEY_RATINGS_KEY)
+    await changeRatings($, async ({ aa, ...rest }) => (aa ? rest : undefined)).catch(() => undefined)
+  }
+  await update($, delegationUiAtom, ({ isReplacingKey: _k, ...rest }) => rest)
+  await showRatings($, { errors: undefined })
+}
+
+/** Takes the stored settings when they differ from this module's copy. */
+const takeDelegation = async ($: $T, stored: unknown): Promise<boolean> => {
+  const next = loadDelegation(stored)
+  if (JSON.stringify(next) === JSON.stringify(delegation)) return false
+  delegation = next
+  await update($, delegationAtom, () => next)
+  return true
 }
 
 /**
- * Reads task routing, the harnesses and the Codex switch again from the store, where every
- * change is written first. This module's own copies start at the defaults (routing off, no
- * harnesses) each time the mod loads, and session.start fills them only after a moment; a
- * tool call or prompt that comes in that moment, as it can right after a reload, would
- * otherwise be answered from the defaults while the pane, drawn from state that outlives
- * the reload, shows routing on.
+ * Reads the settings again from the store, where every change is written first. This module's own
+ * copies start at the defaults (delegation off, no harnesses) each time the mod loads, and
+ * session.start fills them only after a moment; a tool call or prompt that comes in that moment,
+ * as it can right after a reload, would otherwise be answered from the defaults while the pane,
+ * drawn from state that outlives the reload, shows delegation on.
  */
 async function syncSettings($: $T) {
-  const [r, hs, cx] = await Promise.all([$.store.get(KEY_ROUTING), $.store.get(KEY_HARNESSES), $.store.get(KEY_CODEX)])
-  let isChanged = false
-  const nextRouting = loadRouting(r)
-  if (JSON.stringify(nextRouting) !== JSON.stringify(routing)) {
-    routing = nextRouting
-    isChanged = true
-    await update($, routingAtom, () => nextRouting)
-  }
+  const [d, hs, cx, at] = await Promise.all([KEY_DELEGATION, KEY_HARNESSES, KEY_CODEX, KEY_RATINGS_AT].map(k => $.store.get(k)))
+  let isChanged = await takeDelegation($, d)
   const nextHarnesses = storedHarnesses(hs)
   if (nextHarnesses && JSON.stringify(nextHarnesses) !== JSON.stringify(harnessList)) {
     harnessList = nextHarnesses
@@ -2796,33 +3034,38 @@ async function syncSettings($: $T) {
     isChanged = true
     await update($, codexAtom, () => cx)
   }
+  if (at !== ratingsAt) await loadRatingsFile($)
   if (isChanged) await registerAgentTools($)
 }
 
-async function saveRouting($: $T, next: Routing) {
-  routing = next
-  await $.store.set(KEY_ROUTING, next)
-  await update($, routingAtom, () => next)
-  await syncFallbacks($, undefined, { forceRegister: true })
+let delegationQueue: Promise<unknown> = Promise.resolve()
+
+/** Changes the stored settings, starting from what the store holds now, one change at a time. */
+function changeDelegation($: $T, change: (d: Delegation) => Delegation): Promise<void> {
+  const run = delegationQueue.then(async () => {
+    delegation = loadDelegation(change(loadDelegation(await $.store.get(KEY_DELEGATION))))
+    await $.store.set(KEY_DELEGATION, delegation)
+    await update($, delegationAtom, () => delegation)
+    await syncLimits($)
+    await registerAgentTools($)
+  })
+  delegationQueue = run.catch(() => undefined)
+  return run
 }
 
-/** When each harness's models were last asked for from the routing table. */
+/** When each harness's models were last asked for from the delegation settings. */
 const modelsAskedAt = new Map<string, number>()
 const MODELS_TTL_MS = 10 * 60_000
 
 /**
- * Asks the routed harnesses (or one, `only`) for their current models and saves them, so the
- * routing table offers what the CLI has now, not the list saved when its form was last opened.
- * A built-in Codex route asks the Codex finder. `force` skips the ten-minute wait.
+ * Asks the enabled harnesses (or one, `only`) for their current models and saves them, so settings
+ * and the note offer what the CLI has now, not the list saved when its form was last opened.
+ * Codex's come from the Codex finder. `force` skips the ten-minute wait.
  */
-async function refreshRoutedModels($: $T, opts: { only?: string; force?: boolean } = {}) {
+async function refreshSourceModels($: $T, opts: { only?: string; force?: boolean } = {}) {
   const now = await $.clock.now()
-  const targets = new Set(
-    opts.only
-      ? [opts.only]
-      : routing.routes.flatMap(r => [r.target, ...(r.fallbacks ?? []).map(f => f.target)]).filter(Boolean),
-  )
-  if (targets.has('codex') && codexOn) void findCodex($, { force: opts.force }).catch(() => undefined)
+  const targets = opts.only ? [opts.only] : ['codex', ...harnessList.filter(h => h.isEnabled).map(h => h.id)]
+  if (targets.includes('codex') && codexOn) void findCodex($, { force: opts.force }).catch(() => undefined)
   for (const id of targets) {
     const h = harnessList.find(x => x.id === id)
     if (!h) continue
@@ -2831,12 +3074,194 @@ async function refreshRoutedModels($: $T, opts: { only?: string; force?: boolean
     if (!how || !('query' in how)) continue
     modelsAskedAt.set(id, now)
     const r = await queryModels($, how.query, h)
-    if ('models' in r) await saveHarnesses($, harnessList.map(x => (x.id === id ? { ...x, models: r.models } : x)))
+    if (!('models' in r)) continue
+    // The query took a while: start from what the store holds now, so another session's edits stay.
+    const latest = storedHarnesses(await $.store.get(KEY_HARNESSES)) ?? harnessList
+    if (latest.some(x => x.id === id)) await saveHarnesses($, latest.map(x => (x.id === id ? { ...x, models: r.models } : x)))
   }
 }
 
-/** The note the main thread should have now, accounting for current usage limits and fallbacks. */
-const currentRoutingNote = async ($: $T) => routingNote(await currentEffectiveRoutes($))
+// ---------- the usage record: what ran and how far the limits moved, kept on this computer ----------
+
+const KEY_USAGE = 'usage-record'
+const USAGE_BATCH_MS = 30_000
+const USAGE_QUEUE_MAX = 1000
+
+/** A run's record is made when it is written, so that counts arriving after its end are in it. */
+type QueuedUsage = UsageRecord | (() => UsageRecord)
+
+let isUsageOn = true
+let usageQueue: QueuedUsage[] = []
+let usageTimer: { cancel: () => void } | undefined
+let usageWrite: Promise<unknown> = Promise.resolve()
+/** The last limit record per window. */
+const lastLimitRecords = new Map<string, LimitRecord>()
+/** Subagents that have a run record, so that a later turn of one is marked as resumed. */
+const recordedAgents = new Set<string>()
+/** Runs already queued: an undelivered run is looked at on every poll. */
+const recordedRuns = new Set<string>()
+/** The effort of the main conversation's last request. */
+let mainEffort: string | undefined
+
+const usageDir = async ($: $T): Promise<string | undefined> => {
+  const home = await homeDir($)
+  return home ? `${home}/.claude/agent-deck/usage` : undefined
+}
+
+/** Writes what is queued. A write that fails is tried again with the next batch. */
+const flushUsage = ($: $T): Promise<unknown> => {
+  usageTimer?.cancel()
+  usageTimer = undefined
+  usageWrite = usageWrite.then(async () => {
+    const batch = usageQueue.splice(0)
+    if (!batch.length) return
+    let unwritten: QueuedUsage[] = batch
+    try {
+      if ((await $.store.get(KEY_USAGE)) === false) return
+      const dir = await usageDir($)
+      if (!dir) return
+      const sid = sessionId || (await $.session.id())
+      const files = new Map<string, UsageRecord[]>()
+      for (const queued of batch) {
+        const record = typeof queued === 'function' ? queued() : queued
+        const file = `${dir}/${usageFileName(record.at, sid)}`
+        files.set(file, [...(files.get(file) ?? []), record])
+      }
+      unwritten = [...files.values()].flat()
+      for (const [file, records] of files) {
+        // A file that is there but can't be read is left alone rather than written over.
+        const existing = (await $.fs.exists(file)) ? await $.fs.read(file) : ''
+        if (typeof existing !== 'string') throw new Error('unreadable')
+        const text = mergeUsage(existing, records)
+        if (text !== undefined) await $.fs.write(file, text)
+        unwritten = unwritten.filter(r => !records.includes(r as UsageRecord))
+      }
+    } catch {
+      usageQueue = [...unwritten, ...usageQueue].slice(-USAGE_QUEUE_MAX)
+    }
+  })
+  return usageWrite
+}
+
+const queueUsage = ($: $T, records: QueuedUsage[]) => {
+  if (!isUsageOn || !records.length) return
+  usageQueue = [...usageQueue, ...records].slice(-USAGE_QUEUE_MAX)
+  usageTimer ??= $.clock.after(USAGE_BATCH_MS, () => void flushUsage($))
+}
+
+/** A card's model id; a card whose CLI named none shows the CLI's own name instead. */
+const usageModel = (card: AgentCard): string | undefined =>
+  !card.model || card.model === card.providerName || card.model === 'codex' ? undefined : card.model
+
+/** The account a card's run draws on. */
+const usagePool = (card: AgentCard): string =>
+  card.provider === 'harness' ? poolOf(card.harness ?? '', usageModel(card), harnessList) : card.provider
+
+const usageSource = (card: AgentCard): string => (card.provider === 'harness' ? (card.harness ?? 'harness') : card.provider)
+
+/** A card for an agent that has none (one agent-deck never saw start), for its record alone. */
+const agentOnly = (id: string, model: string, at: number): AgentCard => ({ id, provider: 'claude', title: '', model, status: 'done', startedAt: at, output: '', isThinking: false, activity: [], tokens: emptyTokens() })
+
+/** One record for a run that ended. `runId` lets a reader drop a run two sessions saw. */
+const recordRun = async (
+  $: $T,
+  card: AgentCard,
+  run: { runId: string; status?: string; tokens?: UsageTokens | null; startedAt?: number; endedAt?: number; isResumed?: boolean; isCumulative?: boolean; hasNoSteps?: boolean },
+) => {
+  if (!isUsageOn || recordedRuns.has(run.runId)) return
+  recordedRuns.add(run.runId)
+  const at = await $.clock.now()
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  queueUsage($, [() => {
+    const now = cards.get(card.id) ?? card
+    // null: none reported, and the card's own counts are another turn's too.
+    const tokens = run.tokens === null ? undefined : (run.tokens ?? reportedTokens(now.tokens))
+    const kind = cleanKind(now.kind)
+    return {
+      v: 1,
+      at,
+      type: 'run',
+      runId: run.runId,
+      sessionId: sid,
+      pool: usagePool(now),
+      source: usageSource(now),
+      ...(usageModel(now) ? { model: usageModel(now) } : {}),
+      ...(now.effort ? { effort: now.effort } : {}),
+      ...(kind ? { kind } : {}),
+      startedAt: run.startedAt ?? now.startedAt,
+      endedAt: run.endedAt ?? now.endedAt ?? at,
+      status: run.status ?? now.status,
+      ...(tokens ? { tokens } : {}),
+      ...(run.isResumed ? { resumed: true } : {}),
+      ...(run.isCumulative ? { cumulative: true } : {}),
+      ...(run.hasNoSteps ? {} : stepFigures(now.counts)),
+    }
+  }])
+}
+
+/** Limit records for a reading, and how far each running agent of a pool that moved has got. */
+const recordLimits = async ($: $T, lim: Limits) => {
+  if (!isUsageOn) return
+  const at = await $.clock.now()
+  const { records, moved } = limitRecords(lim, lastLimitRecords, at)
+  if (!records.length) return
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  const progress = [...cards.values()].flatMap((card): UsageRecord[] => {
+    if (card.status !== 'running' || card.provider === 'strata' || !moved.has(usagePool(card))) return []
+    const tokens = reportedTokens(card.tokens)
+    if (!tokens) return []
+    const runId = card.runId ?? (card.provider === 'harness' ? card.id.replace(/^harness-/, '') : card.id)
+    return [{ v: 1, at, type: 'progress', runId, sessionId: sid, pool: usagePool(card), source: usageSource(card), ...(usageModel(card) ? { model: usageModel(card) } : {}), tokens }]
+  })
+  queueUsage($, [...records, ...progress])
+}
+
+/** The main conversation's use of the Claude plan: a turn, or a keep-warm ping. */
+const recordMain = async ($: $T, model: string, effort: string | undefined, tokens: UsageTokens, isPing = false) => {
+  if (!isUsageOn) return
+  const at = await $.clock.now()
+  const sid = sessionId || (await $.session.id().catch(() => ''))
+  queueUsage($, [{ v: 1, at, type: 'main', sessionId: sid, pool: 'claude', model, ...(effort ? { effort } : {}), tokens, ...(isPing ? { ping: true } : {}) }])
+}
+
+const showUsageRecord = async ($: $T, patch: Partial<UsageRecordState> = {}) => {
+  const dir = await usageDir($)
+  await update($, usageRecordAtom, () => ({ isOn: isUsageOn, ...(dir ? { dir } : {}), ...patch }))
+}
+
+/** At session start: the switch, and files older than 12 months go. */
+const startUsageRecord = async ($: $T) => {
+  isUsageOn = (await $.store.get(KEY_USAGE)) !== false
+  await showUsageRecord($)
+  const dir = await usageDir($)
+  if (!dir) return
+  const now = await $.clock.now()
+  for (const entry of await $.fs.list(dir).catch(() => [])) {
+    if (isOldUsageFile(entry.name, now)) await $.fs.remove(`${dir}/${entry.name}`).catch(() => undefined)
+  }
+}
+
+const setUsageRecord = async ($: $T, isOn: boolean) => {
+  await $.store.set(KEY_USAGE, isOn)
+  isUsageOn = isOn
+  if (!isOn) usageQueue = []
+  await showUsageRecord($)
+}
+
+const deleteUsageRecord = async ($: $T) => {
+  usageQueue = []
+  lastLimitRecords.clear()
+  let failed = 0
+  usageWrite = usageWrite.then(async () => {
+    const dir = await usageDir($)
+    if (!dir) return
+    for (const entry of await $.fs.list(dir).catch(() => [])) {
+      if (isUsageFile(entry.name)) await $.fs.remove(`${dir}/${entry.name}`).catch(() => failed++)
+    }
+  })
+  await usageWrite
+  await showUsageRecord($, failed ? { error: `${failed} file(s) could not be deleted.` } : {})
+}
 
 // ---------- Copilot's AI credits, and which meters show ----------
 
@@ -2860,9 +3285,35 @@ const refreshCopilotLimits = async ($: $T): Promise<boolean> => {
   return true
 }
 
+const COPILOT_EVERY_MS = 5 * 60_000
+const COPILOT_SLOWEST_MS = 60 * 60_000
+/** Failed readings in a row after which a Copilot that never answered is left to Refresh. */
+const COPILOT_GIVE_UP = 8
+let copilotFails = 0
+let hasReadCopilot = false
+let isStartingCopilot = false
+
+/** The next reading: every five minutes, slower while it fails, so no gh or no Copilot costs little. */
+const scheduleCopilot = ($: $T, isRead: boolean) => {
+  copilotPoller?.cancel()
+  copilotPoller = undefined
+  // A reading can come back after the session ended.
+  if (isSessionOver) return
+  copilotFails = isRead ? 0 : copilotFails + 1
+  hasReadCopilot ||= isRead
+  if (!hasReadCopilot && copilotFails >= COPILOT_GIVE_UP) return
+  const wait = Math.min(COPILOT_SLOWEST_MS, COPILOT_EVERY_MS * 2 ** copilotFails)
+  copilotPoller = $.clock.after(wait, async () => scheduleCopilot($, await refreshCopilotLimits($).catch(() => false)))
+}
+
 const startCopilotLimits = async ($: $T) => {
-  if (copilotPoller || !(await refreshCopilotLimits($))) return
-  copilotPoller = $.clock.every(5 * 60_000, () => void refreshCopilotLimits($))
+  if (copilotPoller || isStartingCopilot) return
+  isStartingCopilot = true
+  try {
+    scheduleCopilot($, await refreshCopilotLimits($).catch(() => false))
+  } finally {
+    isStartingCopilot = false
+  }
 }
 
 // ---------- Antigravity's limits: what `agy usage` reports (bin/agy-quota.mjs) ----------
@@ -2987,7 +3438,7 @@ const refreshAllLimits = async ($: $T) => {
       [
         refreshClaudeLimits($),
         refreshCopilotLimits($).then(isRead => {
-          if (isRead && !copilotPoller) copilotPoller = $.clock.every(5 * 60_000, () => void refreshCopilotLimits($))
+          if (isRead) scheduleCopilot($, true)
         }),
         refreshAgyLimits($),
         refreshCodexLimits($),
@@ -3097,7 +3548,6 @@ async function setCodexEnabled($: $T, on: boolean) {
   codexOn = on
   await $.store.set(KEY_CODEX, on)
   await update($, codexAtom, () => on)
-  await syncFallbacks($, undefined, { forceRegister: true })
   if (on) {
     await registerCodexTools($)
     await startCodexWatcher($)
@@ -3425,6 +3875,7 @@ async function ping($: $T): Promise<void> {
   }
   const u = reply.usage
   const p = priceOf(s.model)
+  await recordMain($, s.model ?? 'unknown', undefined, claudeTokens(u), true).catch(() => undefined)
   // A warm ping reads the prefix and writes only its own message.
   const isWarm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < 0.1 * u.cache_read_input_tokens
   const usd = p
@@ -3594,12 +4045,19 @@ async function cacheAfterTurn($: $T, e: { usage?: TurnUsage | null; isAborted?: 
   await arm($)
 }
 
+/** A compaction or /clear: Claude no longer has the note, nor what it was told. */
+const forgetSent = () => {
+  sent = {}
+  for (const key of memory) if (key.startsWith('told:')) memory.delete(key)
+}
+
 const registerCache = (on: On) => {
   // /clear, a resume or a fork: the resume fields say how old the cache is.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
+    await followSession($, e.source).catch(() => undefined)
     gen++
-    if (e.source === 'clear' || e.source === 'compact') routingSent = undefined
+    if (e.source === 'clear' || e.source === 'compact') forgetSent()
     if (e.source === 'clear') {
       const keepGuard = s.guard
       disarm()
@@ -3609,6 +4067,13 @@ const registerCache = (on: On) => {
       return r
     }
     if (e.source === 'resume' || e.source === 'fork') {
+      const sid = await $.session.id()
+      if (s.sid && s.sid !== sid) {
+        disarm()
+        const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
+        const deadline = typeof saved === 'number' && saved > (await $.clock.now()) ? saved : 0
+        s = { ...freshCache(sid), guard: s.guard, ttlMs: s.ttlMs, deadline }
+      }
       if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
       if (typeof e.seconds_since_last_response === 'number') s.lastRequestAt = (await $.clock.now()) - e.seconds_since_last_response * 1000
       if (typeof e.model === 'string') s.model = e.model
@@ -3671,19 +4136,26 @@ const registerCache = (on: On) => {
   })
 
   // The guard: only the first character of the prompt is read, for a slash.
-  // A prompt that goes through also carries the task-routing note when the model doesn't have it yet.
+  // A prompt that goes through also carries the delegation note and limits when the model doesn't have them yet.
   on('prompt.submit', async ($, e, next) => {
+    // Should the new conversation's start go unheard, the first prompt takes the new id up.
+    if (leftBy) await followSession($, leftBy).catch(() => undefined)
     const reportKey = e.origin.kind === 'plugin' ? reportRunKey(e.text) : undefined
     if (reportKey && (await isRunDelivered($, reportKey))) {
       return { drop: 'agent-deck: report already delivered' }
     }
     await syncSettings($).catch(() => undefined)
-    const want = await currentRoutingNote($)
-    const extra = routingContext(want, routingSent)
+    const { want, told } = await delegationWant($).catch(() => ({ want: sent, told: [] as string[] }))
+    const extra = delegationContext(want, sent)
     const pass = async () => {
-      const r = extra ? await next({ ...e, context: [...(e.context ?? []), extra] }) : await next(e)
+      const r = extra.add.length ? await next({ ...e, context: [...(e.context ?? []), ...extra.add] }) : await next(e)
       if (!r.drop) {
-        if (extra) routingSent = want
+        // A slash command may be answered without Claude reading what went with it, and nothing says which.
+        // So what it carried is not counted as told: it goes again with the next typed prompt.
+        if (!e.command) {
+          sent = extra.sent
+          for (const key of told) memory.add(key)
+        }
         if (e.origin.kind === 'plugin') {
           if (reportKey) await markRunDelivered($, reportKey)
           for (const [dir, d] of deliveries) {
@@ -3730,7 +4202,7 @@ const registerCache = (on: On) => {
   on('session.compact', async ($, e, next) => {
     const r = await next(e)
     if (!e.agentId) {
-      routingSent = undefined
+      forgetSent()
       markReset()
       s.ctx = 0
       await arm($)
@@ -3739,33 +4211,120 @@ const registerCache = (on: On) => {
   })
 }
 
-/** `/agent-deck routing on|off|status`. */
-async function routingCommand($: $T, word: string | undefined): Promise<string> {
-  if (word === 'on' || word === 'off') await saveRouting($, { ...routing, isOn: word === 'on' })
-  else if (word && word !== 'status') return '/agent-deck routing takes on, off or status.'
-  const lim = await read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits)
-  const now = await $.clock.now().catch(() => 0)
-  const routes = effectiveRoutes({ ...routing, isOn: true }, harnessList, codexOn, lim, now)
-  const byTask = new Map(routes.map(r => [r.task, r]))
-  const lines = routing.routes.map(r => {
-    const problem = routeProblem(r, harnessList, codexOn)
-    const eff = byTask.get(r.task)
-    const to = !r.target ? 'not set' : r.target === 'codex' ? 'Codex (built in)' : r.target === 'claude' ? 'Claude subagent' : (harnessList.find(h => h.id === r.target)?.name ?? r.target)
-    const fbNote = eff?.fallbackFrom
-      ? ` → fallback: ${taskDestName(eff)}${eff.model ? ` · ${eff.model}` : ''} (${fallbackReason(eff.fallbackFrom)})`
-      : eff?.nearLimit
-        ? ` (${eff.nearLimit.name} at ${Math.round(eff.nearLimit.percent)}%, no fallback free)`
-        : problem
-          ? ` (can't run: ${problem})`
-          : ''
-    return `  ${r.task}: ${to}${r.model ? ` · ${r.model}` : ''}${r.effort ? ` · effort ${r.effort}` : ''}${fbNote}`
+/** Fills the pane's cards for this session: from the live atom after a reload, else from the store. */
+const restoreCards = async ($: $T, isSameProcess: boolean, legacyCards?: unknown) => {
+  const now = await $.clock.now()
+  const fromAtom = isSameProcess ? await read($, agents) : []
+  cards.clear()
+  threadToCard.clear()
+  restoredWatermark.clear()
+  const perSessionRaw = isSameProcess ? undefined : await $.store.get(cardsKey(sessionId)).catch(() => undefined)
+  const initial = isSameProcess
+    ? fromAtom
+    : perSessionRaw !== undefined
+      ? loadSingleSessionCards(perSessionRaw, MAX_OUTPUT)
+      : loadSessionCards(legacyCards, sessionId, MAX_OUTPUT)
+  for (const raw of initial) {
+    // On a hot reload (cards came from $.state), running Claude subagents are still alive;
+    // on a fresh start (loaded from $.store), they aren't. Stale external Codex cards still stop.
+    const c = restoreCard(raw, now, STALE_MS, isSameProcess)
+    cards.set(c.id, c)
+    if (c.threadId) threadToCard.set(c.threadId, c.id)
+    // Keep a timestamp watermark only for restored Codex cards that had no saved byte offset.
+    if (c.provider === 'codex' && c.rolloutOffset === undefined && c.lastEventAt !== undefined) {
+      restoredWatermark.set(c.id, c.lastEventAt)
+    }
+  }
+}
+
+/**
+ * /clear and resume end a session while the process goes on under another id, and no session.start
+ * follows. session.end notes why; this takes the new id up and carries on, or loads the resumed one.
+ */
+let leftBy: 'clear' | 'resume' | undefined
+let following: Promise<void> | undefined
+
+const followSession = ($: $T, source: string): Promise<void> => {
+  following ??= (async () => {
+    if (!sessionId) return
+    const sid = await $.session.id()
+    const isResume = source === 'resume' || leftBy === 'resume'
+    if (sid === sessionId && !leftBy) return
+    leftBy = undefined
+    const from = sessionId
+    const oldControl = await watchControlPath($)
+    sessionId = sid
+    stopWatcher()
+    lastLimitRecords.clear()
+    memory.clear()
+    sent = {}
+    if (isResume) {
+      // Another conversation: its own cards and runs.
+      await restoreCards($, false)
+      const root = await runsRoot($)
+      if (root) await loadRuns($, root)
+      await loadHarnessRuns($)
+      await update($, foreignCodexAtom, () => [])
+    } else if (from !== sid) {
+      await carryRuns($, from, sid)
+      const control = await watchControlPath($)
+      const claims = oldControl ? await readText($, oldControl) : undefined
+      if (control && claims && !(await $.fs.exists(control))) await $.fs.write(control, claims).catch(() => undefined)
+    }
+    await persist($, true)
+    if (anyRunning()) startTicking($)
+    if (codexOn) await startCodexWatcher($)
+    // What the pane reads is written again, and the limits are read at once.
+    await update($, delegationAtom, () => delegation)
+    await update($, limitStatesAtom, () => limitStates)
+    await loadMeters($).catch(() => undefined)
+    await loadRatingsFile($).catch(() => undefined)
+    await showUsageRecord($).catch(() => undefined)
+    void refreshClaudeLimits($)
+    void startCopilotLimits($)
+    startAgyLimits($)
+    startCodexLimits($)
+  })().finally(() => {
+    following = undefined
   })
-  const head = routing.isOn
-    ? routes.length
-      ? `Task routing is on (fallbacks at ${routing.fallbackAt ?? DEFAULT_FALLBACK_AT}%). Claude hears these picks with your next message:`
-      : 'Task routing is on, but no task has an agent yet. Set them under ⚙ Settings → Task routing.'
-    : 'Task routing is off. Claude places work as usual.'
-  return [head, ...lines].join('\n')
+  return following
+}
+
+/** Runs still to report when /clear came report to the conversation that follows it, and say so. */
+const carryRuns = async ($: $T, from: string, to: string) => {
+  for (const run of [...runs.values(), ...hruns.values()]) {
+    if (run.sessionId !== from || run.isDelivered) continue
+    run.sessionId = to
+    run.isFromBeforeClear = true
+    const file = `${run.dir}/meta.json`
+    const raw = await readText($, file)
+    if (!raw) continue
+    await $.fs.write(file, JSON.stringify({ ...JSON.parse(raw), sessionId: to, isFromBeforeClear: true })).catch(() => undefined)
+  }
+}
+
+/** `/agent-deck delegation [on | off | status | 1-5]`. */
+async function delegationCommand($: $T, word: string | undefined): Promise<string> {
+  await syncSettings($).catch(() => undefined)
+  if (word === 'on' || word === 'off') await changeDelegation($, d => ({ ...d, isOn: word === 'on' }))
+  else if (word && /^[1-5]$/.test(word)) await changeDelegation($, d => ({ ...d, priority: Number(word) as Priority }))
+  else if (word && word !== 'status') return '/agent-deck delegation takes on, off, status or a priority from 1 to 5.'
+  await syncLimits($).catch(() => undefined)
+  const ctx = ctxOf()
+  const { entries, missing, left } = catalogue(ctx)
+  const head = `Delegation is ${delegation.isOn ? 'on' : 'off'}. Priority ${delegation.priority} (${PRIORITY_NAMES[delegation.priority].toLowerCase()}), work moves to another plan at ${delegation.lowAt}%, highest effort ${delegation.maxEffort}.`
+  const when = delegation.isOn ? ' Claude hears changes with your next message.' : ''
+  const models = sourcesOf(ctx).map(s => {
+    const mine = entries.filter(e => e.source === s.id)
+    return `  ${s.title}: ${mine.length ? mine.map(e => e.allIds.join(', ') || 'default model').join(', ') : 'only when you name one'}`
+  })
+  return [
+    head + when,
+    ...models,
+    ...paneLimitLines(ctx, entries, limitStates, await $.clock.now()),
+    ...(missing.length ? [`No longer listed by their CLI: ${missing.map(m => `${m.model} (${m.source})`).join(', ')}.`] : []),
+    ...(left.length ? [`Left out of the note (${MAX_MODELS} models at most): ${left.map(e => e.model).join(', ')}.`] : []),
+  ].join('\n')
 }
 
 // ---------- the module ----------
@@ -3783,7 +4342,7 @@ const openSettings = async ($: $T) => {
   // An open that waits undrawn would pop up later on its own: settings draw in the main pane now instead.
   if (!isPlaced) await $.ui.close({ id: SETTINGS_PANE }).catch(() => undefined)
   await update($, settingsInlineAtom, () => !isPlaced)
-  void refreshRoutedModels($)
+  if ((await read($, settingsSectionAtom)) === 'delegation') void refreshSourceModels($).catch(() => undefined)
   void checkHarnessVersions($).catch(() => undefined)
   void findCodex($).catch(() => undefined)
 }
@@ -3817,7 +4376,7 @@ const meterReadings = (list: readonly AgentCard[], hs: readonly Harness[], lim: 
 
 const SETTINGS_TABS: readonly { value: SettingsSection; label: string }[] = [
   { value: 'harnesses', label: 'Harnesses' },
-  { value: 'routing', label: 'Task routing' },
+  { value: 'delegation', label: 'Delegation' },
   { value: 'meters', label: 'Usage meters' },
 ]
 
@@ -3827,6 +4386,9 @@ const AGY_VIEW_NOTES: Record<AgyView, string> = {
   gemini: "Gemini's limits and Gemini 4 Argon's.",
   all: 'Every Antigravity limit, Claude & GPT too.',
 }
+
+/** What the cost-or-intelligence slider draws from. */
+const prioritySliderProps = (d: Delegation) => ({ priority: d.priority, names: PRIORITIES.map(p => PRIORITY_NAMES[p]), isOn: d.isOn })
 
 /** A settings card: a quiet round border around one thing. */
 const CARD = { flexDirection: 'column', borderStyle: 'round', borderColor: 'subtle', paddingX: 1 } as const
@@ -3841,12 +4403,14 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   // Mobile draws no Select or Input yet: it keeps the buttons.
   const Select = e.surface !== 'mobile' && 'Select' in ui ? ui.Select : undefined
   const Input = e.surface !== 'mobile' && 'Input' in ui ? ui.Input : undefined
+  // Sliders draw in the terminal and the desktop app only; elsewhere step buttons stand in.
+  const Client = (e.surface === 'terminal' || e.surface === 'desktop') && 'Client' in ui ? ui.Client : undefined
   // Never `agents`, `limits` or `tick` here: they change while agents work, and each redraw closes an open dropdown.
   const hasReading = await read($, limitReadingsAtom)
   const view = await read($, viewAtom)
   const rawSection = await read($, settingsSectionAtom)
   // An old settingsSection: 'codex' left in session state falls back to Harnesses.
-  const section: SettingsSection = rawSection === 'routing' || rawSection === 'meters' ? rawSection : 'harnesses'
+  const section: SettingsSection = rawSection === 'delegation' || rawSection === 'meters' ? rawSection : 'harnesses'
   const hs = await read($, harnessesAtom)
   const found = await read($, foundAtom)
   const codexBin = await read($, codexBinAtom)
@@ -3854,11 +4418,14 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const harnessUpdates = await read($, harnessUpdatesAtom)
   const isCodexOn = await read($, codexAtom)
   const meters = await read($, metersAtom)
-  const routingState = await read($, routingAtom)
-  const taskDraft = await read($, taskDraftAtom)
-  const taskHintDraft = await read($, taskHintDraftAtom)
-  const taskEdit = await read($, taskEditAtom)
-  const routeTyping = await read($, routeTypingAtom)
+  // Read by the Delegation tab alone, so the others don't redraw for them.
+  const isDelegation = section === 'delegation'
+  const delegationState = isDelegation ? await read($, delegationAtom) : DEFAULT_DELEGATION
+  const ratingsState = isDelegation ? await read($, ratingsAtom) : { hasKey: false }
+  const states = isDelegation ? await read($, limitStatesAtom) : {}
+  const delegationUi = isDelegation ? await read($, delegationUiAtom) : {}
+  const usageState = section === 'meters' ? await read($, usageRecordAtom) : { isOn: true }
+  const now = await $.clock.now()
   const modelPicker = await read($, modelPickerAtom)
   const cols = Math.max(24, e.props.bodyColumns || e.viewport?.columns || 60)
   // A field's least width: it wraps to the next line below that, and never asks for more than a card holds.
@@ -3867,6 +4434,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const setView = (v: HarnessView) => update($, viewAtom, () => v)
   const showSection = async (s: SettingsSection) => {
     await update($, settingsSectionAtom, () => s)
+    if (s === 'delegation') void refreshSourceModels($).catch(() => undefined)
     await setView({ mode: 'list' })
   }
   const backToHarnesses = () => showSection('harnesses')
@@ -4225,7 +4793,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
   const OTHER_MODEL = '__other__'
 
   /**
-   * Shared model picker used by both the harness edit view and Task routing cards.
+   * Shared model picker used by both the harness edit view and the Delegation tab.
    * Under 64 models it draws one Select; above it, draws a Search models input and
    * prefix/run group Selects so every model is reachable within 64 options per Select.
    */
@@ -4512,540 +5080,600 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     )
   }
 
-  // ---- task routing: a card per kind of task, and the switch that tells Claude ----
+  // ---- delegation: the switch, how Claude chooses, a card per source, rules, scores. Finer settings open on demand. ----
 
-  const targetName = (t: string) =>
-    !t ? 'not set' : t === 'codex' ? 'Codex (built in)' : t === 'claude' ? 'Claude subagent' : (hs.find(h => h.id === t)?.name ?? t)
-
-  const setRoute = (task: string, patch: Partial<TaskRoute>) =>
-    saveRouting($, { ...routingState, routes: routingState.routes.map(r => (r.task === task ? { ...r, ...patch } : r)) })
-
-  const setRouteFallbacks = (task: string, fn: (cur: RouteFallback[]) => RouteFallback[]) =>
-    saveRouting($, {
-      ...routingState,
-      routes: routingState.routes.map(r => {
-        if (r.task !== task) return r
-        const next = fn([...(r.fallbacks ?? [])])
-        if (next.length) return { ...r, fallbacks: next }
-        const { fallbacks: _drop, ...rest } = r
-        return rest
-      }),
-    })
-
-  const setRouteTyping = (typingKey: string, on: boolean) =>
-    update($, routeTypingAtom, cur => (on ? (cur.includes(typingKey) ? cur : [...cur, typingKey]) : cur.filter(t => t !== typingKey)))
-
-  /** A description as stored for `task`: none when empty or the same as the built-in one, so the default keeps applying. */
-  const hintToStore = (task: string, text: string) => {
-    const clean = cleanTaskHint(text)
-    return clean && clean !== DEFAULT_TASKS.find(t => t.task === task)?.hint ? clean : undefined
+  const PRIORITY_HELP: Record<Priority, string> = {
+    1: 'The cheapest model likely to manage, at low or medium effort. No second opinions.',
+    2: 'Cheap models first, mid-range ones for real coding, at medium effort.',
+    3: 'The model matched to the difficulty. Risky changes get a second opinion.',
+    4: 'Strong models by default, and a second opinion on important work.',
+    5: 'The strongest suitable model, and a second opinion on costly decisions.',
   }
 
-  /** Why a typed task name can't be saved: empty, or taken by another task (`current` is the task being renamed). */
-  const taskNameProblem = (name: string, current?: string) => {
-    const task = taskSlug(name)
-    if (!task) return name.trim() ? 'Use letters or numbers in the name.' : 'Give the task a name.'
-    if (task !== current && routingState.routes.some(r => r.task === task)) return `There is already a task called ${task}.`
-    return undefined
-  }
+  const delegationSection = () => {
+    const d = delegationState
+    const ctx: Ctx = { delegation: d, harnesses: hs, isCodexOn, codexModels: codexBin.chosen?.models ?? [], codexDefault: codexDefaults.model, rows: ratingRows(ratingsState) }
+    const cat = catalogue(ctx)
+    const sources = sourcesOf(ctx)
+    const hasRatings = ctx.rows.length > 0
+    const set = (change: (cur: Delegation) => Delegation) => void changeDelegation($, change)
+    const setUi = (change: (u: DelegationUi) => DelegationUi) => void update($, delegationUiAtom, change)
 
-  /** How Claude will see a typed name, when that differs from what was typed. */
-  const taskSlugNote = (name: string) => {
-    const task = taskSlug(name)
-    return task && task !== name.trim() ? `Claude sees it as ${task}.` : undefined
-  }
-
-  const startTaskEdit = (r: TaskRoute) => update($, taskEditAtom, () => ({ task: r.task, name: r.task, hint: taskHint(r.task, r.hint) ?? '' }))
-  const cancelTaskEdit = () => update($, taskEditAtom, () => NO_TASK_EDIT)
-
-  /** Saves a card's new name and description, keeping its agent, model, effort and fallbacks. */
-  const saveTaskEdit = async (r: TaskRoute, draft: { name: string; hint: string }) => {
-    if (taskNameProblem(draft.name, r.task)) return
-    const task = taskSlug(draft.name)
-    const hint = hintToStore(task, draft.hint)
-    const { task: _task, hint: _hint, ...rest } = r
-    const next: TaskRoute = { task, ...(hint ? { hint } : {}), ...rest }
-    if (task !== r.task) {
-      // The card's UI state is keyed by its old name: let it go.
-      const pickers = new Set([`r-${r.task}`, ...(r.fallbacks ?? []).map((fb, i) => `rf-${r.task}-${fb.id ?? `i${i}`}`)])
-      await update($, routeTypingAtom, cur => cur.filter(k => k !== r.task && !k.startsWith(`rf:${r.task}:`)))
-      await update($, modelPickerAtom, cur => Object.fromEntries(Object.entries(cur).filter(([k]) => !pickers.has(k))))
-    }
-    await saveRouting($, { ...routingState, routes: routingState.routes.map(x => (x.task === r.task ? next : x)) })
-    await cancelTaskEdit()
-  }
-
-  /** A task's Name and "When to use it" fields, for adding a task and for editing one. */
-  const taskFields = (opts: {
-    nameKey: string
-    hintKey: string
-    name: string
-    hint: string
-    submitLabel: string
-    nameNote?: string
-    problem?: string
-    onName: (v: string) => void
-    onHint: (v: string) => void
-    onSubmit: (draft: { name: string; hint: string }) => void
-  }) =>
-    Input && (
-      <Box flexDirection="column">
-        <Text dimColor>Name</Text>
-        <Input
-          key={opts.nameKey}
-          value={opts.name}
-          placeholder="e.g. 3D design and implementation"
-          submitLabel={opts.submitLabel}
-          onInput={v => opts.onName(v)}
-          onSubmit={v => opts.onSubmit({ name: v, hint: opts.hint })}
-        />
-        {opts.problem ? (
-          <Text color="warning" wrap="wrap">
-            {opts.problem}
-          </Text>
-        ) : (
-          opts.nameNote && (
-            <Text dimColor wrap="wrap">
-              {opts.nameNote}
-            </Text>
-          )
-        )}
-        <Box marginTop={1}>
-          <Text dimColor>When to use it</Text>
-        </Box>
-        <Input
-          key={opts.hintKey}
-          rows={3}
-          value={opts.hint}
-          placeholder="e.g. 3D models, scenes and shaders: modelling, texturing and the code that uses them"
-          submitLabel={opts.submitLabel}
-          onInput={v => opts.onHint(v)}
-          onSubmit={v => opts.onSubmit({ name: opts.name, hint: v })}
-        />
+    /** A row of step buttons, the current one highlighted. */
+    const steps = <T extends string | number>(prefix: string, values: readonly T[], current: T | undefined, label: (v: T) => string, press: (v: T) => void) => (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+        {values.map(v => (
+          <Button key={`${prefix}-${v}`} label={label(v)} variant={v === current ? 'primary' : undefined} onPress={() => press(v)} />
+        ))}
       </Box>
     )
 
-  const targetOptionsFor = (selectedTarget: string) => [
-    { value: '', label: 'Not set' },
-    { value: 'claude', label: 'Claude subagent' },
-    { value: 'codex', label: `Codex (built in)${isCodexOn ? '' : ' · off'}` },
-    ...hs.map(h => ({ value: h.id, label: `${h.name}${h.isEnabled ? '' : ' · off'}` })),
-    ...(selectedTarget && selectedTarget !== 'claude' && selectedTarget !== 'codex' && !hs.some(h => h.id === selectedTarget)
-      ? [{ value: selectedTarget, label: `${selectedTarget} · missing` }]
-      : []),
-  ]
+    // ---- how Claude chooses: the slider, when a plan is low, the highest effort ----
 
-  /** A route or fallback's model picker: grouped + searchable above 64, with Other… and ↻, or a text input. */
-  const targetModelField = (opts: {
-    fieldKey: string
-    pickerId: string
-    selectKey: string
-    inputKey: string
-    refreshKey: string
-    typingKey: string
-    pick: RouteTarget
-    onChangeModel: (model: string | undefined) => Promise<void>
-  }) => {
-    const r = opts.pick
-    const target = hs.find(x => x.id === r.target)
-    const models = routeModels(r.target, target, codexBin.chosen?.models)
-    const known = routeModelChoices(r.target, target, codexBin.chosen?.models)
-    const defaultModel = r.target === 'codex' ? codexDefaults.model : target?.model
-    const how = target && modelQuery(target)
-    const canRefresh = r.target === 'codex' || (!!how && 'query' in how)
-    const refreshButton = canRefresh && (
-      <Button key={opts.refreshKey} label="↻" plain dimColor onPress={() => void refreshRoutedModels($, { only: r.target, force: true })} />
-    )
-    const picked = known.find(k => k.value === r.model)
-    const isCustom = !!r.model && !picked
-    const note = r.model ? picked?.detail : defaultModel && r.target !== 'claude' ? `default: ${defaultModel}` : undefined
-    let control: RenderElement | undefined
-    if (Select && models.length) {
-      const isTyping = !!Input && (routeTyping.includes(opts.typingKey) || isCustom)
-      control = modelPickerControl({
-        pickerId: opts.pickerId,
-        selectKey: opts.selectKey,
-        models,
-        selected: r.model,
-        defaultLabel: r.target === 'claude' ? "Claude's choice" : 'Default',
-        isTyping,
-        hasOther: !!Input,
-        showLabels: false,
-        labelOf: routeModelOptionLabel,
-        right: refreshButton,
-        onSelectModel: v => {
-          if (v === OTHER_MODEL) void setRouteTyping(opts.typingKey, true)
-          else void setRouteTyping(opts.typingKey, false).then(() => opts.onChangeModel(v || undefined))
-        },
-        customInput: Input && (
-          <Input
-            key={opts.inputKey}
-            value={r.model ?? ''}
-            placeholder={defaultModel ?? 'model id'}
-            submitLabel="keep"
-            onSubmit={v => {
-              const clean = v.trim() || undefined
-              const isKnown = !clean || known.some(k => k.value === clean)
-              void setRouteTyping(opts.typingKey, !isKnown).then(() => opts.onChangeModel(clean))
-            }}
-          />
-        ),
-      })
-    } else if (Input) {
-      control = (
-        <Box flexDirection="row" columnGap={1} alignItems="center">
-          <Box flexGrow={1} flexShrink={1} minWidth={0}>
-            <Input
-              key={opts.selectKey}
-              value={r.model ?? ''}
-              placeholder={defaultModel ?? 'default'}
-              submitLabel="keep"
-              onSubmit={v => void opts.onChangeModel(v.trim() || undefined)}
-            />
-          </Box>
-          {refreshButton}
-        </Box>
-      )
-    }
-    return control && fieldBox(opts.fieldKey, 'Model', 22, control, note)
-  }
-
-  /** A route or fallback's effort picker: the levels its agent takes, or a dim line where it takes none. */
-  const targetEffortField = (opts: {
-    fieldKey: string
-    selectKey: string
-    pick: RouteTarget
-    onChangeEffort: (effort: string | undefined) => Promise<void>
-  }) => {
-    const r = opts.pick
-    const choices = routeEffortChoices(r.target, hs.find(x => x.id === r.target))
-    if (!choices) return undefined
-    if ('reason' in choices) {
-      return fieldBox(
-        opts.fieldKey,
-        'Effort',
-        12,
-        <Text dimColor>No effort setting</Text>,
-        choices.reason,
-      )
-    }
-    if (!Select) return undefined
-    const options = [
-      { value: '', label: r.target === 'claude' ? "Claude's choice" : 'Default' },
-      ...choices.levels.map(l => ({ value: l, label: effortLabel(l) })),
-      ...(r.effort && !choices.levels.includes(r.effort) ? [{ value: r.effort, label: `${effortLabel(r.effort)} · not taken` }] : []),
-    ]
-    return fieldBox(
-      opts.fieldKey,
-      'Effort',
-      12,
-      <Select key={opts.selectKey} options={options} value={r.effort ?? ''} onSelect={v => void opts.onChangeEffort(v || undefined)} />,
-    )
-  }
-
-  const routeModelField = (r: TaskRoute) =>
-    targetModelField({
-      fieldKey: `r-f-model-${r.task}`,
-      pickerId: `r-${r.task}`,
-      selectKey: `r-model-${r.task}`,
-      inputKey: `r-model-input-${r.task}`,
-      refreshKey: `r-refresh-${r.task}`,
-      typingKey: r.task,
-      pick: r,
-      onChangeModel: model => setRoute(r.task, { model }),
-    })
-
-  const routeEffortField = (r: TaskRoute) =>
-    targetEffortField({
-      fieldKey: `r-f-effort-${r.task}`,
-      selectKey: `r-effort-${r.task}`,
-      pick: r,
-      onChangeEffort: effort => setRoute(r.task, { effort }),
-    })
-
-  const routeCard = (r: TaskRoute) => {
-    const problem = routeProblem(r, hs, isCodexOn)
-    const hint = taskHint(r.task, r.hint)
-    const isEditing = !!Input && taskEdit.task === r.task
-    const targets = targetOptionsFor(r.target)
-    const fallbacks = r.fallbacks ?? []
-    const formatPick = (p: RouteTarget) =>
-      `${targetName(p.target)}${p.model ? ` · ${p.model}` : ''}${p.effort ? ` · effort ${effortLabel(p.effort)}` : ''}`
-    return (
-      <Box key={`r-${r.task}`} {...CARD}>
-        {isEditing ? (
-          <Box key={`r-edit-form-${r.task}`} flexDirection="column">
-            {taskFields({
-              nameKey: `r-edit-name-${r.task}`,
-              hintKey: `r-edit-hint-${r.task}`,
-              name: taskEdit.name,
-              hint: taskEdit.hint,
-              submitLabel: 'save',
-              problem: taskNameProblem(taskEdit.name, r.task),
-              nameNote: taskSlugNote(taskEdit.name),
-              onName: v => void update($, taskEditAtom, cur => ({ ...cur, name: v })),
-              onHint: v => void update($, taskEditAtom, cur => ({ ...cur, hint: v })),
-              onSubmit: draft => void saveTaskEdit(r, draft),
-            })}
-            <Text dimColor wrap="wrap">
-              Claude reads this to decide which work goes here. Clear it to use the built-in description, where there is one.
+    const chooseCard = () => {
+      const own = sources.filter(s => d.maxEffortFor?.[s.id] && d.maxEffortFor[s.id] !== d.maxEffort)
+      return (
+        <Box key="d-priority" {...CARD} rowGap="sm">
+          {Client ? (
+            <Text bold>Cost or intelligence</Text>
+          ) : (
+            <Text wrap="wrap">
+              <Text bold>Cost or intelligence: </Text>
+              <Text bold color={d.isOn ? 'success' : undefined}>
+                {PRIORITY_NAMES[d.priority]}
+              </Text>
             </Text>
-            <Box flexDirection="row" justifyContent="flex-end" columnGap={1}>
-              <Button key={`r-edit-cancel-${r.task}`} label="Cancel" plain dimColor onPress={() => void cancelTaskEdit()} />
-              <Button key={`r-edit-save-${r.task}`} label="Save" variant="primary" onPress={() => void saveTaskEdit(r, taskEdit)} />
-            </Box>
-          </Box>
-        ) : (
-          <Box flexDirection="column">
-            <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-              <Box flexShrink={1} minWidth={0}>
-                <Text bold wrap="truncate-end">
-                  {r.task}
-                </Text>
-              </Box>
-              <Box flexDirection="row" columnGap={1} flexShrink={0}>
-                {Input && <Button key={`r-edit-${r.task}`} label="Edit" plain dimColor onPress={() => void startTaskEdit(r)} />}
-                {Select && (
-                  <Button
-                    key={`r-remove-${r.task}`}
-                    label="Remove"
-                    plain
-                    dimColor
-                    onPress={() => void saveRouting($, { ...routingState, routes: routingState.routes.filter(x => x.task !== r.task) })}
-                  />
-                )}
-              </Box>
-            </Box>
-            <Text dimColor wrap="wrap">
-              {hint ?? 'No description yet: press Edit and say when to use it, so Claude knows which work goes here.'}
-            </Text>
-          </Box>
-        )}
-        {Select ? (
-          <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={0}>
-            {fieldBox(
-              `r-f-agent-${r.task}`,
-              'Agent',
-              16,
-              <Select
-                key={`r-target-${r.task}`}
-                options={targets}
-                value={r.target}
-                onSelect={v =>
-                  void setRouteTyping(r.task, false)
-                    .then(() =>
-                      update($, modelPickerAtom, cur => {
-                        const k = `r-${r.task}`
-                        if (!(k in cur)) return cur
-                        const { [k]: _drop, ...rest } = cur
-                        return rest
-                      }),
-                    )
-                    .then(() => setRoute(r.task, { target: v, model: undefined, effort: undefined }))
-                    .then(() => (v ? refreshRoutedModels($, { only: v }) : undefined))
-                }
-              />,
-              r.target ? undefined : 'Pick one to choose its model and effort.',
-            )}
-            {r.target ? routeModelField(r) : undefined}
-            {r.target ? routeEffortField(r) : undefined}
-          </Box>
-        ) : (
-          <Text dimColor wrap="wrap">{formatPick(r)}</Text>
-        )}
-        {problem && <Text color="warning" wrap="wrap">{`Can't run: ${problem}.`}</Text>}
-        {(r.target || fallbacks.length > 0) &&
-          (Select ? (
-            <Box key={`r-${r.task}-fbs`} flexDirection="column" marginTop={1}>
-              <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-                <Text dimColor>Fallbacks</Text>
-                <Button
-                  key={`r-${r.task}-fb-add`}
-                  label="Add fallback"
-                  plain
-                  dimColor
-                  onPress={() => void setRouteFallbacks(r.task, list => [...list, { id: newFallbackId(list), target: '' }])}
-                />
-              </Box>
-              {fallbacks.map((fb, i) => {
-                const fbId = fb.id ?? `i${i}`
-                const fbTypingKey = `rf:${r.task}:${fbId}`
-                const fbPickerId = `rf-${r.task}-${fbId}`
-                const fbProblem = routeProblem(fb, hs, isCodexOn)
-                return (
-                  <Box key={fbPickerId} flexDirection="column" marginTop={i > 0 ? 1 : 0}>
-                    <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
-                      <Text dimColor>{`Fallback ${i + 1}`}</Text>
-                      <Button
-                        key={`r-${r.task}-fb-${i}-remove`}
-                        label="Remove"
-                        plain
-                        dimColor
-                        onPress={() =>
-                          void setRouteTyping(fbTypingKey, false)
-                            .then(() =>
-                              update($, modelPickerAtom, cur => {
-                                if (!(fbPickerId in cur)) return cur
-                                const { [fbPickerId]: _drop, ...rest } = cur
-                                return rest
-                              }),
-                            )
-                            .then(() => setRouteFallbacks(r.task, list => list.filter((_x, idx) => idx !== i)))
-                        }
-                      />
-                    </Box>
-                    <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={0}>
-                      {fieldBox(
-                        `${fbPickerId}-f-agent`,
-                        'Agent',
-                        16,
-                        <Select
-                          key={`r-${r.task}-fb-${i}-target`}
-                          options={targetOptionsFor(fb.target)}
-                          value={fb.target}
-                          onSelect={v =>
-                            void setRouteTyping(fbTypingKey, false)
-                              .then(() =>
-                                update($, modelPickerAtom, cur => {
-                                  if (!(fbPickerId in cur)) return cur
-                                  const { [fbPickerId]: _drop, ...rest } = cur
-                                  return rest
-                                }),
-                              )
-                              .then(() =>
-                                setRouteFallbacks(r.task, list =>
-                                  list.map((item, idx) => (idx === i ? { id: item.id ?? fbId, target: v } : item)),
-                                ),
-                              )
-                              .then(() => (v ? refreshRoutedModels($, { only: v }) : undefined))
-                          }
-                        />,
-                      )}
-                      {fb.target
-                        ? targetModelField({
-                            fieldKey: `${fbPickerId}-f-model`,
-                            pickerId: fbPickerId,
-                            selectKey: `r-${r.task}-fb-${i}-model`,
-                            inputKey: `r-${r.task}-fb-${i}-model-input`,
-                            refreshKey: `r-${r.task}-fb-${i}-refresh`,
-                            typingKey: fbTypingKey,
-                            pick: fb,
-                            onChangeModel: model =>
-                              setRouteFallbacks(r.task, list =>
-                                list.map((item, idx) =>
-                                  idx === i
-                                    ? { id: item.id ?? fbId, target: item.target, ...(model ? { model } : {}), ...(item.effort ? { effort: item.effort } : {}) }
-                                    : item,
-                                ),
-                              ),
-                          })
-                        : undefined}
-                      {fb.target
-                        ? targetEffortField({
-                            fieldKey: `${fbPickerId}-f-effort`,
-                            selectKey: `r-${r.task}-fb-${i}-effort`,
-                            pick: fb,
-                            onChangeEffort: effort =>
-                              setRouteFallbacks(r.task, list =>
-                                list.map((item, idx) =>
-                                  idx === i
-                                    ? { id: item.id ?? fbId, target: item.target, ...(item.model ? { model: item.model } : {}), ...(effort ? { effort } : {}) }
-                                    : item,
-                                ),
-                              ),
-                          })
-                        : undefined}
-                    </Box>
-                    {fbProblem && <Text color="warning" wrap="wrap">{`Can't run: ${fbProblem}.`}</Text>}
-                  </Box>
-                )
-              })}
+          )}
+          {Client ? (
+            <Box flexDirection="row">
+              <Client
+                key="d-priority-slider"
+                module="./priority-slider.tsx"
+                width={Math.min(20, cols - 4)}
+                height={priorityLayout(cols - 4).hasEnds ? 2 : 1}
+                flexGrow={1}
+                props={prioritySliderProps(d)}
+              />
             </Box>
           ) : (
-            fallbacks.length > 0 && (
-              <Text dimColor wrap="wrap">{`Fallbacks: ${fallbacks.map(formatPick).join(' → ')}`}</Text>
-            )
-          ))}
+            steps('d-priority', PRIORITIES, d.priority, v => `${v}`, v => set(c => ({ ...c, priority: v })))
+          )}
+          <Text key="d-priority-help" dimColor wrap="wrap">
+            {`${Client ? '' : '1 is lowest cost, 5 most intelligent. '}${PRIORITY_HELP[d.priority]}`}
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
+            {fieldBox('d-f-low', 'A plan counts as low at', 24, steps('d-low', LOW_AT_OPTIONS, d.lowAt, v => `${v}%`, v => set(c => ({ ...c, lowAt: v }))))}
+            {fieldBox(
+              'd-f-effort',
+              'Highest effort',
+              18,
+              Select ? (
+                <Select
+                  key="d-effort"
+                  options={EFFORTS.map(l => ({ value: l, label: effortLabel(l) }))}
+                  value={d.maxEffort}
+                  onSelect={v => set(c => ({ ...c, maxEffort: v as Effort }))}
+                />
+              ) : (
+                steps('d-effort', EFFORTS, d.maxEffort, effortLabel, v => set(c => ({ ...c, maxEffort: v })))
+              ),
+            )}
+          </Box>
+          {own.length > 0 && <Text wrap="wrap">{`Highest effort for ${own.map(s => `${s.title}: ${effortLabel(d.maxEffortFor![s.id]!).toLowerCase()}`).join(', ')}.`}</Text>}
+          <Text dimColor wrap="wrap">
+            When a plan is low, Claude moves work to a similar model on another plan. It goes above the highest effort only when you ask for
+            more in chat.
+          </Text>
+        </Box>
+      )
+    }
+
+    // ---- a source: its models, and behind Options its billing and own highest effort ----
+
+    /** A source's own highest effort: a picker, or a button that steps through the levels. */
+    const sourceEffort = (s: Source) => {
+      const levels = EFFORTS.filter(l => sourceEfforts(s.id, hs).includes(l))
+      if (!levels.length) return null
+      const own = d.maxEffortFor?.[s.id]
+      const save = (v: string) =>
+        set(c => {
+          const { [s.id]: _old, ...rest } = c.maxEffortFor ?? {}
+          return { ...c, maxEffortFor: v ? { ...rest, [s.id]: v as Effort } : rest }
+        })
+      const same = `Same as above (${effortLabel(d.maxEffort).toLowerCase()})`
+      return Select ? (
+        <Select key={`d-effort-for-${s.id}`} label="Highest effort" options={[{ value: '', label: same }, ...levels.map(l => ({ value: l, label: effortLabel(l) }))]} value={own ?? ''} onSelect={save} />
+      ) : (
+        <Box flexDirection="column">
+          <Text dimColor>Highest effort (press to step through)</Text>
+          <Box flexDirection="row">
+            <Button key={`d-effort-for-${s.id}`} label={own ? effortLabel(own) : same} onPress={() => save(own ? (levels[levels.indexOf(own) + 1] ?? '') : levels[0]!)} />
+          </Box>
+        </Box>
+      )
+    }
+
+    /** How a source is paid for, in a few words. */
+    const billingWords = (s: Source, mine: readonly Entry[]): string => {
+      const own = d.billing?.[s.id]
+      if (own) return own === 'plan' ? 'plan' : 'pay per use'
+      const kinds = new Set(mine.map(e => e.billing))
+      if (kinds.size > 1) return 'plan and pay per use'
+      const [only] = kinds.size ? kinds : [billingOf(d, s.id, s.defaultModel || undefined, hs)]
+      return only === 'plan' ? 'plan' : only === 'api' ? 'pay per use' : 'billing not known'
+    }
+
+    const billingRow = (s: Source, mine: readonly Entry[]) => {
+      const own = d.billing?.[s.id]
+      const save = (b: 'plan' | 'api') =>
+        set(c => {
+          const { [s.id]: old, ...rest } = c.billing ?? {}
+          return { ...c, billing: old === b ? rest : { ...rest, [s.id]: b } }
+        })
+      return (
+        <Box flexDirection="column">
+          <Text dimColor>{`Billing: ${billingWords(s, mine)}${own ? ', set by you' : ''}`}</Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Button key={`d-bill-${s.id}-plan`} label="Plan" variant={own === 'plan' ? 'primary' : undefined} onPress={() => save('plan')} />
+            <Button key={`d-bill-${s.id}-api`} label="Pay per use" variant={own === 'api' ? 'primary' : undefined} onPress={() => save('api')} />
+          </Box>
+          <Text dimColor wrap="wrap">
+            {own ? 'Press it again to let agent-deck decide.' : 'Choose Plan if these models cost you nothing extra. Not known counts as pay per use.'}
+          </Text>
+        </Box>
+      )
+    }
+
+    /** The ticked ids of a source, without the "default model" placeholder. */
+    const ticked = (cur: Delegation, s: Source) => (cur.picks[s.id] ?? (s.id === 'claude' ? SUBAGENT_MODELS.map(m => m.id) : [s.defaultModel])).filter(Boolean)
+    const addModel = (s: Source, id: string) => {
+      const model = id.trim()
+      if (model) set(c => ({ ...c, picks: { ...c.picks, [s.id]: [...new Set([...ticked(c, s), model])] } }))
+    }
+    const removeModels = (s: Source, ids: readonly string[]) =>
+      set(c => ({ ...c, picks: { ...c.picks, [s.id]: ticked(c, s).filter(id => !ids.includes(id)) } }))
+
+    /** "gemini-4-neon-high on Antigravity": a model as the person knows it. */
+    const placed = (e: Entry) => (e.source === 'claude' ? `${e.name ?? e.model} as a Claude subagent` : `${e.model || 'the default model'} on ${sources.find(s => s.id === e.source)?.title ?? e.source}`)
+
+    /** A row's name. Antigravity's effort variants share one: "gemini-4-neon (low, high)". */
+    const modelName = (e: Entry): string => {
+      if (e.source === 'claude') return e.name ?? e.model
+      const efforts = e.allIds.map(effortOfId)
+      if (e.allIds.length > 1 && efforts.every(Boolean)) return `${e.allIds[0]!.replace(/[-_][^-_]+$/, '')} (${efforts.map(x => effortLabel(x!).toLowerCase()).join(', ')})`
+      return e.allIds.join(', ') || 'its default model'
+    }
+
+
+    /** Scores and price in words. The line above the cards says what they measure. */
+    const scoreWords = (e: Entry): string => {
+      const overall = e.efforts.length
+        ? e.efforts.map(f => `${effortLabel(f.effort).toLowerCase()} ${f.int === undefined ? 'not rated' : Math.round(f.int)}${f.cost === undefined ? '' : ` ($${f.cost.toFixed(2)})`}`)
+        : e.int === undefined
+          ? []
+          : [`overall ${Math.round(e.int)}${e.rating?.aaInt !== undefined ? ' (effort not stated)' : ''}`]
+      const scores = [...overall, ...(e.coding === undefined ? [] : [`coding ${Math.round(e.coding)}${e.isCodingYours ? ' (yours)' : ''}`])]
+      const price = e.priceIn !== undefined && e.priceOut !== undefined ? `${fmtPrice(e.priceIn)}/${fmtPrice(e.priceOut)}` : e.priceWord
+      return [...(scores.length ? scores : hasRatings ? ['not rated'] : []), price].filter(Boolean).join(' · ')
+    }
+
+    /** What an open model shows: every stand-in, the note for Claude, the coding score and the match. */
+    const modelDetails = (s: Source, e: Entry) => {
+      const id = `${s.id}-${e.allIds[0]}`
+      const own = d.models[e.key] ?? {}
+      const save = (patch: (m: NonNullable<Delegation['models'][string]>) => Delegation['models'][string]) =>
+        set(c => {
+          const { [e.key]: old, ...rest } = c.models
+          const next = patch(old ?? {})
+          return { ...c, models: next && Object.keys(next).length ? { ...rest, [e.key]: next } : rest }
+        })
+      const listed = standInsFor(ctx, e, cat.entries, states, now).standIns
+      const unticked = allEntries(ctx).filter(x => !cat.entries.some(c => c.source === x.source && c.allIds.some(i => x.allIds.includes(i))))
+      const more = standInsFor(ctx, e, unticked, states, now).standIns
+      const match = own.ratingId === null ? 'none, set by you' : e.rating ? `${e.rating.name}${own.ratingId ? ', set by you' : ''}` : 'none found'
+      return (
+        <Box key={`d-details-${id}`} flexDirection="column" paddingLeft={2} paddingBottom={1} rowGap={1}>
+          {e.billing === 'plan' && (
+            <Box flexDirection="column">
+              <Text dimColor wrap="wrap">
+                {listed.length ? `When its plan is low: ${listed.map(placed).join(', or ')}.` : `When its plan is low: ${hasScore(e) ? 'nothing similar among the models listed here' : 'no score to compare, so Claude judges by name and your notes'}.`}
+              </Text>
+              {more.length > 0 && <Text dimColor wrap="wrap">{`Also similar, if you add it: ${more.map(placed).join(', ')}.`}</Text>}
+            </Box>
+          )}
+          {e.allIds.length > 1 && (
+            <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+              {e.allIds.map(x => (
+                <Button key={`d-rm-one-${s.id}-${x}`} label={`Remove ${effortOfId(x) ? effortLabel(effortOfId(x)!).toLowerCase() : x}`} dimColor onPress={() => removeModels(s, [x])} />
+              ))}
+            </Box>
+          )}
+          {Input ? (
+            <Box flexDirection="column">
+              <Input
+                key={`d-note-${id}`}
+                label="Your note for Claude"
+                placeholder="for example: good at UI work"
+                value={own.note ?? ''}
+                submitLabel="save"
+                onSubmit={v => save(({ note: _n, ...m }) => (v.trim() ? { ...m, note: v.trim() } : m))}
+              />
+              <Input
+                key={`d-coding-${id}`}
+                label="Your coding score, 0-100"
+                placeholder="empty: the fetched one"
+                value={own.coding === undefined ? '' : String(own.coding)}
+                submitLabel="save"
+                onSubmit={v => {
+                  const n = Number(v.trim())
+                  if (v.trim() && !(n >= 0 && n <= 100)) return $.ui.toast(`agent-deck: a coding score for ${modelName(e)} is a number from 0 to 100.`)
+                  save(({ coding: _c, ...m }) => (v.trim() ? { ...m, coding: n } : m))
+                }}
+              />
+            </Box>
+          ) : (
+            <Text dimColor wrap="wrap">{own.note ? `Your note: ${own.note}. To change it` : 'To add a note'}, a coding score or another match, use the desktop app or the terminal.</Text>
+          )}
+          <Box flexDirection="column">
+            <Text wrap="wrap">
+              <Text dimColor>Scores and price from: </Text>
+              {match}
+            </Text>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+              {Select && ctx.rows.length > 0 && (
+                <Button key={`d-rematch-${id}`} label={delegationUi.isMatching ? 'Done' : 'Change match'} onPress={() => setUi(u => ({ ...u, isMatching: !u.isMatching }))} />
+              )}
+              <Button key={`d-nomatch-${id}`} label={own.ratingId === null ? 'Match automatically' : 'No match'} onPress={() => save(({ ratingId, ...m }) => (ratingId === null ? m : { ...m, ratingId: null }))} />
+            </Box>
+          </Box>
+          {delegationUi.isMatching &&
+            ctx.rows.length > 0 &&
+            modelPickerControl({
+              pickerId: `m-${e.key}`,
+              selectKey: `d-match-${id}`,
+              models: ctx.rows.map(r => ({ id: r.id, name: r.name })),
+              selected: own.ratingId ?? undefined,
+              defaultLabel: 'Match automatically',
+              isTyping: false,
+              hasOther: false,
+              showLabels: true,
+              onSelectModel: v => save(({ ratingId: _r, ...m }) => (v ? { ...m, ratingId: v } : m)),
+            })}
+        </Box>
+      )
+    }
+
+    /** Where a model's work goes when its plan is low, or now that it is; the source's own line carries the colour. */
+    const standInLine = (e: Entry) => {
+      const limit = limitFor(states, e.source, e.model || undefined, hs, now)
+      if (e.isAbove || (!limit && e.billing !== 'plan')) return null
+      const { standIns, paid } = standInsFor(ctx, e, cat.entries, states, now)
+      const to = standIns[0]
+        ? placed(standIns[0])
+        : paid
+          ? `asks you before ${placed(paid)}, which is pay per use`
+          : !limit
+            ? ''
+            : hasScore(e)
+              ? 'nothing similar is free on another plan'
+              : 'no score to compare, so Claude judges by name and your notes'
+      if (!to) return null
+      const when = !limit ? 'If low' : limit.level === 'low' ? 'Low now' : 'Used up'
+      return (
+        <Text size="footnote" dimColor={!limit} wrap="wrap">
+          {`${when}: ${to}`}
+        </Text>
+      )
+    }
+
+    const modelRow = (s: Source, e: Entry) => {
+      const id = `${s.id}-${e.allIds[0]}`
+      const name = modelName(e)
+      const openKey = `${s.id}|${e.allIds[0]}`
+      const isOpen = delegationUi.open === openKey
+      const words = scoreWords(e)
+      const above = e.allIds.filter(i => !e.ids.includes(i))
+      return (
+        <Box key={`d-model-${id}`} flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+              <Text wrap="wrap">
+                <Text bold>{name}</Text>
+                {words && <Text dimColor>{`  ${words}`}</Text>}
+              </Text>
+              {standInLine(e)}
+              {above.length > 0 && (
+                <Text size="footnote" color="warning" wrap="wrap">
+                  {`${e.isAbove ? 'Not used' : `${above.map(i => effortLabel(effortOfId(i) ?? i)).join(', ')} not used`}: above the highest effort (${effortLabel(e.limit).toLowerCase()}).`}
+                </Text>
+              )}
+            </Box>
+            <Box flexDirection="row" columnGap={1} flexShrink={0}>
+              {e.allIds[0] && (
+                <Button key={`d-open-${id}`} label={`${isOpen ? 'Close' : 'Open'} ${name}`} plain onPress={() => setUi(u => ({ ...u, open: isOpen ? undefined : openKey, isMatching: undefined }))}>
+                  <Text>{isOpen ? '▾' : '▸'}</Text>
+                </Button>
+              )}
+              <Button key={`d-rm-${id}`} label={`Remove ${name}`} plain dimColor onPress={() => removeModels(s, e.allIds)}>
+                <Text>×</Text>
+              </Button>
+            </Box>
+          </Box>
+          {isOpen && modelDetails(s, e)}
+        </Box>
+      )
+    }
+
+    const addControl = (s: Source, mine: readonly Entry[]) => {
+      const taken = new Set(mine.flatMap(e => e.allIds))
+      const rest = s.known.filter(m => !taken.has(m.id) && (s.id !== 'claude' || SUBAGENT_MODELS.some(x => x.id === m.id)))
+      const isPicker = !!Select && !!Input
+      if (!s.known.length) {
+        return Input ? (
+          <Input key={`d-add-${s.id}`} label="Add a model by its id" value="" submitLabel="add" onSubmit={v => addModel(s, v)} />
+        ) : (
+          <Text dimColor wrap="wrap">To add a model, use the desktop app or the terminal.</Text>
+        )
+      }
+      if (!rest.length) return null
+      if (!isPicker && s.known.length > MAX_MODELS) return <Text dimColor wrap="wrap">{`To add one of its ${s.known.length} models, use the desktop app or the terminal.`}</Text>
+      // A long list needs a search and several dropdowns, or many buttons: they wait behind one button.
+      const isLong = isPicker ? rest.length >= MAX_SELECT_OPTIONS - 2 : rest.length > 4
+      const isAdding = !isLong || delegationUi.adding === s.id
+      return (
+        <Box flexDirection="column">
+          {isAdding &&
+            (isPicker ? (
+              modelPickerControl({
+                pickerId: `d-${s.id}`,
+                selectKey: `d-add-${s.id}`,
+                models: rest,
+                selected: undefined,
+                defaultLabel: 'Add a model…',
+                isTyping: false,
+                hasOther: false,
+                showLabels: false,
+                onSelectModel: v => addModel(s, v),
+              })
+            ) : (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+                {rest.map(m => (
+                  <Button key={`d-addb-${s.id}-${m.id}`} label={`Add ${m.id}`} onPress={() => addModel(s, m.id)} />
+                ))}
+              </Box>
+            ))}
+          {isLong && (
+            <Box flexDirection="row">
+              <Button key={`d-adding-${s.id}`} label={isAdding ? 'Done adding' : 'Add a model…'} onPress={() => setUi(u => ({ ...u, adding: isAdding ? undefined : s.id }))} />
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    /** The limits that touch a source now, one line each. */
+    const sourceLimits = (s: Source, mine: readonly Entry[]) => {
+      const found = new Map<string, { level: 'low' | 'usedUp'; resetsAt?: number }>()
+      const add = (limit: ReturnType<typeof limitFor>, group = '') => limit && found.set(`${group}${limit.label}`, limit)
+      if (s.id === 'claude') add(limitFor(states, 'claude', undefined, hs, now))
+      for (const e of mine) add(limitFor(states, s.id, e.model || undefined, hs, now), e.pool.startsWith('antigravity:') ? `${poolName(e.pool, hs).replace('Antigravity ', '')} ` : '')
+      return [...found].map(([label, l]) => (
+        <Text key={`d-src-limit-${s.id}-${label}`} color={l.level === 'low' ? 'warning' : 'error'} wrap="wrap">
+          {`⚠ ${label[0]!.toUpperCase()}${label.slice(1)} ${l.level === 'low' ? 'low' : 'used up'}${l.resetsAt !== undefined && l.resetsAt > now ? ` · resets in ${fmtSpan(l.resetsAt - now)}` : ''}`}
+        </Text>
+      ))
+    }
+
+    const sourceCard = (s: Source) => {
+      const mine = [...cat.entries, ...cat.left].filter(e => e.source === s.id)
+      const gone = cat.missing.filter(m => m.source === s.id)
+      const isMore = delegationUi.more === s.id
+      const ownEffort = d.maxEffortFor?.[s.id]
+      return (
+        <Box key={`d-src-${s.id}`} {...CARD} rowGap="sm">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            <Box flexShrink={1} minWidth={0}>
+              <Text wrap="wrap">
+                <Text bold color={s.id === 'claude' ? 'claude' : s.id === 'codex' ? CODEX_ACCENT : s.harness?.color}>
+                  ● {s.title}
+                </Text>
+                <Text dimColor>{` · ${billingWords(s, mine)}${ownEffort ? ` · up to ${effortLabel(ownEffort).toLowerCase()} effort` : ''}`}</Text>
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Button key={`d-more-${s.id}`} label={isMore ? 'Close' : 'Options'} dimColor onPress={() => setUi(u => ({ ...u, more: isMore ? undefined : s.id }))} />
+            </Box>
+          </Box>
+          {sourceLimits(s, mine)}
+          {isMore && (
+            <Box key={`d-options-${s.id}`} flexDirection="column" rowGap={1} paddingLeft={2} paddingY={1}>
+              {sourceEffort(s)}
+              {billingRow(s, mine)}
+              {d.picks[s.id] !== undefined && (
+                <Box flexDirection="row">
+                  <Button
+                    key={`d-reset-${s.id}`}
+                    label={s.id === 'claude' ? 'Back to all families' : 'Back to its default model only'}
+                    onPress={() =>
+                      set(c => {
+                        const { [s.id]: _p, ...picks } = c.picks
+                        return { ...c, picks }
+                      })
+                    }
+                  />
+                </Box>
+              )}
+            </Box>
+          )}
+          {mine.map(e => modelRow(s, e))}
+          {mine.length === 0 && <Text dimColor wrap="wrap">No models: Claude uses one from here only when you name it in chat.</Text>}
+          {gone.length > 0 && (
+            <Box flexDirection="column">
+              <Text color="warning" wrap="wrap">{`Not used, because the CLI no longer lists ${gone.length === 1 ? 'it' : 'them'}: ${gone.map(m => m.model).join(', ')}.`}</Text>
+              <Box flexDirection="row">
+                <Button key={`d-drop-${s.id}`} label={gone.length === 1 ? 'Remove it' : 'Remove them'} onPress={() => removeModels(s, gone.map(m => m.model))} />
+              </Box>
+            </Box>
+          )}
+          {addControl(s, mine)}
+        </Box>
+      )
+    }
+
+    // ---- the models' heading: how many, and what the figures mean ----
+
+    const modelsHead = () => {
+      const count = cat.entries.length + cat.left.length
+      const meaning = !hasRatings
+        ? 'No scores or prices yet: press Refresh under Scores and prices. Delegation works without them too.'
+        : `${
+            cat.entries.some(e => e.efforts.length)
+              ? 'A score beside an effort is for that effort, with what one benchmark task costs in brackets. Overall and coding scores are at highest effort.'
+              : "Overall and coding scores are at each model's highest effort, so expect less at a lower one."
+          } Not rated doesn't mean weak. Prices are the API's, in US$ per million tokens in/out.`
+      return (
+        <Box key="d-models" flexDirection="column">
+          <Text>
+            <Text bold>Models Claude may use</Text>
+            <Text dimColor>{` ${count}`}</Text>
+          </Text>
+          <Text key="d-meaning" dimColor wrap="wrap">
+            {meaning}
+          </Text>
+          {cat.entries.length > WARN_MODELS && !cat.left.length && (
+            <Text color="warning" wrap="wrap">{`Above ${WARN_MODELS} models, what Claude reads gets long. Remove the ones you don't need.`}</Text>
+          )}
+          {cat.left.length > 0 && (
+            <Text color="warning" wrap="wrap">{`Claude is told about ${MAX_MODELS} models at most. Left out: ${cat.left.map(e => e.model).join(', ')}.`}</Text>
+          )}
+        </Box>
+      )
+    }
+
+    const rulesCard = () => (
+      <Box key="d-rules" {...CARD}>
+        <Text bold>Your rules</Text>
+        <Text dimColor wrap="wrap">
+          {d.rules.length ? "They come before Claude's own choice." : "Plain sentences that come before Claude's own choice, for example: Images always go to Codex."}
+        </Text>
+        {d.rules.map((rule, i) => (
+          <Box key={`d-rule-${i}`} flexDirection="row" justifyContent="space-between" alignItems="flex-start" columnGap={1}>
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              <Text wrap="wrap">{rule}</Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Button key={`d-rule-rm-${i}`} label={`Remove rule: ${rule}`} plain dimColor onPress={() => set(c => ({ ...c, rules: c.rules.filter(r => r !== rule) }))}>
+                <Text>×</Text>
+              </Button>
+            </Box>
+          </Box>
+        ))}
+        {Input ? (
+          <Input
+            key="d-rule-add"
+            label="Add a rule"
+            value=""
+            submitLabel="add"
+            onSubmit={v => {
+              const rule = v.replace(/\s+/g, ' ').trim()
+              if (rule) set(c => ({ ...c, rules: [...c.rules.filter(r => r !== rule), rule] }))
+            }}
+          />
+        ) : (
+          <Text dimColor wrap="wrap">To add a rule, use the desktop app or the terminal.</Text>
+        )}
       </Box>
     )
-  }
 
-  const addTask = (draft: { name: string; hint: string }) => {
-    if (taskNameProblem(draft.name)) return
-    const task = taskSlug(draft.name)
-    const hint = hintToStore(task, draft.hint)
-    void saveRouting($, { ...routingState, routes: [...routingState.routes, { task, ...(hint ? { hint } : {}), target: '' }] })
-      .then(() => update($, taskDraftAtom, () => ''))
-      .then(() => update($, taskHintDraftAtom, () => ''))
-  }
+    // ---- scores and prices: where they come from, Refresh, and the optional key ----
 
-  const routingSection = () => {
-    const isOn = routingState.isOn
-    const missing = DEFAULT_TASKS.filter(t => !routingState.routes.some(r => r.task === t.task))
-    const fallbackAt = routingState.fallbackAt ?? DEFAULT_FALLBACK_AT
-    const fallbackAtOptions = [
-      ...FALLBACK_AT_OPTIONS.map(p => ({ value: String(p), label: `${p}%` })),
-      ...(FALLBACK_AT_OPTIONS.includes(fallbackAt) ? [] : [{ value: String(fallbackAt), label: `${fallbackAt}%` }]),
-    ]
+    const day = (at: number) => new Date(at).toISOString().slice(0, 10)
+    const ratingsCard = () => {
+      // A match the person switched off is no gap to report.
+      const unmatched = cat.entries.filter(e => !e.rating && e.allIds[0] && d.models[e.key]?.ratingId !== null)
+      const { openRouter, aa, hasKey, isRefreshing, errors } = ratingsState
+      const isAsking = delegationUi.isReplacingKey === true
+      const toggleAsking = () => setUi(u => ({ ...u, isReplacingKey: !u.isReplacingKey }))
+      return (
+        <Box key="d-ratings" {...CARD}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            <Text bold>Scores and prices</Text>
+            <Button key="d-refresh" label={isRefreshing ? 'Refreshing…' : 'Refresh'} onPress={() => void refreshRatings($)} />
+          </Box>
+          <Text dimColor wrap="wrap">
+            {openRouter ? `From Artificial Analysis via OpenRouter, fetched ${day(openRouter.at)}.` : 'From Artificial Analysis via OpenRouter. Nothing is fetched until you press Refresh.'}
+          </Text>
+          {aa && <Text dimColor wrap="wrap">{`From Artificial Analysis with your key, fetched ${day(aa.at)}: overall score and cost per task for each effort.`}</Text>}
+          {(errors ?? []).map((error, i) => (
+            <Text key={`d-ratings-error-${i}`} color="error" wrap="wrap">{`Refresh failed for ${error}. The earlier figures stay.`}</Text>
+          ))}
+          {unmatched.length > 0 && openRouter && (
+            <Text dimColor wrap="wrap">{`No scores found for ${unmatched.map(placed).join(', ')}. Open a model above to match it by hand.`}</Text>
+          )}
+          <Box key="d-key-area" flexDirection="column" marginTop={1}>
+            {hasKey ? (
+              <Box flexDirection="column">
+                <Text dimColor>Artificial Analysis key</Text>
+                <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
+                  <Text color="success">Key saved</Text>
+                  {Input && <Button key="d-key-replace" label={isAsking ? 'Cancel' : 'Replace'} onPress={toggleAsking} />}
+                  <Button key="d-key-remove" label="Remove" onPress={() => void setRatingsKey($, '')} />
+                </Box>
+                {!aa && !isRefreshing && <Text dimColor wrap="wrap">Press Refresh to fetch scores and cost for each effort.</Text>}
+              </Box>
+            ) : (
+              <Box flexDirection="column">
+                <Text dimColor wrap="wrap">Optional: with an Artificial Analysis API key, Refresh also gets scores and cost per task for each effort.</Text>
+                {Input && (
+                  <Box flexDirection="row">
+                    <Button key="d-key-add" label={isAsking ? 'Cancel' : 'Add a key'} onPress={toggleAsking} />
+                  </Box>
+                )}
+              </Box>
+            )}
+            {Input && isAsking && <Input key="d-key" label={hasKey ? 'New key' : 'API key'} value="" submitLabel="save" onSubmit={v => (v.trim() ? void setRatingsKey($, v.trim()) : undefined)} />}
+            {!Input && <Text dimColor wrap="wrap">{`To ${hasKey ? 'replace the' : 'enter a'} key, use the desktop app or the terminal.`}</Text>}
+          </Box>
+        </Box>
+      )
+    }
+
+    const toldCard = () => {
+      const isOpen = d.isOn && delegationUi.isToldOpen === true
+      return (
+        <Box key="d-told" {...CARD}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+            <Text bold>What Claude is told</Text>
+            {d.isOn && <Button key="d-told-toggle" label={isOpen ? 'Hide' : 'Show'} dimColor onPress={() => setUi(u => ({ ...u, isToldOpen: !u.isToldOpen }))} />}
+          </Box>
+          {!isOpen && (
+            <Text dimColor wrap="wrap">
+              {d.isOn ? 'A note with these settings, and a list of low plans. Changes reach Claude with your next message.' : 'Nothing while delegation is off.'}
+            </Text>
+          )}
+          {isOpen && (
+            <Box flexDirection="column" gap={1}>
+              <Text key="d-told-limits" dimColor wrap="wrap">{limitsMessage(ctx, cat.entries, states, now) ?? 'No plan with a reading is low, so there is no list of low plans.'}</Text>
+              <Text key="d-told-note" dimColor wrap="wrap">{delegationNote(ctx, cat.entries)}</Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column" gap={1}>
         {sectionHead(
-          'Task routing',
-          'Who does each kind of work: an agent, its model and its effort per task, with fallbacks when a usage limit is nearly up.',
-          <Button key="r-toggle" label={isOn ? 'On' : 'Off'} variant={isOn ? 'primary' : undefined} onPress={() => void saveRouting($, { ...routingState, isOn: !isOn })} />,
+          'Delegation',
+          'On: Claude may start agents by itself and choose any model listed here, up to the highest effort you set. That includes pay-per-use models when they suit the work. It asks you before using one because a plan is running low.',
+          <Button key="d-toggle" label={d.isOn ? 'On' : 'Off'} variant={d.isOn ? 'primary' : undefined} onPress={() => set(c => ({ ...c, isOn: !d.isOn }))} />,
         )}
-        <Text dimColor wrap="wrap">
-          {isOn
-            ? 'On: Claude hands each kind of task to the agent you pick here, and keeps quick questions and small edits itself. Changes reach Claude with your next message.'
-            : 'Off: Claude places work as usual. Pick an agent for each kind of task, then switch this on, here or with /agent-deck routing on.'}
-        </Text>
-        <Box {...CARD}>
-          {Select ? (
-            <Select
-              key="routing-fallback-at"
-              label="Switch to a fallback at"
-              options={fallbackAtOptions}
-              value={String(fallbackAt)}
-              onSelect={v => void saveRouting($, { ...routingState, fallbackAt: Number(v) || DEFAULT_FALLBACK_AT })}
-            />
-          ) : (
-            <Text dimColor>{`Switch to a fallback at ${fallbackAt}%`}</Text>
-          )}
-        </Box>
-        {routingState.routes.map(routeCard)}
-        {routingState.routes.length === 0 && <Text dimColor>No tasks yet.</Text>}
-        {Input && (
-          <Box key="r-add-form" {...CARD}>
-            <Text bold>Add a task</Text>
-            <Text dimColor wrap="wrap">
-              Name a kind of work and say when to use it. Claude reads the description to decide which work goes to this task.
-            </Text>
-            {taskFields({
-              nameKey: 'r-add',
-              hintKey: 'r-add-hint',
-              name: taskDraft,
-              hint: taskHintDraft,
-              submitLabel: 'add',
-              problem: taskDraft.trim() ? taskNameProblem(taskDraft) : undefined,
-              nameNote: taskSlugNote(taskDraft),
-              onName: v => void update($, taskDraftAtom, () => v),
-              onHint: v => void update($, taskHintDraftAtom, () => v),
-              onSubmit: draft => addTask(draft),
-            })}
-            <Box flexDirection="row" justifyContent="flex-end">
-              <Button key="r-add-button" label="Add" onPress={() => addTask({ name: taskDraft, hint: taskHintDraft })} />
-            </Box>
-          </Box>
-        )}
-        {Select && missing.length > 0 && (
-          <Button
-            key="r-defaults"
-            label={`Add the built-in ${missing.length === 1 ? 'task' : 'tasks'}: ${missing.map(t => t.task).join(', ')}`}
-            plain
-            dimColor
-            onPress={() => void saveRouting($, { ...routingState, routes: withDefaultTasks(routingState.routes) })}
-          />
-        )}
+        {chooseCard()}
+        {modelsHead()}
+        {sources.map(sourceCard)}
+        {rulesCard()}
+        {ratingsCard()}
+        {toldCard()}
       </Box>
     )
   }
@@ -5064,6 +5692,41 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     return hasReading.copilot ? 'AI credits via gh.' : 'needs the GitHub CLI (gh) signed in to an account with Copilot.'
   }
   const agyView = meters.agyView ?? 'basic'
+
+  const usageCard = () => (
+    <Box key="u-record" {...CARD}>
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={1}>
+        <Text bold>Keep a usage record</Text>
+        <Button key="u-toggle" label={usageState.isOn ? 'On' : 'Off'} variant={usageState.isOn ? 'primary' : undefined} onPress={() => void setUsageRecord($, !usageState.isOn)} />
+      </Box>
+      <Text dimColor wrap="wrap">
+        {usageState.isOn
+          ? 'Tokens, times and limit readings of each run, so a later version can estimate what work costs you. Never prompts, reports or file names. It stays on this computer.'
+          : 'Off: nothing new is kept. Earlier files stay until you delete them.'}
+      </Text>
+      {usageState.dir && (
+        <Text key="u-dir" size="footnote" dimColor wrap="wrap">
+          {usageState.dir}
+        </Text>
+      )}
+      {usageState.error && <Text color="error" wrap="wrap">{usageState.error}</Text>}
+      {usageState.isConfirming ? (
+        <Box flexDirection="column">
+          <Text color="warning" wrap="wrap">
+            Delete the record of every session? This can't be undone.
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Button key="u-delete-yes" label="Delete" onPress={() => void deleteUsageRecord($)} />
+            <Button key="u-delete-no" label="Cancel" onPress={() => void showUsageRecord($)} />
+          </Box>
+        </Box>
+      ) : (
+        <Box flexDirection="row">
+          <Button key="u-delete" label="Delete the record" dimColor onPress={() => void showUsageRecord($, { isConfirming: true })} />
+        </Box>
+      )}
+    </Box>
+  )
 
   const metersSection = () => (
     <Box flexDirection="column" gap={1}>
@@ -5120,6 +5783,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
         The Usage limits header in the deck switches between these views too, folds the meters into one line, and refreshes
         them. The Antigravity title there switches its view.
       </Text>
+      {usageCard()}
     </Box>
   )
 
@@ -5246,7 +5910,7 @@ const renderSettings = async ($: $T, e: RenderInput<'Pane'>, isInline: boolean):
     if (harnessVersions.at === undefined && !harnessVersions.isChecking) void checkHarnessVersions($).catch(() => undefined)
   }
   return orBack(() =>
-    frame(section === 'routing' ? routingSection() : section === 'meters' ? metersSection() : harnessesSection(), true),
+    frame(section === 'delegation' ? delegationSection() : section === 'meters' ? metersSection() : harnessesSection(), true),
   )
 }
 
@@ -5265,11 +5929,14 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     // Registered before next(e) so the tools are listed from the first turn.
-    // Routing first: it is a store read, while the Codex check starts a process.
-    await loadRoutingSetting($).catch(() => undefined)
+    // Delegation first: it is a store read, while the Codex check starts a process.
+    await $.store.delete(KEY_ROUTING).catch(() => undefined)
+    await takeDelegation($, await $.store.get(KEY_DELEGATION).catch(() => undefined)).catch(() => undefined)
+    agentSpecSig = ''
     await loadCodexEnabled($).catch(() => undefined)
     if (codexOn) await registerCodexTools($)
-    routingSent = undefined
+    sent = {}
+    memory.clear()
     await loadHarnesses($).catch(err => $.ui.toast(`agent-deck: harnesses not loaded: ${String((err as Error)?.message ?? err)}`))
     const started = await next(e)
     sessionId = await $.session.id()
@@ -5300,27 +5967,11 @@ export const register: Register = on => {
         await $.store.delete(KEY_CARDS)
       } catch {}
     }
-    const perSessionRaw = isSameProcess ? undefined : await $.store.get(cardsKey(sessionId)).catch(() => undefined)
-    const initial = isSameProcess
-      ? fromAtom
-      : perSessionRaw !== undefined
-        ? loadSingleSessionCards(perSessionRaw, MAX_OUTPUT)
-        : loadSessionCards(legacyCards, sessionId, MAX_OUTPUT)
-    for (const raw of initial) {
-      // On a hot reload (cards came from $.state), running Claude subagents are still alive;
-      // on a fresh start (loaded from $.store), they aren't. Stale external Codex cards still stop.
-      const c = restoreCard(raw, now, STALE_MS, isSameProcess)
-      cards.set(c.id, c)
-      if (c.threadId) threadToCard.set(c.threadId, c.id)
-      // Keep a timestamp watermark only for restored Codex cards that had no saved byte offset.
-      if (c.provider === 'codex' && c.rolloutOffset === undefined && c.lastEventAt !== undefined) {
-        restoredWatermark.set(c.id, c.lastEventAt)
-      }
-    }
+    await restoreCards($, isSameProcess, legacyCards)
     await $.command.register({
       name: 'agent-deck',
-      description: 'Open the Agents pane; routing on|off|status switches task routing (agent-deck)',
-      argumentHint: '[routing on | routing off | routing status]',
+      description: 'Open the Agents pane; delegation on|off|status|1-5 sets delegation (agent-deck)',
+      argumentHint: '[delegation on | off | status | 1-5]',
     })
     const home = await codexHome($)
     if (home) {
@@ -5342,8 +5993,14 @@ export const register: Register = on => {
     await persist($, true)
     if (codexOn) await startCodexWatcher($)
     if (!isSameProcess) await update($, foreignCodexAtom, () => [])
-    lastFallbackState.clear()
-    await syncFallbacks($, undefined, { silent: true }).catch(() => undefined)
+    // The plans' states outlive a reload, as the limits do.
+    limitStates = await read($, limitStatesAtom).catch(() => ({}))
+    await loadRatingsFile($).catch(() => undefined)
+    lastLimitRecords.clear()
+    await startUsageRecord($).catch(() => undefined)
+    await update($, ratingsAtom, ({ isRefreshing: _r, ...rest }) => rest).catch(() => undefined)
+    copilotFails = 0
+    hasReadCopilot = false
     // A reload can cut a refresh or update short: the limits outlive it, in-flight runs don't.
     await update($, limits, l => (l.isRefreshing ? { ...l, isRefreshing: false } : l))
     await syncLimitReadings($, await read($, limits)).catch(() => undefined)
@@ -5372,12 +6029,24 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    isSessionOver = true
+    // /clear and resume leave the process running: its pollers and watcher stay on.
+    const goesOn = e.reason === 'clear' || e.reason === 'resume'
+    if (!goesOn) isSessionOver = true
     if (flushPending || cardSaveTimer) await persist($, true)
     else await cardSavePromise?.catch(() => undefined)
     cardSaveTimer?.cancel()
     cardSaveTimer = undefined
     await releaseUnsentClaims($).catch(() => undefined)
+    await flushUsage($).catch(() => undefined)
+    if (goesOn) {
+      leftBy = e.reason as 'clear' | 'resume'
+      cacheSessionEnd()
+      // The left conversation's runs wait for it: they are picked up again when it is resumed.
+      if (e.reason === 'resume') {
+        for (const map of [runs, hruns]) for (const [id, run] of map) if (run.sessionId === e.sessionId) map.delete(id)
+      }
+      return next(e)
+    }
     stopWatcher()
     cacheTicker?.cancel()
     cacheSessionEnd()
@@ -5415,12 +6084,19 @@ export const register: Register = on => {
         return { props: { hours, leftText: cv.keepwarm ? fmtDuration(cv.keepwarm.leftMs) : '' } }
       }
     }
+    if (e.element === 'd-priority-slider' && e.data && typeof e.data === 'object' && 'priority' in e.data) {
+      const priority = PRIORITIES.find(p => p === (e.data as { priority?: unknown }).priority)
+      if (priority) {
+        await changeDelegation($, d => ({ ...d, priority }))
+        return { props: prioritySliderProps(delegation) }
+      }
+    }
     return next(e)
   })
 
   on('command.run', { command: 'agent-deck' }, async ($, e) => {
     const words = String(e.args ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean)
-    if (words[0] === 'routing') return { text: await routingCommand($, words[1]) }
+    if (words[0] === 'delegation') return { text: await delegationCommand($, words[1]) }
     await $.ui.open({ id: PANE, title: await paneTitle($) })
     return { text: 'Agent Deck pane opened.' }
   }).catch(() => ({ text: 'agent-deck: could not open the pane.' }))
@@ -5428,13 +6104,35 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const card = e.agentId ? cards.get(e.agentId) : undefined
+    const wasEnded = !!card && card.status !== 'running' && card.status !== 'aborted'
     if (card && (card.status === 'running' || (card.provider === 'claude' && card.status === 'aborted'))) {
       card.status = e.isAborted ? 'aborted' : e.reason === 'error' ? 'error' : 'done'
       card.endedAt = await $.clock.now()
       card.isThinking = false
       schedule($)
     }
-    if (e.agentId) return next(e)
+    if (e.agentId) {
+      // Each turn of a subagent counts its own tokens, so a resumed one is recorded by itself.
+      const status = e.isAborted ? 'aborted' : e.reason === 'error' ? 'error' : 'done'
+      const tokens = e.usage ? claudeTokens(e.usage) : undefined
+      const isResumed = wasEnded || recordedAgents.has(e.agentId)
+      const at = await $.clock.now()
+      const counted = card ?? (e.usage ? agentOnly(e.agentId, e.usage.model, at) : undefined)
+      if (counted) {
+        recordedAgents.add(e.agentId)
+        await recordRun($, counted, {
+          runId: `${e.agentId}:${e.turnId}`,
+          status,
+          tokens: tokens ?? (isResumed ? null : undefined),
+          startedAt: at - e.durationMs,
+          endedAt: at,
+          isResumed,
+          hasNoSteps: isResumed,
+        }).catch(() => undefined)
+      }
+      return next(e)
+    }
+    if (e.usage) await recordMain($, e.usage.model, mainEffort, claudeTokens(e.usage)).catch(() => undefined)
     void refreshClaudeLimits($)
     const done = await next(e)
     await cacheAfterTurn($, e)
@@ -5443,14 +6141,26 @@ export const register: Register = on => {
 
   // ---- Claude subagents ----
 
+  // Forks, workflow agents, resumed agents and teammates keep what they have: they are not checked.
   on('agent.spawn', async ($, e, next) => {
+    if (!e.fork && !e.workflow && !e.resume && !e.isTeammate) {
+      await syncSettings($).catch(() => undefined)
+      const call = agentCalls.get(e.tool_use_id)
+      const check = await gate($, { source: 'claude', model: e.model ?? e.parentModel, isInherited: !e.model, effort: call?.effort }).catch(() => undefined)
+      if (check?.deny) return { deny: `agent-deck: ${check.deny}` }
+      if (call) call.mention = check?.mention
+    }
     const spawned = await next(e)
     if (spawned.agentId) {
+      const reason = spawnReason(e.prompt)
+      const kind = spawnKind(e.prompt)
       await addCard($, {
         id: spawned.agentId,
         provider: 'claude',
         title: `${e.subagentType} · ${e.description}`,
         model: spawned.model,
+        ...(reason ? { reason } : {}),
+        ...(kind ? { kind } : {}),
         status: 'running',
         startedAt: await $.clock.now(),
         output: '',
@@ -5462,8 +6172,25 @@ export const register: Register = on => {
     return spawned
   }).catch(($, e, next) => next(e))
 
+  // The Agent tool call alone carries a subagent's effort. It is noted here and checked at the spawn, which
+  // knows the parent's model and whether this is a fork, a resumed agent or a teammate.
+  on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
+    const call: { effort?: string; mention?: string } = { effort: (e as unknown as { effort?: string }).effort }
+    agentCalls.set(e.tool_use_id, call)
+    try {
+      const ran = await next(e)
+      if (!call.mention || ran.deny !== undefined) return ran
+      return { ...ran, context: [...(ran.context ?? []), `agent-deck: ${call.mention}`] }
+    } finally {
+      agentCalls.delete(e.tool_use_id)
+    }
+  }).catch(($, e, next) => next(e))
+
   on('turn.step', async function* ($, e, next) {
-    if (!e.agentId) await cacheBeforeStep($, e)
+    if (!e.agentId) {
+      mainEffort = e.effort === undefined ? undefined : String(e.effort)
+      await cacheBeforeStep($, e)
+    }
     const card = e.agentId ? cards.get(e.agentId) : undefined
     if (!card) return yield* next(e)
 
@@ -5574,7 +6301,6 @@ export const register: Register = on => {
   // ---- Codex ----
 
   on('tool.call', { tool: 'mcp__agent-deck__codex' }, async ($, e) => {
-    if (!codexOn) return { deny: 'agent-deck: the built-in Codex is switched off under ⚙ Settings in the Agents pane.' }
     const input = e as unknown as {
       prompt: string
       title?: string
@@ -5583,7 +6309,11 @@ export const register: Register = on => {
       sandbox?: string
       cwd?: string
       resume?: string
+      reason?: string
+      kind?: string
     }
+    await syncSettings($).catch(() => undefined)
+    if (!codexOn) return { deny: 'agent-deck: the built-in Codex is switched off under ⚙ Settings in the Agents pane.' }
     const root = await runsRoot($)
     if (!root) return { deny: 'agent-deck: no home directory (USERPROFILE/HOME) to keep Codex runs in.' }
     if (!sessionId) sessionId = await $.session.id()
@@ -5611,6 +6341,21 @@ export const register: Register = on => {
       $.ui.toast(`agent-deck: ${note}`)
     }
 
+    const check = await gate($, {
+      source: 'codex',
+      // As given: with none, the check takes the default and says so.
+      model: input.model,
+      effort: input.effort,
+      isResume: !!input.resume,
+    })
+    if (check.deny) return { deny: `agent-deck: ${check.deny}` }
+    // config.toml's own effort above the limit: the limit goes instead.
+    const effort =
+      input.effort ??
+      (delegation.isOn ? effortToPass(input.effort, codexDefaults.effort, CODEX_EFFORTS, effortLimit(delegation, 'codex')) : undefined)
+    const reason = cleanReason(input.reason)
+    const kind = cleanKind(input.kind)
+
     const id = await newRunId($)
     const meta: RunMeta = {
       id,
@@ -5619,7 +6364,9 @@ export const register: Register = on => {
       sessionId,
       startedAt: await $.clock.now(),
       model: input.model,
-      effort: input.effort,
+      effort,
+      ...(reason ? { reason } : {}),
+      ...(kind ? { kind } : {}),
       sandbox: input.sandbox,
       resume: input.resume,
       codexPath: chosen.path,
@@ -5634,7 +6381,9 @@ export const register: Register = on => {
       newCodexCard(`codex-run-${id}`, meta.title, meta.startedAt, {
         runId: id,
         model: input.model ?? codexDefaults.model ?? 'codex',
-        effort: input.effort ?? codexDefaults.effort,
+        effort: effort ?? codexDefaults.effort,
+        ...(reason ? { reason } : {}),
+        ...(kind ? { kind } : {}),
         binary: codexBinaryLabel(chosen.path, chosen.version),
       }),
     )
@@ -5643,6 +6392,7 @@ export const register: Register = on => {
     return {
       result:
         `Codex run ${id} started in the background (model ${input.model ?? codexDefaults.model ?? 'default'}, ${codexBinaryLabel(chosen.path, chosen.version)}). ` +
+        (check.mention ? `${check.mention} ` : '') +
         (note ? `Note: ${note}. ` : '') +
         `Its report will arrive as a new message when it finishes; don't wait or poll for it. ` +
         `Continue with other work, or end your turn if there is nothing else to do. codex_result with id "${id}" shows its progress.`,
@@ -5684,27 +6434,47 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__agent-deck__agent_run' }, async ($, e) => {
     await syncSettings($).catch(() => undefined)
-    const asked = e as unknown as AgentRunInput
-    const [curLim, now] = await Promise.all([read($, limits).catch(() => ({ codex: [], claude: [] }) as Limits), $.clock.now()])
-    const resolved = resolveRun(asked, routing, harnessList, codexOn, curLim, now)
-    if ('error' in resolved) return { deny: `agent-deck: ${resolved.error}` }
-    const input: AgentRunInput = { ...asked, harness: resolved.harness, model: resolved.model, effort: resolved.effort, title: asked.title ?? (asked.task && !asked.harness ? `${taskSlug(asked.task)}: ${asked.prompt.replace(/\s+/g, ' ').slice(0, 50)}` : undefined) }
+    const input: AgentRunInput = { ...(e as unknown as AgentRunInput) }
     const h = harnessList.find(x => x.id === input.harness)
     if (!h) {
       const ids = harnessList.filter(x => x.isEnabled).map(x => x.id)
       return { deny: `agent-deck: no harness "${input.harness}". ${ids.length ? `Enabled: ${ids.join(', ')}.` : 'None is enabled: add one under ⚙ Settings in the Agents pane.'}` }
     }
     if (!h.isEnabled) return { deny: `agent-deck: the ${h.name} harness is switched off in the Agents pane.` }
-    const effortError = effortProblem(h, asked.effort)
+    // An Antigravity id that ends in an effort is how that effort is chosen: no separate one goes with it.
+    let byId: string | undefined
+    const named = input.model ?? h.model
+    const own = isAgy(h) && named ? effortOfId(named) : undefined
+    if (own && named) {
+      const asked = input.effort
+      delete input.effort
+      if (!input.resume && asked && asked !== own) {
+        const runs = agyModelFor(named, asked, (h.models ?? []).map(m => m.id), delegation.isOn ? effortLimit(delegation, h.id) : undefined)
+        input.model = runs
+        byId = runs === named ? `${named} sets its own effort, so it runs at ${own}, not ${asked}.` : `${runs} runs, not ${named}: that model's name sets the effort.`
+      }
+    }
+    const effortError = effortProblem(h, input.effort)
     if (effortError) return { deny: `agent-deck: not started. ${effortError}` }
-    // A route's effort that this harness doesn't take (its CLI changed since) is left out.
-    if (input.effort && effortProblem(h, input.effort)) input.effort = undefined
+    const asked = input.model ?? (input.autoTier && h.parser === 'copilot' ? 'auto' : undefined)
+    const model = asked ?? h.model
+    const check = await gate($, {
+      source: h.id,
+      model: asked,
+      effort: input.effort,
+      isResume: !!input.resume,
+    })
+    if (check.deny) return { deny: `agent-deck: ${check.deny}` }
+    // The harness's arguments ask for more effort than allowed: the limit goes instead. Fusion keeps its CLI's own.
+    if (delegation.isOn && !own && !input.effort && !(h.parser === 'copilot' && isFusionModel(model))) {
+      input.effort = effortToPass(input.effort, argsEffort(h), harnessEfforts(h), effortLimit(delegation, h.id))
+    }
     const run = await launchHarnessRun($, h, input)
-    const fbNote = resolved.fallbackFrom ? `Fallback used (${fallbackReason(resolved.fallbackFrom)}). ` : ''
     return {
       result:
         `${h.name} run ${run.id} started in the background (model ${run.model ?? 'default'}${run.effort ? `, effort ${run.effort}` : ''}). ` +
-        fbNote +
+        (byId ? `${byId} ` : '') +
+        (check.mention ? `${check.mention} ` : '') +
         `Its report will arrive as a new message when it finishes; don't wait or poll for it. ` +
         `Continue with other work, or end your turn if there is nothing else to do. agent_result with id "${run.id}" shows its progress.`,
     }
@@ -5831,7 +6601,8 @@ export const register: Register = on => {
     const hs = await read($, harnessesAtom)
     const isCodexOn = await read($, codexAtom)
     const meters = await read($, metersAtom)
-    const routingState = await read($, routingAtom)
+    const delegationState = await read($, delegationAtom)
+    const states = await read($, limitStatesAtom)
     const foreignCodex = await read($, foreignCodexAtom)
     // Surfaces that draw SVG get thick bars; the terminal keeps its text meters.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
@@ -6064,9 +6835,9 @@ export const register: Register = on => {
       </Box>
     )
 
-    // ---- the top row: keep-warm, routing, settings ----
+    // ---- the top row: keep-warm, delegation, settings ----
 
-    // The keep-warm control shares one row with Routing and Settings: the slider takes the
+    // The keep-warm control shares one row with Delegation and Settings: the slider takes the
     // room the buttons leave (from a 10-cell minimum), and the words "Keep warm" show only
     // where the pane is wide; ♨ alone labels it in a narrow one.
     const kwHours = keepWarmHoursOf(kw?.leftMs)
@@ -6373,10 +7144,18 @@ export const register: Register = on => {
       return (
         <Box key={c.id} flexDirection="column" borderStyle="round" borderColor={isRunning ? accent : c.status === 'error' ? 'error' : 'subtle'} paddingX={1} rowGap="md">
           {head(
-            <Text wrap="wrap">
-              {who}
-              <Text dimColor>{[agentType, model, c.effort ? `${effortLabel(c.effort).toLowerCase()} effort` : '', c.isExternal ? 'started outside agent-deck' : ''].filter(Boolean).map(x => ` · ${x}`).join('')}</Text>
-            </Text>,
+            <Box flexDirection="column">
+              <Text wrap="wrap">
+                {who}
+                <Text dimColor>{[agentType, model, c.effort ? `${effortLabel(c.effort).toLowerCase()} effort` : '', c.isExternal ? 'started outside agent-deck' : ''].filter(Boolean).map(x => ` · ${x}`).join('')}</Text>
+              </Text>
+              {c.reason && (
+                <Text key={`why-${c.id}`} wrap="wrap">
+                  <Text dimColor>Why: </Text>
+                  {c.reason}
+                </Text>
+              )}
+            </Box>,
           )}
           {c.error && (
             <Text color="error" wrap="wrap">
@@ -6488,46 +7267,57 @@ export const register: Register = on => {
       </Box>
     )
 
-    const effRoutes = effectiveRoutes(routingState, hs, isCodexOn, lim, now)
-    const fallbackNotes = effRoutes
-      .map(r => {
-        if (r.fallbackFrom) {
-          const why =
-            r.fallbackFrom.percent !== undefined
-              ? `${r.fallbackFrom.name} ${Math.round(r.fallbackFrom.percent)}%`
-              : `${r.fallbackFrom.name} off`
-          return `${r.task} → ${taskDestName(r)} (${why})`
-        }
-        if (r.nearLimit) return `${r.task} · ${r.nearLimit.name} ${Math.round(r.nearLimit.percent)}% (no fallback free)`
-        return ''
-      })
-      .filter(Boolean)
+    const paneCtx: Ctx = { delegation: delegationState, harnesses: hs, isCodexOn, codexModels: codexFound?.chosen?.models ?? [], codexDefault: codexDefaults.model, rows: ratingRows(ratings) }
+    // One line per limited plan, in the order of `limitedPlans`, which knows how bad each is.
+    const paneEntries = delegationState.isOn ? catalogue(paneCtx).entries : []
+    const lowPlans = delegationState.isOn ? limitedPlans(paneCtx, paneEntries, states, now) : []
+    const limitLines = lowPlans.length ? paneLimitLines(paneCtx, paneEntries, states, now) : []
+    const stepName = PRIORITY_NAMES[delegationState.priority]
+    // A narrow pane drops the word while it is on, as Keep warm does: the step and the highlight say it.
+    const delegationText = !delegationState.isOn ? 'Delegation off' : cols >= KEEP_WARM_WORDS_FROM ? `Delegation · ${stepName}` : stepName
 
     return (
       <Box flexDirection="column" gap={0}>
         <Box flexDirection="row" justifyContent="flex-end" alignItems="center" columnGap={1} rowGap={0} flexWrap="wrap" marginBottom={1}>
           {keepWarmControls}
           <Button
-            key="r-toggle-main"
-            label={`${ICON.routing} Routing ${routingState.isOn ? 'on' : 'off'}`}
-            variant={routingState.isOn ? 'primary' : undefined}
-            onPress={() => void saveRouting($, { ...routingState, isOn: !routingState.isOn })}
-          />
+            key="d-toggle-main"
+            label={delegationState.isOn ? `Delegation is on, ${stepName}: turn it off` : 'Delegation is off: turn it on'}
+            variant={delegationState.isOn ? 'primary' : undefined}
+            onPress={() => void changeDelegation($, d => ({ ...d, isOn: !delegationState.isOn }))}
+          >
+            {`${ICON.delegation} ${delegationText}`}
+          </Button>
           <Button
             key="h-open"
             label={`${ICON.settings} Settings`}
             onPress={() => void openSettings($)}
           />
         </Box>
-        {fallbackNotes.length > 0 && (
-          <Box key="routing-fallbacks" marginBottom={1}>
-            <Text dimColor wrap="wrap">
-              {fallbackNotes.join(' · ')}
-            </Text>
-          </Box>
-        )}
         {cacheBox}
         {limitsBlock}
+        {limitLines.length > 0 && (
+          <Box key="delegation-limits" flexDirection="column" marginBottom={1}>
+            {limitLines.map((line, i) => {
+              // The plan and its state stand out; what Claude does about it follows quietly.
+              const head = line.slice(0, line.indexOf('.') + 1)
+              const color = lowPlans[i]?.level === 'usedUp' ? 'error' : 'warning'
+              return (
+                <Box key={`d-limit-row-${i}`} flexDirection="row">
+                  <Box width={2} flexShrink={0}>
+                    <Text color={color}>⚠</Text>
+                  </Box>
+                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                    <Text key={`d-limit-${i}`} wrap="wrap">
+                      <Text color={color}>{head}</Text>
+                      <Text dimColor>{line.slice(head.length)}</Text>
+                    </Text>
+                  </Box>
+                </Box>
+              )
+            })}
+          </Box>
+        )}
         {list.length === 0 && <Text dimColor>No subagents yet. Codex, Claude and harness runs appear here.</Text>}
         {running.length > 0 && (
           <Box key="cards-running" flexDirection="column" rowGap="md">
