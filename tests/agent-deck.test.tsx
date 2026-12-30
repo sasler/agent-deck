@@ -367,6 +367,22 @@ test('the pane arms and stops keep-warm via the Client slider (pointer and keys)
   }
 })
 
+test('the keep-warm slider follows a window that ended elsewhere, not its own last pick', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  on('session.id', () => ({ value: 'sid-kw-elsewhere' }))
+  const ui = await mountPane($, 60)
+  await ui.resize({ columns: 38, rows: 1, in: 'kw-slider' })
+  await ui.key({ key: 'right', in: 'kw-slider' })
+  await ui.redraw()
+  expect(await ui.find({ in: 'kw-slider', text: /^1h/ })).toBeDefined()
+  await $.command.run({ command: 'keepwarm', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as never)
+  await ui.redraw()
+  expect(await ui.find({ text: /keep-warm off/ })).toBeDefined()
+  expect(await ui.find({ in: 'kw-slider', text: 'Off' })).toBeDefined()
+  await ui.unmount()
+})
+
 test('keep-warm slider pure helpers clamp hours, ceil remaining time and map cells', () => {
   expect(clampKeepWarmHours(-3)).toBe(0)
   expect(clampKeepWarmHours(0)).toBe(0)
@@ -2849,6 +2865,9 @@ test('settings model pickers reach every model through provider groups, sub-grou
 
   // 2. Delegation's Add a model: provider -> sub-group -> model ticks it, and search narrows.
   await settings.press({ key: 's-tab-delegation' } as never)
+  await settings.redraw()
+  expect(await settings.find({ key: 'd-add-opencode-search' })).toBeUndefined()
+  await settings.press({ key: 'd-adding-opencode' } as never)
   await settings.redraw()
   expect(await settings.find({ key: 'd-add-opencode-search' })).toBeDefined()
   await settings.select({ key: 'd-add-opencode-g-0', value: 'litellm' })

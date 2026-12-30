@@ -25,6 +25,9 @@ const KeepWarmSlider: ClientModule<KeepWarmSliderProps, SliderState> = (props, s
   const propHours = clampKeepWarmHours(typeof props?.hours === 'number' ? props.hours : 0)
   const leftText = typeof props?.leftText === 'string' ? props.leftText : ''
   const st = surface.state
+  // A new window is the truth again. Without this, going back to an earlier value by another way
+  // (it ran out, or /keepwarm off) would show what was picked here before it.
+  if (st && !st.dragging && st.lastPropHours !== propHours) surface.setState({ dragging: false, hours: propHours, lastPropHours: propHours })
   const isDragging = st?.dragging === true
   const shownHours = isDragging || (st && st.lastPropHours === propHours) ? st!.hours : propHours
 
